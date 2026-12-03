@@ -1,0 +1,51 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --bg-canvas: #FAF8F3;
+    --bg-surface: #FFFFFF;
+    --bg-subtle: #F3EEE3;
+    --border-hairline: #E4DDD0;
+    --ink-primary: #192231;
+    --ink-secondary: #535E70;
+    --accent-banyan: #2F6647;
+    --accent-brick: #B83B3B;
+    --accent-marigold: #B87914;
+  }
+
+  .dark {
+    --bg-canvas: #0D131E;
+    --bg-surface: #131C2B;
+    --bg-subtle: #1A2538;
+    --border-hairline: #27354A;
+    --ink-primary: #EEF2F7;
+    --ink-secondary: #A6B3C6;
+  }
+
+  body {
+    font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+    background-color: var(--bg-canvas);
+    color: var(--ink-primary);
+  }
+
+  h1, h2, h3, .font-display {
+    font-family: "Fraunces", Georgia, serif;
+  }
+
+  .font-mono-num {
+    font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

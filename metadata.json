@@ -1,0 +1,6 @@
+{
+  "name": "Ledger",
+  "description": "Household finance, farm operations, loan tracking, and ITOS market workspace backed by Google Sheets.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

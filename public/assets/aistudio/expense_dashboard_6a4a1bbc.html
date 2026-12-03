@@ -1,0 +1,685 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Farm & Family Expense Dashboard</title>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap');
+
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        body {
+            font-family: 'Plus Jakarta Sans', sans-serif;
+            background: linear-gradient(135deg, #0f172a 0%, #1e293b 50%, #0f766e 100%);
+            min-height: 100vh;
+            padding: 30px 20px;
+            color: #1e293b;
+        }
+
+        .container {
+            max-width: 1400px;
+            margin: 0 auto;
+        }
+
+        header {
+            text-align: center;
+            color: white;
+            margin-bottom: 50px;
+            animation: slideDown 0.6s ease;
+        }
+
+        @keyframes slideDown {
+            from {
+                opacity: 0;
+                transform: translateY(-20px);
+            }
+            to {
+                opacity: 1;
+                transform: translateY(0);
+            }
+        }
+
+        header h1 {
+            font-size: 3.5em;
+            margin-bottom: 12px;
+            font-weight: 800;
+            background: linear-gradient(135deg, #06b6d4 0%, #0d9488 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+            background-clip: text;
+            letter-spacing: -1px;
+        }
+
+        header p {
+            font-size: 1.2em;
+            opacity: 0.85;
+            font-weight: 500;
+            color: #cbd5e1;
+        }
+
+        .stats-row {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+            gap: 20px;
+            margin-bottom: 40px;
+            animation: fadeIn 0.8s ease 0.1s both;
+        }
+
+        @keyframes fadeIn {
+            from {
+                opacity: 0;
+                transform: translateY(10px);
+            }
+            to {
+                opacity: 1;
+                transform: translateY(0);
+            }
+        }
+
+        .stat-box {
+            background: rgba(255, 255, 255, 0.08);
+            backdrop-filter: blur(20px);
+            border: 1px solid rgba(255, 255, 255, 0.15);
+            padding: 28px;
+            border-radius: 16px;
+            text-align: center;
+            transition: all 0.4s cubic-bezier(0.23, 1, 0.320, 1);
+            cursor: pointer;
+            position: relative;
+            overflow: hidden;
+        }
+
+        .stat-box::before {
+            content: '';
+            position: absolute;
+            top: -50%;
+            right: -50%;
+            width: 100%;
+            height: 100%;
+            background: radial-gradient(circle, rgba(6, 182, 212, 0.1) 0%, transparent 70%);
+            transition: all 0.4s ease;
+        }
+
+        .stat-box:hover {
+            transform: translateY(-8px);
+            background: rgba(255, 255, 255, 0.12);
+            border-color: rgba(6, 182, 212, 0.4);
+            box-shadow: 0 20px 50px rgba(6, 182, 212, 0.15);
+        }
+
+        .stat-box:hover::before {
+            right: -20%;
+            top: -20%;
+        }
+
+        .stat-box .label {
+            color: #cbd5e1;
+            font-size: 0.95em;
+            margin-bottom: 12px;
+            font-weight: 500;
+            text-transform: uppercase;
+            letter-spacing: 0.5px;
+        }
+
+        .stat-box .value {
+            font-size: 2.4em;
+            font-weight: 700;
+            background: linear-gradient(135deg, #06b6d4 0%, #0d9488 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+            background-clip: text;
+        }
+
+        .dashboard {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(420px, 1fr));
+            gap: 24px;
+            margin-bottom: 30px;
+        }
+
+        .card {
+            background: rgba(255, 255, 255, 0.08);
+            backdrop-filter: blur(20px);
+            border: 1px solid rgba(255, 255, 255, 0.15);
+            padding: 32px;
+            border-radius: 20px;
+            transition: all 0.4s cubic-bezier(0.23, 1, 0.320, 1);
+            animation: fadeIn 0.8s ease both;
+            position: relative;
+            overflow: hidden;
+        }
+
+        .card:nth-child(1) { animation-delay: 0.2s; }
+        .card:nth-child(2) { animation-delay: 0.3s; }
+        .card:nth-child(3) { animation-delay: 0.4s; }
+        .card:nth-child(4) { animation-delay: 0.5s; }
+        .card:nth-child(5) { animation-delay: 0.6s; }
+
+        .card::before {
+            content: '';
+            position: absolute;
+            top: 0;
+            left: -100%;
+            width: 100%;
+            height: 100%;
+            background: linear-gradient(90deg, transparent, rgba(6, 182, 212, 0.1), transparent);
+            transition: left 0.6s ease;
+        }
+
+        .card:hover::before {
+            left: 100%;
+        }
+
+        .card:hover {
+            transform: translateY(-12px);
+            background: rgba(255, 255, 255, 0.12);
+            border-color: rgba(6, 182, 212, 0.4);
+            box-shadow: 0 25px 60px rgba(6, 182, 212, 0.2), 
+                        inset 0 1px 0 rgba(255, 255, 255, 0.2);
+        }
+
+        .card h3 {
+            color: white;
+            margin-bottom: 28px;
+            font-size: 1.4em;
+            font-weight: 700;
+            display: flex;
+            align-items: center;
+            gap: 12px;
+        }
+
+        .card h3 span {
+            display: inline-block;
+            width: 4px;
+            height: 24px;
+            background: linear-gradient(180deg, #06b6d4 0%, #0d9488 100%);
+            border-radius: 2px;
+        }
+
+        canvas {
+            max-height: 300px;
+            filter: brightness(1.1);
+        }
+
+        .full-width {
+            grid-column: 1 / -1;
+        }
+
+        @media (max-width: 768px) {
+            .dashboard {
+                grid-template-columns: 1fr;
+            }
+
+            header h1 {
+                font-size: 2.2em;
+            }
+
+            .full-width {
+                grid-column: 1;
+            }
+
+            .stats-row {
+                grid-template-columns: repeat(2, 1fr);
+            }
+        }
+
+        .legend {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 20px;
+            margin-top: 22px;
+            padding-top: 22px;
+            border-top: 1px solid rgba(255, 255, 255, 0.1);
+            font-size: 0.95em;
+        }
+
+        .legend-item {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            color: #cbd5e1;
+            transition: all 0.3s ease;
+        }
+
+        .legend-item:hover {
+            color: #06b6d4;
+        }
+
+        .legend-color {
+            width: 12px;
+            height: 12px;
+            border-radius: 4px;
+            transition: transform 0.3s ease;
+        }
+
+        .legend-item:hover .legend-color {
+            transform: scale(1.2);
+        }
+
+        /* Smooth scrollbar */
+        ::-webkit-scrollbar {
+            width: 10px;
+        }
+
+        ::-webkit-scrollbar-track {
+            background: rgba(255, 255, 255, 0.05);
+        }
+
+        ::-webkit-scrollbar-thumb {
+            background: rgba(6, 182, 212, 0.4);
+            border-radius: 5px;
+        }
+
+        ::-webkit-scrollbar-thumb:hover {
+            background: rgba(6, 182, 212, 0.6);
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <!-- Header -->
+        <header>
+            <h1>Expense Dashboard</h1>
+            <p>✨ Track farm & family spending in real-time</p>
+        </header>
+
+        <!-- Quick Stats -->
+        <div class="stats-row">
+            <div class="stat-box">
+                <div class="label">Total This Month</div>
+                <div class="value">₹8,900</div>
+            </div>
+            <div class="stat-box">
+                <div class="label">Farm Expenses</div>
+                <div class="value">₹3,500</div>
+            </div>
+            <div class="stat-box">
+                <div class="label">Family Expenses</div>
+                <div class="value">₹5,400</div>
+            </div>
+            <div class="stat-box">
+                <div class="label">Budget Left</div>
+                <div class="value">₹1,100</div>
+            </div>
+        </div>
+
+        <!-- Dashboard Charts -->
+        <div class="dashboard">
+            <!-- Expense Breakdown by Category -->
+            <div class="card">
+                <h3><span></span>Expenses by Category</h3>
+                <canvas id="categoryChart"></canvas>
+                <div class="legend">
+                    <div class="legend-item">
+                        <div class="legend-color" style="background: #FF6B6B;"></div>
+                        <span>Farm Supplies</span>
+                    </div>
+                    <div class="legend-item">
+                        <div class="legend-color" style="background: #4ECDC4;"></div>
+                        <span>Food</span>
+                    </div>
+                    <div class="legend-item">
+                        <div class="legend-color" style="background: #FFE66D;"></div>
+                        <span>Utilities</span>
+                    </div>
+                    <div class="legend-item">
+                        <div class="legend-color" style="background: #95E1D3;"></div>
+                        <span>Travel</span>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Spending by Family Member -->
+            <div class="card">
+                <h3><span></span>Spending by Family Member</h3>
+                <canvas id="familyChart"></canvas>
+                <div class="legend">
+                    <div class="legend-item">
+                        <div class="legend-color" style="background: #667EEA;"></div>
+                        <span>You</span>
+                    </div>
+                    <div class="legend-item">
+                        <div class="legend-color" style="background: #764BA2;"></div>
+                        <span>Spouse</span>
+                    </div>
+                    <div class="legend-item">
+                        <div class="legend-color" style="background: #F093FB;"></div>
+                        <span>Kids</span>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Monthly Comparison -->
+            <div class="card">
+                <h3><span></span>Monthly Spending Trend</h3>
+                <canvas id="trendChart"></canvas>
+            </div>
+
+            <!-- Farm vs Family Breakdown -->
+            <div class="card">
+                <h3><span></span>Farm vs Family Expenses</h3>
+                <canvas id="farmFamilyChart"></canvas>
+            </div>
+
+            <!-- Category Comparison (Bar Chart) -->
+            <div class="card full-width">
+                <h3><span></span>Category Comparison - Last 3 Months</h3>
+                <canvas id="comparisonChart"></canvas>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        // Chart Colors - Modern palette
+        const colors = {
+            primary: '#06b6d4',
+            secondary: '#0d9488',
+            farm: '#ef4444',
+            food: '#06b6d4',
+            utilities: '#f59e0b',
+            travel: '#10b981'
+        };
+
+        // Global Chart settings
+        Chart.defaults.font.family = "'Plus Jakarta Sans', sans-serif";
+        Chart.defaults.font.weight = '600';
+        Chart.defaults.color = '#cbd5e1';
+
+        // 1. Category Pie Chart
+        new Chart(document.getElementById('categoryChart'), {
+            type: 'doughnut',
+            data: {
+                labels: ['Farm Supplies', 'Food', 'Utilities', 'Travel'],
+                datasets: [{
+                    data: [3500, 2800, 1200, 1400],
+                    backgroundColor: [
+                        colors.farm,
+                        colors.food,
+                        colors.utilities,
+                        colors.travel
+                    ],
+                    borderWidth: 3,
+                    borderColor: 'rgba(15, 23, 42, 0.8)',
+                    hoverBorderWidth: 4,
+                    hoverBorderColor: '#fff'
+                }]
+            },
+            options: {
+                responsive: true,
+                maintainAspectRatio: true,
+                plugins: {
+                    legend: {
+                        position: 'bottom',
+                        labels: {
+                            font: {size: 13, weight: '600'},
+                            color: '#cbd5e1',
+                            padding: 20,
+                            usePointStyle: true,
+                            pointStyle: 'circle'
+                        }
+                    }
+                }
+            }
+        });
+
+        // 2. Family Member Pie Chart
+        new Chart(document.getElementById('familyChart'), {
+            type: 'doughnut',
+            data: {
+                labels: ['You', 'Spouse', 'Kids'],
+                datasets: [{
+                    data: [4200, 3100, 1600],
+                    backgroundColor: [
+                        '#06b6d4',
+                        '#0d9488',
+                        '#8b5cf6'
+                    ],
+                    borderWidth: 3,
+                    borderColor: 'rgba(15, 23, 42, 0.8)',
+                    hoverBorderWidth: 4,
+                    hoverBorderColor: '#fff'
+                }]
+            },
+            options: {
+                responsive: true,
+                maintainAspectRatio: true,
+                plugins: {
+                    legend: {
+                        position: 'bottom',
+                        labels: {
+                            font: {size: 13, weight: '600'},
+                            color: '#cbd5e1',
+                            padding: 20,
+                            usePointStyle: true,
+                            pointStyle: 'circle'
+                        }
+                    }
+                }
+            }
+        });
+
+        // 3. Monthly Trend Line Chart
+        const trendCtx = document.getElementById('trendChart').getContext('2d');
+        const gradientBg = trendCtx.createLinearGradient(0, 0, 0, 200);
+        gradientBg.addColorStop(0, 'rgba(6, 182, 212, 0.3)');
+        gradientBg.addColorStop(1, 'rgba(6, 182, 212, 0.01)');
+
+        new Chart(document.getElementById('trendChart'), {
+            type: 'line',
+            data: {
+                labels: ['August', 'September', 'October'],
+                datasets: [{
+                    label: 'Total Expenses',
+                    data: [7800, 8200, 8900],
+                    borderColor: colors.primary,
+                    backgroundColor: gradientBg,
+                    borderWidth: 3,
+                    fill: true,
+                    tension: 0.5,
+                    pointRadius: 5,
+                    pointBackgroundColor: colors.primary,
+                    pointBorderColor: '#0f172a',
+                    pointBorderWidth: 2,
+                    pointHoverRadius: 7,
+                    pointHoverBorderWidth: 3,
+                    pointHoverBorderColor: '#fff'
+                }]
+            },
+            options: {
+                responsive: true,
+                maintainAspectRatio: true,
+                interaction: {
+                    mode: 'index',
+                    intersect: false
+                },
+                plugins: {
+                    legend: {
+                        position: 'top',
+                        labels: {
+                            font: {size: 13, weight: '600'},
+                            color: '#cbd5e1',
+                            padding: 20,
+                            usePointStyle: true
+                        }
+                    }
+                },
+                scales: {
+                    y: {
+                        beginAtZero: true,
+                        grid: {
+                            color: 'rgba(255, 255, 255, 0.05)',
+                            drawBorder: false
+                        },
+                        ticks: {
+                            font: {size: 12, weight: '500'},
+                            color: '#cbd5e1',
+                            callback: function(value) {
+                                return '₹' + value;
+                            }
+                        }
+                    },
+                    x: {
+                        grid: {
+                            display: false,
+                            drawBorder: false
+                        },
+                        ticks: {
+                            font: {size: 12, weight: '500'},
+                            color: '#cbd5e1'
+                        }
+                    }
+                }
+            }
+        });
+
+        // 4. Farm vs Family Bar Chart
+        new Chart(document.getElementById('farmFamilyChart'), {
+            type: 'bar',
+            data: {
+                labels: ['August', 'September', 'October'],
+                datasets: [
+                    {
+                        label: 'Farm Expenses',
+                        data: [3200, 3400, 3500],
+                        backgroundColor: colors.farm,
+                        borderRadius: 8,
+                        borderSkipped: false,
+                        hoverBackgroundColor: '#dc2626'
+                    },
+                    {
+                        label: 'Family Expenses',
+                        data: [4600, 4800, 5400],
+                        backgroundColor: colors.primary,
+                        borderRadius: 8,
+                        borderSkipped: false,
+                        hoverBackgroundColor: '#0891b2'
+                    }
+                ]
+            },
+            options: {
+                responsive: true,
+                maintainAspectRatio: true,
+                plugins: {
+                    legend: {
+                        position: 'top',
+                        labels: {
+                            font: {size: 13, weight: '600'},
+                            color: '#cbd5e1',
+                            padding: 20,
+                            usePointStyle: true
+                        }
+                    }
+                },
+                scales: {
+                    y: {
+                        beginAtZero: true,
+                        grid: {
+                            color: 'rgba(255, 255, 255, 0.05)',
+                            drawBorder: false
+                        },
+                        ticks: {
+                            font: {size: 12, weight: '500'},
+                            color: '#cbd5e1',
+                            callback: function(value) {
+                                return '₹' + value;
+                            }
+                        }
+                    },
+                    x: {
+                        grid: {
+                            display: false,
+                            drawBorder: false
+                        },
+                        ticks: {
+                            font: {size: 12, weight: '500'},
+                            color: '#cbd5e1'
+                        }
+                    }
+                }
+            }
+        });
+
+        // 5. Category Comparison - Horizontal Bar
+        new Chart(document.getElementById('comparisonChart'), {
+            type: 'bar',
+            data: {
+                labels: ['Farm Supplies', 'Food', 'Utilities', 'Travel'],
+                datasets: [
+                    {
+                        label: 'August',
+                        data: [3000, 2500, 1200, 1100],
+                        backgroundColor: '#06b6d4',
+                        borderRadius: 8,
+                        borderSkipped: false,
+                        hoverBackgroundColor: '#0891b2'
+                    },
+                    {
+                        label: 'September',
+                        data: [3200, 2700, 1100, 1200],
+                        backgroundColor: '#0d9488',
+                        borderRadius: 8,
+                        borderSkipped: false,
+                        hoverBackgroundColor: '#0a7e6c'
+                    },
+                    {
+                        label: 'October',
+                        data: [3500, 2800, 1200, 1400],
+                        backgroundColor: '#8b5cf6',
+                        borderRadius: 8,
+                        borderSkipped: false,
+                        hoverBackgroundColor: '#7c3aed'
+                    }
+                ]
+            },
+            options: {
+                responsive: true,
+                maintainAspectRatio: true,
+                indexAxis: 'y',
+                plugins: {
+                    legend: {
+                        position: 'top',
+                        labels: {
+                            font: {size: 13, weight: '600'},
+                            color: '#cbd5e1',
+                            padding: 20,
+                            usePointStyle: true
+                        }
+                    }
+                },
+                scales: {
+                    x: {
+                        beginAtZero: true,
+                        grid: {
+                            color: 'rgba(255, 255, 255, 0.05)',
+                            drawBorder: false
+                        },
+                        ticks: {
+                            font: {size: 12, weight: '500'},
+                            color: '#cbd5e1',
+                            callback: function(value) {
+                                return '₹' + value;
+                            }
+                        }
+                    },
+                    y: {
+                        grid: {
+                            display: false,
+                            drawBorder: false
+                        },
+                        ticks: {
+                            font: {size: 12, weight: '500'},
+                            color: '#cbd5e1'
+                        }
+                    }
+                }
+            }
+        });
+    </script>
+</body>
+</html>
