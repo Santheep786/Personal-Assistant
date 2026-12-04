@@ -58,6 +58,17 @@ export interface Transaction extends VersionFields {
   pendingAction?: string;
   loanId?: string;
   loanInstallmentDate?: string;
+  _extra?: Record<string, string>;
+}
+
+export interface LoanPaymentDetails {
+  amount: number;
+  date: string; // YYYY-MM-DD
+  category: 'Loan EMI' | 'Loan Interest' | 'Loan Foreclosure';
+  paymentMethod: string;
+  paidBy: string;
+  fromWhom: string;
+  notes?: string;
 }
 
 export type LoanMode = 'EMI' | 'Renewable - interest only';
@@ -81,6 +92,7 @@ export interface Loan extends VersionFields {
   foreclosureDate?: string;
   foreclosureAmount?: number;
   loanOrder?: number;
+  _extra?: Record<string, string>;
 }
 
 export type ReminderType = 'Birthday' | 'Insurance Renewal' | 'Recharge' | 'Subscription' | 'Other';
@@ -97,6 +109,7 @@ export interface Reminder extends VersionFields {
   remindDaysBefore: number;
   notes: string;
   completed: boolean;
+  _extra?: Record<string, string>;
 }
 
 export interface MilkUser extends VersionFields {
@@ -106,6 +119,7 @@ export interface MilkUser extends VersionFields {
   milkUsageType: string;
   createdDate: string;
   notes: string;
+  _extra?: Record<string, string>;
 }
 
 export interface AnimalLog extends VersionFields {
@@ -117,6 +131,7 @@ export interface AnimalLog extends VersionFields {
   stage: string;
   logDate: string;
   notes: string;
+  _extra?: Record<string, string>;
 }
 
 export interface HatchingRecord extends VersionFields {
@@ -128,6 +143,7 @@ export interface HatchingRecord extends VersionFields {
   lastUpdated: string;
   hatchingStatus: 'Incubating' | 'Hatched' | 'Failed';
   notes: string;
+  _extra?: Record<string, string>;
 }
 
 export interface BankAccountInfo {
@@ -237,6 +253,7 @@ export interface LedgerSettings {
   weeklyWorkPlan: WeeklyPlanDay[];
   dailyTasks: DailyTask[];
   familyBudgets?: BudgetMap;
+  extraKeys?: Record<string, string>;
 }
 
 export type BudgetScope = 'home' | 'family';
@@ -257,6 +274,8 @@ export interface PortfolioItem {
   targetWeight: number;
   notes: string;
   updatedAt: string;
+  _formulas?: Record<string, string>;
+  _extra?: Record<string, string>;
 }
 
 export interface MFItem {
@@ -281,6 +300,7 @@ export interface MFItem {
   schemeCode: string;
   valuationMode?: 'live' | 'manual' | 'actual';
   valuationDate?: string;
+  _extra?: Record<string, string>;
 }
 
 export interface ETFItem {
@@ -303,6 +323,22 @@ export interface ETFItem {
   remindDaysBefore: number;
   monthlyAmount?: number;
   contributions?: string;
+  _formulas?: Record<string, string>;
+  _extra?: Record<string, string>;
+}
+
+export interface MarketDataRow {
+  symbol: string;
+  name: string;
+  assetType: string;
+  exchange: string;
+  livePrice: number;
+  previousClose: number;
+  change: number;
+  changePct: number;
+  updatedAt: string;
+  _formulas?: Record<string, string>;
+  _extra?: Record<string, string>;
 }
 
 export interface StockDataRow {
@@ -329,7 +365,14 @@ export interface StockDataRow {
   roce?: number;
   debtEquity: number;
   fcfPositive: boolean;
+  volumeProfile?: number;
+  bullishOb?: boolean;
+  bosConfirmed?: boolean;
+  correlation?: number;
+  winRate?: number;
+  risk?: number;
   updatedAt: string;
+  _extra?: Record<string, string>;
 }
 
 export interface DeletedRecord {
@@ -367,6 +410,37 @@ export interface AnimalEntry {
   sourceSubcategory: string;
 }
 
+export interface TabSyncAudit {
+  tab: string;
+  sheetRows: number;
+  activeSheetRecords: number;
+  appRecords: number;
+  onlyInSheet: number;
+  onlyInApp: number;
+  modifiedDiffs: number;
+  skippedRows: number;
+  skippedSamples: string[];
+  archivedOrSuperseded: number;
+  formulaErrors: number;
+  extraColumns: string[];
+  notes: string[];
+}
+
+export interface ExtraTabAudit {
+  title: string;
+  nonEmptyRows: number;
+  headers: string[];
+}
+
+export interface SyncAuditReport {
+  checkedAt: string;
+  spreadsheetId: string;
+  inSync: boolean;
+  totalIssues: number;
+  tabs: TabSyncAudit[];
+  extraTabs: ExtraTabAudit[];
+}
+
 export interface LedgerState {
   transactions: Transaction[];
   loans: Loan[];
@@ -379,6 +453,7 @@ export interface LedgerState {
   portfolio: PortfolioItem[];
   mfPortfolio: MFItem[];
   etfPortfolio: ETFItem[];
+  marketData?: MarketDataRow[];
   stockData: StockDataRow[];
   deletedRecords: DeletedRecord[];
   pendingApprovals: PendingApproval[];

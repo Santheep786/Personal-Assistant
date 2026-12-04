@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Activity, Bot, Plus, RefreshCw, ShieldAlert, Trash2 } from 'lucide-react';
 import type { LedgerState } from '../../types/ledger';
-import { formatINR, formatINRShort } from '../../lib/ledgerMath';
+import { etfValuation, formatINR, formatINRShort, mfValuation, stockValuation } from '../../lib/ledgerMath';
 import { ConfirmModal, EmptyState, MetricTile, Panel, SectionHeading } from '../ui';
 
 interface QuantHolding {
@@ -138,27 +138,18 @@ export function PortfolioHealthTab({
   };
 
   const unifiedRows = [
-    ...state.portfolio.map((p) => ({
-      kind: 'Equity',
-      name: p.symbol,
-      invested: p.quantity * p.avgCost,
-      value: p.marketValue || p.quantity * p.avgCost,
-      pnl: p.pnl,
-    })),
-    ...state.mfPortfolio.map((m) => ({
-      kind: 'Mutual Fund',
-      name: m.name,
-      invested: m.invested,
-      value: m.marketValue,
-      pnl: m.pnl,
-    })),
-    ...state.etfPortfolio.map((e) => ({
-      kind: 'ETF',
-      name: e.symbol,
-      invested: e.quantity * e.avgCost,
-      value: e.marketValue,
-      pnl: e.pnl,
-    })),
+    ...state.portfolio.map((p) => {
+      const v = stockValuation(p);
+      return { kind: 'Equity', name: p.symbol, invested: v.invested, value: v.marketValue, pnl: v.pnl };
+    }),
+    ...state.mfPortfolio.map((m) => {
+      const v = mfValuation(m);
+      return { kind: 'Mutual Fund', name: m.name, invested: v.invested, value: v.marketValue, pnl: v.pnl };
+    }),
+    ...state.etfPortfolio.map((e) => {
+      const v = etfValuation(e);
+      return { kind: 'ETF', name: e.symbol, invested: v.invested, value: v.marketValue, pnl: v.pnl };
+    }),
   ];
   const totalInv = unifiedRows.reduce((s, r) => s + r.invested, 0);
   const totalVal = unifiedRows.reduce((s, r) => s + r.value, 0);
@@ -166,18 +157,28 @@ export function PortfolioHealthTab({
 
   const maxSingleWeight = totalVal > 0
     ? Math.max(...unifiedRows.map((r) => (r.value / totalVal) * 100), 0)
-    : 100;
-  const diversificationScore = Math.max(15, Math.min(100, Math.round(115 - maxSingleWeight * 1.4)));
+    : 0;
+  const diversificationScore = unifiedRows.length > 0 && totalVal > 0
+    ? Math.max(15, Math.min(100, Math.round(115 - maxSingleWeight * 1.4)))
+    : 0;
   const scoredHealth = healthRows.filter((r) => r.technical_health?.overall_score != null);
   const trendScore = scoredHealth.length
     ? Math.round(
         scoredHealth.reduce((s, r) => s + Number(r.technical_health?.overall_score || 0) * 10, 0) /
           scoredHealth.length
       )
-    : Math.min(85, Math.max(40, state.stockData.filter((s) => s.stage2).length * 25));
-  const momentumScore = Math.min(95, Math.max(35, state.stockData.filter((s) => s.momentum).length * 28));
-  const qualityScore = Math.min(95, Math.max(40, state.stockData.filter((s) => s.roe >= 15 && s.fcfPositive).length * 28));
-  const drawdownSafety = Math.max(20, Math.min(95, Math.round(90 - Math.max(0, maxSingleWeight - 20) * 1.2)));
+    : state.stockData.length > 0
+      ? Math.min(85, Math.round((state.stockData.filter((s) => s.stage2).length / state.stockData.length) * 100))
+      : 0;
+  const momentumScore = state.stockData.length > 0
+    ? Math.min(95, Math.round((state.stockData.filter((s) => s.momentum).length / state.stockData.length) * 100))
+    : 0;
+  const qualityScore = state.stockData.length > 0
+    ? Math.min(95, Math.round((state.stockData.filter((s) => s.roe >= 15 && s.fcfPositive).length / state.stockData.length) * 100))
+    : 0;
+  const drawdownSafety = unifiedRows.length > 0 && totalVal > 0
+    ? Math.max(20, Math.min(95, Math.round(90 - Math.max(0, maxSingleWeight - 20) * 1.2)))
+    : 0;
 
   const axes = [
     { label: 'Trend', val: trendScore },
@@ -253,7 +254,7 @@ export function PortfolioHealthTab({
                   cy={cy}
                   r={(ring / 100) * maxR}
                   fill="none"
-                  stroke="#E4DDD0"
+                  className="stroke-[#E4DDD0] dark:stroke-[#27354A]"
                   strokeDasharray="3 3"
                 />
               ))}
@@ -265,7 +266,7 @@ export function PortfolioHealthTab({
                 const ly = cy + (maxR + 18) * Math.sin(angle);
                 return (
                   <g key={ax.label}>
-                    <line x1={cx} y1={cy} x2={x2} y2={y2} stroke="#D6CEC0" strokeWidth="1" />
+                    <line x1={cx} y1={cy} x2={x2} y2={y2} className="stroke-[#D6CEC0] dark:stroke-[#32435C]" strokeWidth="1" />
                     <text
                       x={lx}
                       y={ly}
@@ -333,9 +334,9 @@ export function PortfolioHealthTab({
 
           <div className="p-3 rounded-lg bg-[#FAF8F3] dark:bg-[#1A2538] border border-[#E4DDD0] dark:border-[#27354A] flex flex-wrap items-center justify-between gap-4 text-xs">
             <div className="flex items-center gap-2">
-              <ShieldAlert className="w-4 h-4 text-[#B87914]" />
+              <ShieldAlert className="w-4 h-4 text-[#B87914] dark:text-[#E7A83B]" />
               <span className="font-semibold text-[#192231] dark:text-[#EEF2F7]">Swing Volatility Guard Multiplier:</span>
-              <span className="font-mono-num font-bold text-[#2F6647]">{swingMultiplier.toFixed(2)}×</span>
+              <span className="font-mono-num font-bold text-[#2F6647] dark:text-[#57B67D]">{swingMultiplier.toFixed(2)}×</span>
             </div>
             <input
               type="range"
@@ -352,7 +353,7 @@ export function PortfolioHealthTab({
             />
           </div>
 
-          {healthError && <p className="text-xs text-[#B83B3B]">{healthError}</p>}
+          {healthError && <p className="text-xs text-[#B83B3B] dark:text-[#EA7373]">{healthError}</p>}
 
           {healthRows.length === 0 ? (
             <EmptyState
@@ -393,7 +394,7 @@ export function PortfolioHealthTab({
                       <tr key={row.symbol}>
                         <td className="py-2 pr-3 font-semibold text-[#192231] dark:text-[#EEF2F7]">
                           {row.symbol}
-                          <span className="block text-[10px] font-normal text-[#535E70]">{row.data_source}</span>
+                          <span className="block text-[10px] font-normal text-[#535E70] dark:text-[#A6B3C6]">{row.data_source}</span>
                         </td>
                         <td className="py-2 pr-3 text-right font-mono-num">{row.quantity}</td>
                         <td className="py-2 pr-3 text-right font-mono-num">
@@ -411,12 +412,12 @@ export function PortfolioHealthTab({
                         ) : (
                           <>
                             <td className="py-2 pr-3 text-right font-mono-num">{dd != null ? `${dd}/10` : 'N/A'}</td>
-                            <td className={`py-2 pr-3 text-right font-mono-num font-semibold ${(row.live_unrealized_pnl ?? 0) >= 0 ? 'text-[#2F6647]' : 'text-[#B83B3B]'}`}>
+                            <td className={`py-2 pr-3 text-right font-mono-num font-semibold ${(row.live_unrealized_pnl ?? 0) >= 0 ? 'text-[#2F6647] dark:text-[#57B67D]' : 'text-[#B83B3B] dark:text-[#EA7373]'}`}>
                               {row.live_unrealized_pnl != null ? formatINR(row.live_unrealized_pnl) : 'N/A'}
                             </td>
                           </>
                         )}
-                        <td className="py-2 text-right font-mono-num font-semibold text-[#2F6647]">
+                        <td className="py-2 text-right font-mono-num font-semibold text-[#2F6647] dark:text-[#57B67D]">
                           {row.technical_health?.overall_score != null ? `${row.technical_health.overall_score}/10` : 'N/A'}
                         </td>
                       </tr>
@@ -434,7 +435,7 @@ export function PortfolioHealthTab({
           <SectionHeading
             title="Quant Watchlist & Holdings (/api/quant-portfolio)"
             subtitle="Local JSON store positions used for stock-health & screener evaluations"
-            action={<Activity className="w-4 h-4 text-[#2F6647]" />}
+            action={<Activity className="w-4 h-4 text-[#2F6647] dark:text-[#57B67D]" />}
           />
           <form
             onSubmit={async (e) => {
@@ -480,7 +481,7 @@ export function PortfolioHealthTab({
                   <button
                     type="button"
                     onClick={() => setDeleteHoldingTarget(h)}
-                    className="p-1 text-[#535E70] hover:text-[#B83B3B]"
+                    className="p-1 text-[#535E70] dark:text-[#A6B3C6] hover:text-[#B83B3B] dark:hover:text-[#EA7373]"
                     aria-label={`Remove ${h.symbol}`}
                   >
                     <Trash2 className="w-3.5 h-3.5" />
@@ -495,7 +496,7 @@ export function PortfolioHealthTab({
           <SectionHeading
             title="Custom AI Portfolio Analyser"
             subtitle="Reviews unified Equities + MF + ETF concentration & risk"
-            action={<Bot className="w-4 h-4 text-[#2F6647]" />}
+            action={<Bot className="w-4 h-4 text-[#2F6647] dark:text-[#57B67D]" />}
           />
           <form onSubmit={runCustomPortfolioAI} className="space-y-3">
             <input
@@ -540,7 +541,7 @@ export function PortfolioHealthTab({
                     <td className="py-2 pr-3 text-right font-mono-num">{formatINR(row.invested)}</td>
                     <td className="py-2 pr-3 text-right font-mono-num font-semibold">{formatINR(row.value)}</td>
                     <td className="py-2 pr-3 text-right font-mono-num">{weight.toFixed(1)}%</td>
-                    <td className={`py-2 text-right font-mono-num font-semibold ${row.pnl >= 0 ? 'text-[#2F6647]' : 'text-[#B83B3B]'}`}>
+                    <td className={`py-2 text-right font-mono-num font-semibold ${row.pnl >= 0 ? 'text-[#2F6647] dark:text-[#57B67D]' : 'text-[#B83B3B] dark:text-[#EA7373]'}`}>
                       {row.pnl >= 0 ? '+' : ''}{formatINR(row.pnl)}
                     </td>
                   </tr>

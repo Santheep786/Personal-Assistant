@@ -1,12 +1,15 @@
 import React, { useEffect, useState } from 'react';
 import {
+  AlertTriangle,
   Bell,
   Check,
+  CheckCircle2,
   CloudUpload,
   Compass,
   CreditCard,
   Download,
   Edit3,
+  ExternalLink,
   Eye,
   FileSpreadsheet,
   Landmark,
@@ -14,7 +17,9 @@ import {
   Moon,
   PiggyBank,
   Plus,
+  RefreshCw,
   RotateCcw,
+  Search,
   Shield,
   ShoppingBasket,
   Sprout,
@@ -33,6 +38,7 @@ import type {
   LedgerState,
   PendingApproval,
   RecordVisibility,
+  SyncAuditReport,
   TabKey,
   Transaction,
   TransactionType,
@@ -44,8 +50,11 @@ import {
   FAMILY_MODULE_OPTIONS,
   INCOME_CATEGORIES,
   normalizeAccessEmails,
+  ownerDisplayName,
 } from '../lib/defaults';
-import { fmtDateHuman, formatINR, uid } from '../lib/ledgerMath';
+import { fmtDateHuman, formatINR, todayISO, uid } from '../lib/ledgerMath';
+import { DEFAULT_GOOGLE_OAUTH_CLIENT_ID, getAuthDiagnostics } from '../lib/firebaseAuth';
+import { extractSpreadsheetId, type DriveSpreadsheetInfo } from '../lib/googleSheets';
 import { ConfirmModal, EmptyState, GoogleSignInButton, Panel, SectionHeading } from './ui';
 
 // === 1. MORE HUB (Full Workspace Modules, Theme Toggle, Quick Add, Banks/FY Editor, CSV Export, Extended Clear) ===
@@ -58,16 +67,25 @@ export function MoreHubView({
   previewUserEmail = '',
   onSetPreviewUser,
   googleTokenReady,
+  sheetConnectError = '',
+  availableSheets = [],
+  syncAudit = null,
+  sheetBusy = false,
   offlineQueueCount,
   pendingCount = 0,
   theme = 'light',
   onToggleTheme,
   onQuickAdd,
   onSignInGoogle,
+  onUpdateOAuthClientId,
   onSignOutGoogle,
   onSyncPush,
   onSyncPull,
+  onAuditSync,
+  onReconcileSyncAll,
+  onLinkSpreadsheet,
   onCreateSheet,
+  onRefreshSheets,
   onBackupDrive,
   onUpdateSettings,
   onImportFullBackup,
@@ -82,43 +100,67 @@ export function MoreHubView({
   previewUserEmail?: string;
   onSetPreviewUser?: (email: string) => void;
   googleTokenReady: boolean;
+  sheetConnectError?: string;
+  availableSheets?: DriveSpreadsheetInfo[];
+  syncAudit?: SyncAuditReport | null;
+  sheetBusy?: boolean;
   offlineQueueCount: number;
   pendingCount?: number;
   theme?: 'light' | 'dark';
   onToggleTheme?: () => void;
-  onQuickAdd?: (text: string) => void;
-  onSignInGoogle: () => void;
+  onQuickAdd?: (text: string) => Promise<void> | void;
+  onSignInGoogle: (mode?: 'gis' | 'firebase') => Promise<void> | void;
+  onUpdateOAuthClientId?: (clientId: string) => void;
   onSignOutGoogle: () => void;
-  onSyncPush: () => void;
-  onSyncPull: () => void;
-  onCreateSheet: () => void;
-  onBackupDrive: () => void;
-  onUpdateSettings: (next: LedgerSettings) => void;
-  onImportFullBackup: (next: LedgerState) => void;
-  onClearSection: (section: 'transactions' | 'loans' | 'reminders' | 'farm' | 'budgets' | 'portfolio') => void;
+  onSyncPush: () => Promise<void> | void;
+  onSyncPull: () => Promise<void> | void;
+  onAuditSync?: () => Promise<SyncAuditReport | null> | void;
+  onReconcileSyncAll?: () => Promise<void> | void;
+  onLinkSpreadsheet?: (sheetId: string) => Promise<void> | void;
+  onCreateSheet: () => Promise<void> | void;
+  onRefreshSheets?: () => Promise<void> | void;
+  onBackupDrive: () => Promise<void> | void;
+  onUpdateSettings: (next: LedgerSettings) => Promise<void> | void;
+  onImportFullBackup: (next: LedgerState) => Promise<void> | void;
+  onClearSection: (section: 'transactions' | 'loans' | 'reminders' | 'farm' | 'budgets' | 'portfolio') => Promise<void> | void;
   goToTab: (tab: TabKey) => void;
 }) {
   const [sheetIdInput, setSheetIdInput] = useState(state.settings.spreadsheetId || '');
+  const [ownerNameInput, setOwnerNameInput] = useState(state.settings.ownerProfile?.name || '');
   const [ownerEmailInput, setOwnerEmailInput] = useState(state.settings.ownerEmail || '');
   const [fyInput, setFyInput] = useState(String(state.settings.fyStartYear));
+  const [oauthClientInput, setOauthClientInput] = useState(() => getAuthDiagnostics().clientId);
+  const [copiedOrigin, setCopiedOrigin] = useState(false);
   const [newBankName, setNewBankName] = useState('');
   const [newAccessEmail, setNewAccessEmail] = useState('');
   const [accessError, setAccessError] = useState('');
+  const [hubError, setHubError] = useState('');
+  const [hubBusy, setHubBusy] = useState(false);
   const [quickText, setQuickText] = useState('');
   const [confirmAction, setConfirmAction] = useState<{
     title: string;
     message: string;
     label: string;
     destructive?: boolean;
-    run: () => void;
+    run: () => Promise<void> | void;
   } | null>(null);
 
   useEffect(() => {
     setSheetIdInput(state.settings.spreadsheetId || '');
+    setOwnerNameInput(state.settings.ownerProfile?.name || '');
     setOwnerEmailInput(state.settings.ownerEmail || '');
     setFyInput(String(state.settings.fyStartYear));
-  }, [state.settings.spreadsheetId, state.settings.ownerEmail, state.settings.fyStartYear]);
+  }, [
+    state.settings.spreadsheetId,
+    state.settings.ownerProfile?.name,
+    state.settings.ownerEmail,
+    state.settings.fyStartYear,
+  ]);
 
+  const ownerLabel = ownerDisplayName(state.settings);
+  const currentFamilyMember = (state.settings.familyMembers || []).find(
+    (m) => m.email.trim().toLowerCase() === (userEmail || '').trim().toLowerCase()
+  );
   const authorizedFamilyEmails = normalizeAccessEmails([
     ...(state.settings.accessEmails || []),
     ...(state.settings.familyMembers || []).map((m) => m.email),
@@ -173,7 +215,7 @@ export function MoreHubView({
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `ledger-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    a.download = `ledger-backup-${todayISO()}.json`;
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -191,7 +233,7 @@ export function MoreHubView({
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `ledger-transactions-${new Date().toISOString().slice(0, 10)}.csv`;
+    a.download = `ledger-transactions-${todayISO()}.csv`;
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -219,8 +261,7 @@ export function MoreHubView({
       <header className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <p className="text-xs font-medium text-[#535E70] dark:text-[#A6B3C6]">
-            Signed in: {userEmail || 'Local Household Mode'} · Role: {userRole === 'owner' ? 'Owner (Full Access)' : 'Family Member'}
-            {offlineQueueCount > 0 ? ` · ${offlineQueueCount} queued changes` : ''}
+            Signed in: {userEmail || 'Not signed in (Google Sheets required)'} · Account: {userRole === 'owner' ? `${ownerLabel} (Full Access)` : currentFamilyMember?.name?.trim() || 'Family Member'}
           </p>
           <h1 className="font-display text-3xl font-semibold text-[#192231] dark:text-[#EEF2F7] mt-1">Workspace & Settings</h1>
         </div>
@@ -241,28 +282,39 @@ export function MoreHubView({
         <Panel>
           <SectionHeading
             title="Quick Entry Shorthand"
-            subtitle='Type something like "500 groceries cash" or "72000 salary icici" to log immediately'
-            action={<Zap className="w-4 h-4 text-[#B87914]" />}
+            subtitle='Type something like "500 groceries cash" or "72000 salary bank" to log directly to Google Sheets'
+            action={<Zap className="w-4 h-4 text-[#B87914] dark:text-[#E7A83B]" />}
           />
           <form
-            onSubmit={(e) => {
+            onSubmit={async (e) => {
               e.preventDefault();
               if (!quickText.trim()) return;
-              onQuickAdd(quickText.trim());
-              setQuickText('');
+              setHubError('');
+              setHubBusy(true);
+              try {
+                await onQuickAdd(quickText.trim());
+                setQuickText('');
+              } catch (err) {
+                setHubError(err instanceof Error ? err.message : 'Failed to save quick entry to Google Sheets.');
+              } finally {
+                setHubBusy(false);
+              }
             }}
             className="flex flex-wrap gap-2.5"
           >
             <input
               value={quickText}
               onChange={(e) => setQuickText(e.target.value)}
-              placeholder='e.g. "450 vegetables upi" or "1800 fuel icici credit card"'
+              placeholder='e.g. "450 vegetables upi" or "1800 fuel credit card"'
               className="flex-1 min-w-[240px] px-3.5 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-xs"
             />
-            <button type="submit" className="px-4 py-2 rounded-lg bg-[#2F6647] text-white text-xs font-semibold hover:bg-[#255239]">
+            <button type="submit" disabled={hubBusy} className="px-4 py-2 rounded-lg bg-[#2F6647] text-white text-xs font-semibold hover:bg-[#255239] disabled:opacity-60">
               Quick Add Transaction
             </button>
           </form>
+          {hubError && (
+            <p className="mt-2.5 text-xs font-medium text-[#B83B3B] dark:text-[#EA7373]">{hubError}</p>
+          )}
         </Panel>
       )}
 
@@ -314,16 +366,52 @@ export function MoreHubView({
         <SectionHeading
           title="Google Sheets & Drive Sync"
           subtitle="Connect your Google account to read/write your household spreadsheet and save Drive backups"
-          action={<FileSpreadsheet className="w-4 h-4 text-[#2F6647]" />}
+          action={<FileSpreadsheet className="w-4 h-4 text-[#2F6647] dark:text-[#57B67D]" />}
         />
         <div className="space-y-4">
+          <div className="px-3.5 py-2.5 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="text-[#192231] dark:text-[#EEF2F7] font-medium">
+              {!googleTokenReady
+                ? userEmail
+                  ? `Session expired for ${userEmail} — click Connect Google Sheets to resume live sync.`
+                  : 'Not connected to Google Sheets.'
+                : state.settings.spreadsheetId.trim()
+                  ? `Connected as ${userEmail} · Linked Sheet: ${state.settings.spreadsheetId.trim()}`
+                  : `Signed in as ${userEmail} · No Google Sheet linked yet.`}
+            </span>
+            {state.settings.spreadsheetId.trim() && (
+              <a
+                href={`https://docs.google.com/spreadsheets/d/${encodeURIComponent(extractSpreadsheetId(state.settings.spreadsheetId))}/edit`}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1 font-semibold text-[#2F6647] dark:text-[#57B67D] hover:underline shrink-0"
+              >
+                Open Sheet
+                <ExternalLink className="w-3.5 h-3.5" />
+              </a>
+            )}
+          </div>
+
           <div className="flex flex-wrap items-center gap-3">
             {!googleTokenReady ? (
-              <GoogleSignInButton onClick={onSignInGoogle} label="Connect Google Sheets" />
+              <>
+                <GoogleSignInButton onClick={() => void onSignInGoogle('gis')} loading={sheetBusy} label="Connect Google Sheets" />
+                {getAuthDiagnostics().hasFirebaseFallback && (
+                  <button
+                    type="button"
+                    disabled={sheetBusy}
+                    onClick={() => void onSignInGoogle('firebase')}
+                    className="px-3.5 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-xs font-semibold text-[#192231] dark:text-[#EEF2F7] hover:bg-[#EFE9DC] dark:hover:bg-[#223047] disabled:opacity-50"
+                  >
+                    Use Built-in Google Sign-In
+                  </button>
+                )}
+              </>
             ) : (
               <>
                 <button
                   type="button"
+                  disabled={hubBusy || sheetBusy || !state.settings.spreadsheetId.trim()}
                   onClick={() =>
                     setConfirmAction({
                       title: 'Pull Latest Data from Google Sheets?',
@@ -332,12 +420,13 @@ export function MoreHubView({
                       run: onSyncPull,
                     })
                   }
-                  className="px-4 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-white dark:bg-[#1A2538] text-xs font-semibold text-[#192231] dark:text-[#EEF2F7]"
+                  className="px-4 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-white dark:bg-[#1A2538] text-xs font-semibold text-[#192231] dark:text-[#EEF2F7] disabled:opacity-50"
                 >
                   Pull from Sheet
                 </button>
                 <button
                   type="button"
+                  disabled={hubBusy || sheetBusy || !state.settings.spreadsheetId.trim()}
                   onClick={() =>
                     setConfirmAction({
                       title: 'Push Workspace Changes to Google Sheets?',
@@ -346,26 +435,65 @@ export function MoreHubView({
                       run: onSyncPush,
                     })
                   }
-                  className="px-4 py-2 rounded-lg bg-[#2F6647] text-white text-xs font-semibold hover:bg-[#255239]"
+                  className="px-4 py-2 rounded-lg bg-[#2F6647] text-white text-xs font-semibold hover:bg-[#255239] disabled:opacity-50"
                 >
                   Push Changes to Sheet
                 </button>
+                {onAuditSync && (
+                  <button
+                    type="button"
+                    disabled={hubBusy || sheetBusy || !state.settings.spreadsheetId.trim()}
+                    onClick={onAuditSync}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-white dark:bg-[#1A2538] text-xs font-semibold text-[#192231] dark:text-[#EEF2F7] disabled:opacity-50"
+                  >
+                    <Search className="w-3.5 h-3.5" /> Check Sheet Sync
+                  </button>
+                )}
+                {onReconcileSyncAll && (
+                  <button
+                    type="button"
+                    disabled={hubBusy || sheetBusy || !state.settings.spreadsheetId.trim()}
+                    onClick={() =>
+                      setConfirmAction({
+                        title: 'Reconcile & Sync All Data?',
+                        message: 'Merge missing Google Sheets records into the app, keep formulas and extra columns intact, and sync any unpushed workspace records back to Google Sheets?',
+                        label: 'Sync All Now',
+                        run: onReconcileSyncAll,
+                      })
+                    }
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#192231] dark:bg-[#2F6647] text-white text-xs font-semibold hover:opacity-90 disabled:opacity-50"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" /> Sync All (Reconcile)
+                  </button>
+                )}
                 <button
                   type="button"
+                  disabled={hubBusy || sheetBusy}
                   onClick={() =>
                     setConfirmAction({
                       title: 'Create New Ledger Spreadsheet?',
-                      message: 'Create a brand-new Google Sheet pre-configured with all 14 Ledger tabs in your Google Drive?',
+                      message: 'Create a brand-new Google Sheet pre-configured with all 15 Ledger tabs in your Google Drive?',
                       label: 'Create Spreadsheet',
                       run: onCreateSheet,
                     })
                   }
-                  className="px-4 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-xs font-semibold text-[#192231] dark:text-[#EEF2F7]"
+                  className="px-4 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-xs font-semibold text-[#192231] dark:text-[#EEF2F7] disabled:opacity-50"
                 >
-                  Create New Sheet
+                  {sheetBusy ? 'Working...' : 'Create New Sheet'}
                 </button>
+                {onRefreshSheets && (
+                  <button
+                    type="button"
+                    disabled={hubBusy || sheetBusy}
+                    onClick={onRefreshSheets}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-xs font-semibold text-[#192231] dark:text-[#EEF2F7] disabled:opacity-50"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" /> Find My Sheets
+                  </button>
+                )}
                 <button
                   type="button"
+                  disabled={hubBusy || sheetBusy}
                   onClick={() =>
                     setConfirmAction({
                       title: 'Upload JSON Backup to Google Drive?',
@@ -374,14 +502,14 @@ export function MoreHubView({
                       run: onBackupDrive,
                     })
                   }
-                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-xs font-semibold text-[#192231] dark:text-[#EEF2F7]"
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-xs font-semibold text-[#192231] dark:text-[#EEF2F7] disabled:opacity-50"
                 >
                   <CloudUpload className="w-3.5 h-3.5" /> Backup to Drive
                 </button>
                 <button
                   type="button"
                   onClick={onSignOutGoogle}
-                  className="px-3.5 py-2 rounded-lg text-xs font-semibold text-[#B83B3B] hover:bg-[#FCEAEA]"
+                  className="px-3.5 py-2 rounded-lg text-xs font-semibold text-[#B83B3B] dark:text-[#EA7373] hover:bg-[#FCEAEA] dark:hover:bg-[#2B171B]"
                 >
                   Sign Out
                 </button>
@@ -389,25 +517,239 @@ export function MoreHubView({
             )}
           </div>
 
+          {sheetConnectError && (
+            <div className="px-3.5 py-2.5 rounded-lg border border-[#B83B3B]/40 bg-[#FCEAEA] dark:bg-[#2B171B] text-xs text-[#8F2424] dark:text-[#F39B9B] space-y-2">
+              <div className="font-semibold">Connection Error: {sheetConnectError}</div>
+              {!googleTokenReady && (
+                <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                  <span>
+                    Authorized JS Origin needed for custom Client ID:{' '}
+                    <code className="font-mono-num">{getAuthDiagnostics().origin}</code>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(getAuthDiagnostics().origin);
+                      setCopiedOrigin(true);
+                      window.setTimeout(() => setCopiedOrigin(false), 2000);
+                    }}
+                    className="px-2 py-0.5 rounded border border-[#B83B3B]/40 bg-white/80 dark:bg-[#131C2B] font-semibold"
+                  >
+                    {copiedOrigin ? 'Copied!' : 'Copy Origin'}
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {onUpdateOAuthClientId && !googleTokenReady && (
+            <div className="px-3.5 py-2.5 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] space-y-2 text-xs">
+              <div className="font-semibold text-[#535E70] dark:text-[#A6B3C6]">
+                Google OAuth Client ID (Current Origin: <code className="font-mono-num">{getAuthDiagnostics().origin}</code>)
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  value={oauthClientInput}
+                  onChange={(e) => setOauthClientInput(e.target.value)}
+                  placeholder={DEFAULT_GOOGLE_OAUTH_CLIENT_ID}
+                  className="flex-1 min-w-[240px] px-3 py-1.5 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-white dark:bg-[#131C2B] font-mono-num text-xs text-[#192231] dark:text-[#EEF2F7]"
+                />
+                <button
+                  type="button"
+                  onClick={() => onUpdateOAuthClientId(oauthClientInput)}
+                  className="px-3 py-1.5 rounded-lg bg-[#192231] dark:bg-[#2F6647] text-white text-xs font-semibold"
+                >
+                  Save Client ID
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOauthClientInput(DEFAULT_GOOGLE_OAUTH_CLIENT_ID);
+                    onUpdateOAuthClientId(DEFAULT_GOOGLE_OAUTH_CLIENT_ID);
+                  }}
+                  className="px-3 py-1.5 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] text-xs font-semibold text-[#535E70] dark:text-[#A6B3C6]"
+                >
+                  Reset
+                </button>
+              </div>
+            </div>
+          )}
+
+          {googleTokenReady && syncAudit && (
+            <div className="rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] p-3.5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-semibold">
+                  {syncAudit.inSync ? (
+                    <>
+                      <CheckCircle2 className="w-4 h-4 text-[#2F6647] dark:text-[#57B67D]" />
+                      <span className="text-[#2F6647] dark:text-[#57B67D]">
+                        All {syncAudit.tabs.length} Ledger tabs verified in sync with Google Sheets
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <AlertTriangle className="w-4 h-4 text-[#C6831E] dark:text-[#E2A948]" />
+                      <span className="text-[#9E6512] dark:text-[#E2A948]">
+                        {syncAudit.totalIssues} sync discrepancy / non-synced item(s) detected
+                      </span>
+                    </>
+                  )}
+                </div>
+                <span className="text-[11px] text-[#535E70] dark:text-[#A6B3C6]">
+                  Last checked: {fmtDateHuman(syncAudit.checkedAt.slice(0, 10))}
+                </span>
+              </div>
+
+              {syncAudit.extraTabs.length > 0 && (
+                <div className="px-3 py-2 rounded border border-[#C6831E]/40 bg-[#FDF5E6] dark:bg-[#2A2215] text-xs text-[#7D4F0C] dark:text-[#F0C274] space-y-1">
+                  <div className="font-semibold">
+                    Unmapped Tabs in Google Sheets ({syncAudit.extraTabs.length}) — currently not part of standard Ledger schema:
+                  </div>
+                  {syncAudit.extraTabs.map((extra) => (
+                    <div key={extra.title} className="text-[11px]">
+                      <span className="font-semibold">{extra.title}</span>: {extra.nonEmptyRows} data row(s)
+                      {extra.headers.length > 0 ? ` · Columns: ${extra.headers.slice(0, 8).join(', ')}${extra.headers.length > 8 ? '…' : ''}` : ''}
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div className="overflow-x-auto">
+                <table className="w-full text-[11px] border-collapse">
+                  <thead>
+                    <tr className="text-left text-[#535E70] dark:text-[#A6B3C6] border-b border-[#E4DDD0] dark:border-[#27354A]">
+                      <th className="py-1.5 pr-3 font-semibold">Sheet Tab</th>
+                      <th className="py-1.5 px-2 font-semibold text-right">Sheet Rows</th>
+                      <th className="py-1.5 px-2 font-semibold text-right">App</th>
+                      <th className="py-1.5 px-2 font-semibold text-right">Not in App</th>
+                      <th className="py-1.5 px-2 font-semibold text-right">Unpushed</th>
+                      <th className="py-1.5 px-2 font-semibold text-right">Diffs</th>
+                      <th className="py-1.5 px-2 font-semibold text-right">Skipped</th>
+                      <th className="py-1.5 pl-2 font-semibold">Notes</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {syncAudit.tabs.map((row) => {
+                      const hasIssue =
+                        row.onlyInSheet > 0 ||
+                        row.onlyInApp > 0 ||
+                        row.modifiedDiffs > 0 ||
+                        row.skippedRows > 0 ||
+                        row.formulaErrors > 0;
+                      const noteParts: string[] = [];
+                      if (row.archivedOrSuperseded > 0) noteParts.push(`${row.archivedOrSuperseded} archived/superseded`);
+                      if (row.formulaErrors > 0) noteParts.push(`${row.formulaErrors} formula err(s)`);
+                      if (row.extraColumns.length > 0) noteParts.push(`extra cols: ${row.extraColumns.join(', ')}`);
+                      if (row.skippedSamples.length > 0) noteParts.push(row.skippedSamples.slice(0, 2).join('; '));
+                      if (row.notes.length > 0) noteParts.push(row.notes.join('; '));
+                      return (
+                        <tr
+                          key={row.tab}
+                          className={`border-b border-[#EFE9DC] dark:border-[#27354A]/60 ${
+                            hasIssue ? 'bg-[#FDF5E6]/60 dark:bg-[#2A2215]/40' : ''
+                          }`}
+                        >
+                          <td className="py-1.5 pr-3 font-semibold text-[#192231] dark:text-[#EEF2F7]">{row.tab}</td>
+                          <td className="py-1.5 px-2 text-right font-mono-num">{row.activeSheetRecords}</td>
+                          <td className="py-1.5 px-2 text-right font-mono-num">{row.appRecords}</td>
+                          <td className={`py-1.5 px-2 text-right font-mono-num ${row.onlyInSheet > 0 ? 'font-bold text-[#C6831E] dark:text-[#F0C274]' : ''}`}>
+                            {row.onlyInSheet}
+                          </td>
+                          <td className={`py-1.5 px-2 text-right font-mono-num ${row.onlyInApp > 0 ? 'font-bold text-[#C6831E] dark:text-[#F0C274]' : ''}`}>
+                            {row.onlyInApp}
+                          </td>
+                          <td className={`py-1.5 px-2 text-right font-mono-num ${row.modifiedDiffs > 0 ? 'font-bold text-[#C6831E] dark:text-[#F0C274]' : ''}`}>
+                            {row.modifiedDiffs}
+                          </td>
+                          <td className={`py-1.5 px-2 text-right font-mono-num ${row.skippedRows > 0 ? 'font-bold text-[#B83B3B] dark:text-[#EA7373]' : ''}`}>
+                            {row.skippedRows}
+                          </td>
+                          <td className="py-1.5 pl-2 text-[#535E70] dark:text-[#A6B3C6]">
+                            {noteParts.length > 0 ? noteParts.join(' · ') : 'In sync'}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {googleTokenReady && availableSheets.length > 0 && onLinkSpreadsheet && (
+            <div className="pt-3 border-t border-[#EFE9DC] dark:border-[#27354A] space-y-2">
+              <span className="block text-xs font-semibold text-[#535E70] dark:text-[#A6B3C6]">
+                Spreadsheets Found in Your Google Drive ({availableSheets.length})
+              </span>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                {availableSheets.map((s) => {
+                  const isActive = extractSpreadsheetId(state.settings.spreadsheetId) === s.id;
+                  return (
+                    <div
+                      key={s.id}
+                      className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-xs"
+                    >
+                      <div className="min-w-0">
+                        <div className="font-semibold text-[#192231] dark:text-[#EEF2F7] truncate">{s.name}</div>
+                        <div className="font-mono-num text-[11px] text-[#535E70] dark:text-[#A6B3C6] truncate">{s.id}</div>
+                      </div>
+                      {isActive ? (
+                        <span className="px-2.5 py-1 rounded bg-[#E9F3ED] dark:bg-[#142A21] text-[#2F6647] dark:text-[#57B67D] font-semibold shrink-0">
+                          Active
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={hubBusy || sheetBusy}
+                          onClick={() =>
+                            setConfirmAction({
+                              title: `Load "${s.name}"?`,
+                              message: 'Switch this workspace to load and write directly to the selected Google Spreadsheet?',
+                              label: 'Load Sheet',
+                              run: () => onLinkSpreadsheet(s.id),
+                            })
+                          }
+                          className="px-3 py-1.5 rounded-lg bg-[#2F6647] text-white font-semibold hover:bg-[#255239] disabled:opacity-50 shrink-0"
+                        >
+                          Load Sheet
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           {userRole === 'owner' && (
             <div className="space-y-4 pt-3 border-t border-[#EFE9DC] dark:border-[#27354A]">
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
                 <label className="block text-xs">
-                  <span className="block font-semibold text-[#535E70] dark:text-[#A6B3C6] mb-1">Google Spreadsheet ID</span>
+                  <span className="block font-semibold text-[#535E70] dark:text-[#A6B3C6] mb-1">Google Spreadsheet ID or URL</span>
                   <input
                     value={sheetIdInput}
                     onChange={(e) => setSheetIdInput(e.target.value)}
-                    placeholder="Paste Google Sheet ID"
+                    placeholder="Paste Google Sheet URL or ID"
                     className="w-full px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num text-xs"
                   />
                 </label>
                 <label className="block text-xs">
-                  <span className="block font-semibold text-[#535E70] dark:text-[#A6B3C6] mb-1">Owner Email</span>
+                  <span className="block font-semibold text-[#535E70] dark:text-[#A6B3C6] mb-1">Account Display Name</span>
+                  <input
+                    type="text"
+                    value={ownerNameInput}
+                    onChange={(e) => setOwnerNameInput(e.target.value)}
+                    placeholder="Enter your name"
+                    className="w-full px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-xs"
+                  />
+                </label>
+                <label className="block text-xs">
+                  <span className="block font-semibold text-[#535E70] dark:text-[#A6B3C6] mb-1">Primary Account Email</span>
                   <input
                     type="email"
                     value={ownerEmailInput}
                     onChange={(e) => setOwnerEmailInput(e.target.value)}
-                    placeholder="owner@gmail.com"
+                    placeholder="you@gmail.com"
                     className="w-full px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-xs"
                   />
                 </label>
@@ -423,20 +765,64 @@ export function MoreHubView({
                   />
                 </label>
               </div>
-              <button
-                type="button"
-                onClick={() =>
-                  onUpdateSettings({
-                    ...state.settings,
-                    spreadsheetId: sheetIdInput.trim(),
-                    ownerEmail: ownerEmailInput.trim() || state.settings.ownerEmail,
-                    fyStartYear: Number(fyInput) || state.settings.fyStartYear,
-                  })
-                }
-                className="px-4 py-2 rounded-lg bg-[#192231] dark:bg-[#2F6647] text-white text-xs font-semibold"
-              >
-                Save Settings
-              </button>
+              <div className="flex flex-wrap items-center gap-2.5">
+                {onLinkSpreadsheet && (
+                  <button
+                    type="button"
+                    disabled={hubBusy || sheetBusy || !googleTokenReady || !extractSpreadsheetId(sheetIdInput)}
+                    onClick={async () => {
+                      const cleanId = extractSpreadsheetId(sheetIdInput);
+                      if (!cleanId) return;
+                      setHubError('');
+                      setHubBusy(true);
+                      try {
+                        await onLinkSpreadsheet(cleanId);
+                      } catch (err) {
+                        setHubError(err instanceof Error ? err.message : 'Failed to load Google Sheet.');
+                      } finally {
+                        setHubBusy(false);
+                      }
+                    }}
+                    className="px-4 py-2 rounded-lg bg-[#2F6647] text-white text-xs font-semibold hover:bg-[#255239] disabled:opacity-50"
+                  >
+                    Link &amp; Load Sheet
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={hubBusy || sheetBusy}
+                  onClick={async () => {
+                    setHubError('');
+                    setHubBusy(true);
+                    try {
+                      const nextEmail = ownerEmailInput.trim() || state.settings.ownerEmail;
+                      await onUpdateSettings({
+                        ...state.settings,
+                        spreadsheetId: extractSpreadsheetId(sheetIdInput),
+                        ownerEmail: nextEmail,
+                        ownerProfile: {
+                          ...state.settings.ownerProfile,
+                          name: ownerNameInput.trim(),
+                          email: nextEmail,
+                        },
+                        fyStartYear: Number(fyInput) || state.settings.fyStartYear,
+                      });
+                    } catch (err) {
+                      setHubError(err instanceof Error ? err.message : 'Failed to save settings to Google Sheets.');
+                    } finally {
+                      setHubBusy(false);
+                    }
+                  }}
+                  className="px-4 py-2 rounded-lg bg-[#192231] dark:bg-[#2F6647] text-white text-xs font-semibold disabled:opacity-50"
+                >
+                  Save Settings
+                </button>
+              </div>
+              {hubError && (
+                <div className="px-3 py-2 rounded-lg border border-[#B83B3B]/30 bg-[#FCEAEA] dark:bg-[#2B171B] text-xs font-medium text-[#B83B3B]">
+                  {hubError}
+                </div>
+              )}
 
               {/* Banks List Editor */}
               <div className="pt-3 border-t border-[#EFE9DC] dark:border-[#27354A]">
@@ -460,7 +846,7 @@ export function MoreHubView({
                               }),
                           })
                         }
-                        className="text-[#535E70] hover:text-[#B83B3B]"
+                        className="text-[#535E70] dark:text-[#A6B3C6] hover:text-[#B83B3B] dark:hover:text-[#EA7373]"
                         aria-label={`Remove ${b}`}
                       >
                         <X className="w-3 h-3" />
@@ -477,13 +863,22 @@ export function MoreHubView({
                   />
                   <button
                     type="button"
-                    onClick={() => {
+                    disabled={hubBusy}
+                    onClick={async () => {
                       const trimmed = newBankName.trim();
                       if (!trimmed || state.settings.banks.includes(trimmed)) return;
-                      onUpdateSettings({ ...state.settings, banks: [...state.settings.banks, trimmed] });
-                      setNewBankName('');
+                      setHubError('');
+                      setHubBusy(true);
+                      try {
+                        await onUpdateSettings({ ...state.settings, banks: [...state.settings.banks, trimmed] });
+                        setNewBankName('');
+                      } catch (err) {
+                        setHubError(err instanceof Error ? err.message : 'Failed to save bank to Google Sheets.');
+                      } finally {
+                        setHubBusy(false);
+                      }
                     }}
-                    className="px-3.5 py-1.5 rounded-lg bg-[#2F6647] text-white text-xs font-semibold"
+                    className="px-3.5 py-1.5 rounded-lg bg-[#2F6647] text-white text-xs font-semibold disabled:opacity-60"
                   >
                     Add Bank
                   </button>
@@ -500,16 +895,51 @@ export function MoreHubView({
           <SectionHeading
             title="User-Based Access & Permissions"
             subtitle="Control which Google accounts can open this workspace, customize per-user modules, or preview a user's view"
-            action={<Shield className="w-4 h-4 text-[#2F6647]" />}
+            action={<Shield className="w-4 h-4 text-[#2F6647] dark:text-[#57B67D]" />}
           />
           <div className="space-y-5">
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              <div className="p-3.5 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] space-y-2">
+              <div className="p-3.5 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-semibold text-[#535E70] dark:text-[#A6B3C6]">Primary Owner Account</span>
+                  <span className="text-xs font-semibold text-[#535E70] dark:text-[#A6B3C6]">Primary Account Holder</span>
                   <span className="text-[11px] font-semibold text-[#2F6647] dark:text-[#57B67D]">Full Access</span>
                 </div>
-                <div className="text-sm font-semibold font-mono-num text-[#192231] dark:text-[#EEF2F7]">
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="text"
+                    aria-label="Primary Account Display Name"
+                    value={ownerNameInput}
+                    onChange={(e) => setOwnerNameInput(e.target.value)}
+                    placeholder="Enter display name"
+                    className="flex-1 min-w-[150px] px-2.5 py-1.5 rounded-md border border-[#E4DDD0] dark:border-[#27354A] bg-white dark:bg-[#131C2B] text-xs font-semibold text-[#192231] dark:text-[#EEF2F7]"
+                  />
+                  <button
+                    type="button"
+                    disabled={hubBusy}
+                    onClick={async () => {
+                      setAccessError('');
+                      setHubBusy(true);
+                      try {
+                        await onUpdateSettings({
+                          ...state.settings,
+                          ownerProfile: {
+                            ...state.settings.ownerProfile,
+                            name: ownerNameInput.trim(),
+                            email: state.settings.ownerEmail,
+                          },
+                        });
+                      } catch (err) {
+                        setAccessError(err instanceof Error ? err.message : 'Failed to update display name.');
+                      } finally {
+                        setHubBusy(false);
+                      }
+                    }}
+                    className="px-3 py-1.5 rounded-md bg-[#192231] dark:bg-[#2F6647] text-white text-xs font-semibold disabled:opacity-60"
+                  >
+                    Save Name
+                  </button>
+                </div>
+                <div className="text-xs font-mono-num text-[#535E70] dark:text-[#A6B3C6]">
                   {state.settings.ownerEmail}
                 </div>
                 <p className="text-[11px] text-[#535E70] dark:text-[#A6B3C6]">
@@ -524,7 +954,7 @@ export function MoreHubView({
                     <button
                       type="button"
                       onClick={() => onSetPreviewUser('')}
-                      className="text-xs font-semibold text-[#B83B3B] hover:underline"
+                      className="text-xs font-semibold text-[#B83B3B] dark:text-[#EA7373] hover:underline"
                     >
                       Exit Preview
                     </button>
@@ -538,7 +968,7 @@ export function MoreHubView({
                       onChange={(e) => onSetPreviewUser(e.target.value)}
                       className="flex-1 min-w-[200px] px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-white dark:bg-[#131C2B] text-xs"
                     >
-                      <option value="">Owner Mode ({state.settings.ownerEmail})</option>
+                      <option value="">{ownerLabel} ({state.settings.ownerEmail || 'Full Access'})</option>
                       {authorizedFamilyEmails.map((em) => {
                         const member = state.settings.familyMembers.find(
                           (m) => m.email.trim().toLowerCase() === em
@@ -552,7 +982,7 @@ export function MoreHubView({
                     </select>
                     <span className="inline-flex items-center gap-1 text-[11px] text-[#535E70] dark:text-[#A6B3C6]">
                       <Eye className="w-3.5 h-3.5" />
-                      {previewUserEmail ? 'Restricted view active' : 'Full owner view'}
+                      {previewUserEmail ? 'Restricted view active' : `Full ${ownerLabel} view`}
                     </span>
                   </div>
                 ) : null}
@@ -568,7 +998,7 @@ export function MoreHubView({
                   <button
                     type="button"
                     onClick={() => goToTab('familyMembers')}
-                    className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#2F6647] hover:underline"
+                    className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#2F6647] dark:text-[#57B67D] hover:underline"
                   >
                     <UserCheck className="w-3.5 h-3.5" />
                     Configure Per-User Module Permissions
@@ -621,7 +1051,7 @@ export function MoreHubView({
                                 },
                               })
                             }
-                            className="text-[#535E70] hover:text-[#B83B3B]"
+                            className="text-[#535E70] dark:text-[#A6B3C6] hover:text-[#B83B3B] dark:hover:text-[#EA7373]"
                             aria-label={`Revoke access for ${em}`}
                           >
                             <X className="w-3.5 h-3.5" />
@@ -633,7 +1063,7 @@ export function MoreHubView({
                 )}
 
                 <form
-                  onSubmit={(e) => {
+                  onSubmit={async (e) => {
                     e.preventDefault();
                     const clean = newAccessEmail.trim().toLowerCase();
                     if (!clean || !clean.includes('@') || !clean.includes('.')) {
@@ -641,13 +1071,20 @@ export function MoreHubView({
                       return;
                     }
                     if (clean === state.settings.ownerEmail.trim().toLowerCase()) {
-                      setAccessError('This email is already the primary Owner.');
+                      setAccessError(`This email is already assigned to ${ownerLabel}.`);
                       return;
                     }
                     setAccessError('');
-                    const nextAccess = normalizeAccessEmails([...(state.settings.accessEmails || []), clean]);
-                    onUpdateSettings({ ...state.settings, accessEmails: nextAccess });
-                    setNewAccessEmail('');
+                    setHubBusy(true);
+                    try {
+                      const nextAccess = normalizeAccessEmails([...(state.settings.accessEmails || []), clean]);
+                      await onUpdateSettings({ ...state.settings, accessEmails: nextAccess });
+                      setNewAccessEmail('');
+                    } catch (err) {
+                      setAccessError(err instanceof Error ? err.message : 'Failed to save access list to Google Sheets.');
+                    } finally {
+                      setHubBusy(false);
+                    }
                   }}
                   className="flex flex-wrap gap-2 max-w-lg"
                 >
@@ -668,7 +1105,7 @@ export function MoreHubView({
                     Grant Access
                   </button>
                 </form>
-                {accessError ? <p className="text-xs font-medium text-[#B83B3B]">{accessError}</p> : null}
+                {accessError ? <p className="text-xs font-medium text-[#B83B3B] dark:text-[#EA7373]">{accessError}</p> : null}
               </div>
             )}
           </div>
@@ -731,7 +1168,7 @@ export function MoreHubView({
                       run: () => onClearSection(sec),
                     })
                   }
-                  className="px-3 py-2 rounded-lg border border-[#B83B3B]/30 text-[#B83B3B] text-xs font-semibold hover:bg-[#FCEAEA]"
+                  className="px-3 py-2 rounded-lg border border-[#B83B3B]/30 text-[#B83B3B] dark:text-[#EA7373] text-xs font-semibold hover:bg-[#FCEAEA] dark:hover:bg-[#2B171B]"
                 >
                   {label}
                 </button>
@@ -747,9 +1184,19 @@ export function MoreHubView({
         message={confirmAction?.message || ''}
         confirmLabel={confirmAction?.label || 'Confirm'}
         destructive={confirmAction?.destructive}
-        onConfirm={() => {
-          confirmAction?.run();
-          setConfirmAction(null);
+        onConfirm={async () => {
+          if (!confirmAction) return;
+          setHubError('');
+          setHubBusy(true);
+          try {
+            await confirmAction.run();
+            setConfirmAction(null);
+          } catch (err) {
+            setHubError(err instanceof Error ? err.message : 'Action failed in Google Sheets.');
+            setConfirmAction(null);
+          } finally {
+            setHubBusy(false);
+          }
         }}
         onCancel={() => setConfirmAction(null)}
       />
@@ -763,14 +1210,22 @@ export function FamilyMembersView({
   onSaveSettings,
 }: {
   settings: LedgerSettings;
-  onSaveSettings: (next: LedgerSettings) => void;
+  onSaveSettings: (next: LedgerSettings) => Promise<void> | void;
 }) {
-  // Owner Profile state
+  // Primary Profile state (synced when Google Sheets settings load)
   const [ownerName, setOwnerName] = useState(settings.ownerProfile.name || '');
   const [ownerBirthday, setOwnerBirthday] = useState(settings.ownerProfile.birthday || '');
   const [ownerMobile1, setOwnerMobile1] = useState(settings.ownerProfile.mobile1 || settings.ownerProfile.mobile || '');
   const [ownerMobile2, setOwnerMobile2] = useState(settings.ownerProfile.mobile2 || '');
   const [ownerBanks, setOwnerBanks] = useState<BankAccountInfo[]>(settings.ownerProfile.bankAccounts || []);
+
+  useEffect(() => {
+    setOwnerName(settings.ownerProfile.name || '');
+    setOwnerBirthday(settings.ownerProfile.birthday || '');
+    setOwnerMobile1(settings.ownerProfile.mobile1 || settings.ownerProfile.mobile || '');
+    setOwnerMobile2(settings.ownerProfile.mobile2 || '');
+    setOwnerBanks(settings.ownerProfile.bankAccounts || []);
+  }, [settings.ownerProfile]);
 
   // Family Member form state
   const [editingMemberId, setEditingMemberId] = useState('');
@@ -783,6 +1238,8 @@ export function FamilyMembersView({
   const [memberBanks, setMemberBanks] = useState<BankAccountInfo[]>([]);
   const [allowedModules, setAllowedModules] = useState<TabKey[]>(DEFAULT_FAMILY_MODULES);
   const [deleteTarget, setDeleteTarget] = useState<FamilyMemberProfile | null>(null);
+  const [familyError, setFamilyError] = useState('');
+  const [saving, setSaving] = useState(false);
 
   const resetMemberForm = () => {
     setEditingMemberId('');
@@ -810,7 +1267,7 @@ export function FamilyMembersView({
         <button
           type="button"
           onClick={() => setList([...list, { bankName: '', accountNumber: '', ifsc: '', accountType: 'Savings' }])}
-          className="text-xs font-semibold text-[#2F6647] hover:underline"
+          className="text-xs font-semibold text-[#2F6647] dark:text-[#57B67D] hover:underline"
         >
           + Add Bank Account
         </button>
@@ -849,7 +1306,7 @@ export function FamilyMembersView({
             <button
               type="button"
               onClick={() => setList(list.filter((_, j) => j !== i))}
-              className="px-2 text-[#B83B3B] hover:bg-[#FCEAEA] rounded"
+              className="px-2 text-[#B83B3B] dark:text-[#EA7373] hover:bg-[#FCEAEA] dark:hover:bg-[#2B171B] rounded"
               aria-label="Remove account"
             >
               <X className="w-3.5 h-3.5" />
@@ -863,42 +1320,67 @@ export function FamilyMembersView({
   return (
     <div className="space-y-6">
       <header>
-        <p className="text-xs font-medium text-[#535E70] dark:text-[#A6B3C6]">Owner Profile, Household Directory & Multi-Bank Accounts</p>
+        <p className="text-xs font-medium text-[#535E70] dark:text-[#A6B3C6]">
+          {ownerName.trim() || ownerDisplayName(settings)} Profile, Household Directory &amp; Multi-Bank Accounts
+        </p>
         <h1 className="font-display text-3xl font-semibold text-[#192231] dark:text-[#EEF2F7] mt-1">Family Members</h1>
       </header>
 
-      {/* Owner Profile Panel */}
+      {/* Primary Account Profile Panel */}
       <Panel>
-        <SectionHeading title="My Profile (Owner)" subtitle={settings.ownerEmail} />
+        <SectionHeading
+          title={`My Profile (${ownerName.trim() || ownerDisplayName(settings)})`}
+          subtitle={settings.ownerEmail}
+        />
         <form
-          onSubmit={(e) => {
+          onSubmit={async (e) => {
             e.preventDefault();
-            onSaveSettings({
-              ...settings,
-              ownerProfile: {
-                ...settings.ownerProfile,
-                name: ownerName.trim() || 'Household Owner',
-                email: settings.ownerEmail,
-                birthday: ownerBirthday,
-                mobile: ownerMobile1.trim(),
-                mobile1: ownerMobile1.trim(),
-                mobile2: ownerMobile2.trim(),
-                bankAccounts: ownerBanks.filter((b) => b.bankName.trim() || b.accountNumber.trim()),
-              },
-            });
+            setFamilyError('');
+            setSaving(true);
+            try {
+              await onSaveSettings({
+                ...settings,
+                ownerProfile: {
+                  ...settings.ownerProfile,
+                  name: ownerName.trim(),
+                  email: settings.ownerEmail,
+                  birthday: ownerBirthday,
+                  mobile: ownerMobile1.trim(),
+                  mobile1: ownerMobile1.trim(),
+                  mobile2: ownerMobile2.trim(),
+                  bankAccounts: ownerBanks.filter((b) => b.bankName.trim() || b.accountNumber.trim()),
+                },
+              });
+            } catch (err) {
+              setFamilyError(err instanceof Error ? err.message : 'Failed to save profile to Google Sheets.');
+            } finally {
+              setSaving(false);
+            }
           }}
           className="space-y-3"
         >
           <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
-            <input value={ownerName} onChange={(e) => setOwnerName(e.target.value)} placeholder="Your Name" className="px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-xs" />
-            <input type="date" value={ownerBirthday} onChange={(e) => setOwnerBirthday(e.target.value)} className="px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num text-xs" />
-            <input value={ownerMobile1} onChange={(e) => setOwnerMobile1(e.target.value)} placeholder="Mobile 1" className="px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num text-xs" />
-            <input value={ownerMobile2} onChange={(e) => setOwnerMobile2(e.target.value)} placeholder="Mobile 2 (optional)" className="px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num text-xs" />
+            <label className="block text-xs">
+              <span className="block font-semibold text-[#535E70] dark:text-[#A6B3C6] mb-1">Your Name</span>
+              <input value={ownerName} onChange={(e) => setOwnerName(e.target.value)} placeholder="Enter your name" className="w-full px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-xs" />
+            </label>
+            <label className="block text-xs">
+              <span className="block font-semibold text-[#535E70] dark:text-[#A6B3C6] mb-1">Birthday</span>
+              <input type="date" value={ownerBirthday} onChange={(e) => setOwnerBirthday(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num text-xs" />
+            </label>
+            <label className="block text-xs">
+              <span className="block font-semibold text-[#535E70] dark:text-[#A6B3C6] mb-1">Mobile 1</span>
+              <input value={ownerMobile1} onChange={(e) => setOwnerMobile1(e.target.value)} placeholder="Mobile 1" className="w-full px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num text-xs" />
+            </label>
+            <label className="block text-xs">
+              <span className="block font-semibold text-[#535E70] dark:text-[#A6B3C6] mb-1">Mobile 2 (optional)</span>
+              <input value={ownerMobile2} onChange={(e) => setOwnerMobile2(e.target.value)} placeholder="Mobile 2 (optional)" className="w-full px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num text-xs" />
+            </label>
           </div>
           {renderBankRepeater(ownerBanks, setOwnerBanks)}
           <div className="flex justify-end">
-            <button type="submit" className="px-4 py-2 rounded-lg bg-[#192231] dark:bg-[#2F6647] text-white text-xs font-semibold">
-              Save Owner Profile
+            <button type="submit" disabled={saving} className="px-4 py-2 rounded-lg bg-[#192231] dark:bg-[#2F6647] text-white text-xs font-semibold disabled:opacity-60">
+              {saving ? 'Saving...' : 'Save Profile'}
             </button>
           </div>
         </form>
@@ -949,7 +1431,7 @@ export function FamilyMembersView({
                           m.allowedModules?.length ? m.allowedModules : DEFAULT_FAMILY_MODULES
                         );
                       }}
-                      className="p-1.5 text-[#535E70] hover:text-[#192231] dark:hover:text-white"
+                      className="p-1.5 text-[#535E70] dark:text-[#A6B3C6] hover:text-[#192231] dark:hover:text-white"
                       aria-label="Edit member"
                     >
                       <Edit3 className="w-4 h-4" />
@@ -957,7 +1439,7 @@ export function FamilyMembersView({
                     <button
                       type="button"
                       onClick={() => setDeleteTarget(m)}
-                      className="p-1.5 text-[#535E70] hover:text-[#B83B3B]"
+                      className="p-1.5 text-[#535E70] dark:text-[#A6B3C6] hover:text-[#B83B3B] dark:hover:text-[#EA7373]"
                       aria-label="Delete member"
                     >
                       <Trash2 className="w-4 h-4" />
@@ -972,9 +1454,11 @@ export function FamilyMembersView({
         <Panel className="h-fit">
           <SectionHeading title={editingMemberId ? 'Edit Family Member' : 'Add Family Member'} />
           <form
-            onSubmit={(e) => {
+            onSubmit={async (e) => {
               e.preventDefault();
               if (!name.trim()) return;
+              setFamilyError('');
+              setSaving(true);
               const cleanEmail = email.trim().toLowerCase();
               const normalizedMods = Array.from(new Set<TabKey>(['dashboard', 'more', ...allowedModules]));
               const profile: FamilyMemberProfile = {
@@ -998,12 +1482,18 @@ export function FamilyMembersView({
                 ...(settings.accessEmails || []).filter((em) => !prevEmail || em.trim().toLowerCase() !== prevEmail),
                 ...(cleanEmail ? [cleanEmail] : []),
               ]);
-              onSaveSettings({
-                ...settings,
-                familyMembers: nextMembers,
-                accessEmails: nextEmails,
-              });
-              resetMemberForm();
+              try {
+                await onSaveSettings({
+                  ...settings,
+                  familyMembers: nextMembers,
+                  accessEmails: nextEmails,
+                });
+                resetMemberForm();
+              } catch (err) {
+                setFamilyError(err instanceof Error ? err.message : 'Failed to save family member to Google Sheets.');
+              } finally {
+                setSaving(false);
+              }
             }}
             className="space-y-3"
           >
@@ -1026,7 +1516,7 @@ export function FamilyMembersView({
                 <button
                   type="button"
                   onClick={() => setAllowedModules(DEFAULT_FAMILY_MODULES)}
-                  className="text-[11px] font-semibold text-[#2F6647] hover:underline"
+                  className="text-[11px] font-semibold text-[#2F6647] dark:text-[#57B67D] hover:underline"
                 >
                   Reset Standard
                 </button>
@@ -1059,8 +1549,9 @@ export function FamilyMembersView({
             </div>
 
             {renderBankRepeater(memberBanks, setMemberBanks)}
+            {familyError && <p className="text-xs font-medium text-[#B83B3B] dark:text-[#EA7373]">{familyError}</p>}
             <div className="flex gap-2">
-              <button type="submit" className="flex-1 py-2.5 rounded-lg bg-[#2F6647] text-white text-xs font-semibold">
+              <button type="submit" disabled={saving} className="flex-1 py-2.5 rounded-lg bg-[#2F6647] text-white text-xs font-semibold disabled:opacity-60">
                 {editingMemberId ? 'Save Updates' : 'Save Member'}
               </button>
               {editingMemberId && (
@@ -1079,15 +1570,23 @@ export function FamilyMembersView({
         message={deleteTarget ? `Remove "${deleteTarget.name}" (${deleteTarget.email || 'no email'}) from your Household Directory and revoke access?` : ''}
         confirmLabel="Approve Delete"
         destructive
-        onConfirm={() => {
+        onConfirm={async () => {
           if (deleteTarget) {
-            onSaveSettings({
-              ...settings,
-              familyMembers: settings.familyMembers.filter((x) => x.id !== deleteTarget.id),
-              accessEmails: settings.accessEmails.filter((e) => e !== deleteTarget.email),
-            });
+            setFamilyError('');
+            try {
+              await onSaveSettings({
+                ...settings,
+                familyMembers: settings.familyMembers.filter((x) => x.id !== deleteTarget.id),
+                accessEmails: settings.accessEmails.filter((e) => e !== deleteTarget.email),
+              });
+              setDeleteTarget(null);
+            } catch (err) {
+              setFamilyError(err instanceof Error ? err.message : 'Failed to remove family member in Google Sheets.');
+              setDeleteTarget(null);
+            }
+          } else {
+            setDeleteTarget(null);
           }
-          setDeleteTarget(null);
         }}
         onCancel={() => setDeleteTarget(null)}
       />
@@ -1098,17 +1597,26 @@ export function FamilyMembersView({
 // === 3. DELETED RECORDS ARCHIVE ===
 export function DeletedRecordsView({
   records,
+  ownerName,
   onRestoreRecord,
 }: {
   records: DeletedRecord[];
-  onRestoreRecord: (record: DeletedRecord) => void;
+  ownerName?: string;
+  onRestoreRecord: (record: DeletedRecord) => Promise<void> | void;
 }) {
+  const [restoreError, setRestoreError] = useState('');
+  const [restoringId, setRestoringId] = useState('');
   return (
     <div className="space-y-6">
       <header>
         <p className="text-xs font-medium text-[#535E70] dark:text-[#A6B3C6]">Audit & Recovery Archive</p>
         <h1 className="font-display text-3xl font-semibold text-[#192231] dark:text-[#EEF2F7] mt-1">Deleted Records</h1>
       </header>
+      {restoreError && (
+        <div className="px-3.5 py-2.5 rounded-lg border border-[#B83B3B]/30 bg-[#FCEAEA] dark:bg-[#2B171B] text-xs font-medium text-[#B83B3B]">
+          {restoreError}
+        </div>
+      )}
       <Panel>
         <SectionHeading title={`Archived Items (${records.length})`} />
         {records.length === 0 ? (
@@ -1128,13 +1636,24 @@ export function DeletedRecordsView({
                   <div>
                     <div className="text-sm font-semibold text-[#192231] dark:text-[#EEF2F7]">{summary}</div>
                     <div className="text-xs text-[#535E70] dark:text-[#A6B3C6]">
-                      Deleted {fmtDateHuman(rec.deletedAt)} by {rec.deletedBy || 'Owner'}
+                      Deleted {fmtDateHuman(rec.deletedAt)} by {rec.deletedBy || ownerName || 'Primary Account'}
                     </div>
                   </div>
                   <button
                     type="button"
-                    onClick={() => onRestoreRecord(rec)}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#2F6647] text-white text-xs font-semibold"
+                    disabled={restoringId === rec.id}
+                    onClick={async () => {
+                      setRestoreError('');
+                      setRestoringId(rec.id);
+                      try {
+                        await onRestoreRecord(rec);
+                      } catch (err) {
+                        setRestoreError(err instanceof Error ? err.message : 'Failed to restore record in Google Sheets.');
+                      } finally {
+                        setRestoringId('');
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#2F6647] text-white text-xs font-semibold disabled:opacity-60"
                   >
                     <RotateCcw className="w-3.5 h-3.5" /> Restore
                   </button>
@@ -1158,15 +1677,18 @@ export function NotificationsView({
 }: {
   state?: LedgerState;
   userRole?: UserRole;
-  onUpdateAndApproveTx?: (txId: string, patch: Partial<Transaction>) => void;
-  onRejectTx?: (txId: string) => void;
-  onResolvePendingApproval?: (approval: PendingApproval, approve: boolean) => void;
+  onUpdateAndApproveTx?: (txId: string, patch: Partial<Transaction>) => Promise<void> | void;
+  onRejectTx?: (txId: string) => Promise<void> | void;
+  onResolvePendingApproval?: (approval: PendingApproval, approve: boolean) => Promise<void> | void;
 }) {
   const [perm, setPerm] = useState<string>(
     typeof Notification !== 'undefined' ? Notification.permission : 'unsupported'
   );
   const [txEdits, setTxEdits] = useState<Record<string, { type: TransactionType; visibility: RecordVisibility; category: string }>>({});
+  const [notifError, setNotifError] = useState('');
+  const [busyId, setBusyId] = useState('');
 
+  const ownerLabel = ownerDisplayName(state?.settings);
   const pendingTxs = (state?.transactions || []).filter((t) => t.approvalStatus === 'pending');
   const pendingQueue = (state?.pendingApprovals || []).filter((a) => a.status === 'pending');
 
@@ -1179,14 +1701,16 @@ export function NotificationsView({
   return (
     <div className="space-y-6">
       <header>
-        <p className="text-xs font-medium text-[#535E70] dark:text-[#A6B3C6]">Owner Approval Queue, Alerts & Progressive Web App Setup</p>
+        <p className="text-xs font-medium text-[#535E70] dark:text-[#A6B3C6]">
+          {ownerLabel} Approval Queue, Alerts &amp; Progressive Web App Setup
+        </p>
         <h1 className="font-display text-3xl font-semibold text-[#192231] dark:text-[#EEF2F7] mt-1">Approvals & Notifications</h1>
       </header>
 
       {userRole === 'owner' && (
         <Panel>
           <SectionHeading
-            title={`Owner Approval Queue (${pendingTxs.length + pendingQueue.length})`}
+            title={`${ownerLabel} Approval Queue (${pendingTxs.length + pendingQueue.length})`}
             subtitle="Review family member transaction submissions (with inline Type/Visibility/Category edits) and loan/insurance/investment requests"
           />
           {pendingTxs.length === 0 && pendingQueue.length === 0 ? (
@@ -1196,6 +1720,11 @@ export function NotificationsView({
             />
           ) : (
             <div className="space-y-4">
+              {notifError && (
+                <div className="px-3.5 py-2.5 rounded-lg border border-[#B83B3B]/30 bg-[#FCEAEA] dark:bg-[#2B171B] text-xs font-medium text-[#B83B3B]">
+                  {notifError}
+                </div>
+              )}
               {pendingTxs.map((tx) => {
                 const draft = txEdits[tx.id] || {
                   type: tx.type,
@@ -1246,17 +1775,39 @@ export function NotificationsView({
                     <div className="flex justify-end gap-2">
                       <button
                         type="button"
-                        onClick={() => onRejectTx?.(tx.id)}
-                        className="px-3 py-1.5 rounded border border-[#B83B3B]/40 text-xs font-semibold text-[#B83B3B]"
+                        disabled={busyId === tx.id}
+                        onClick={async () => {
+                          setNotifError('');
+                          setBusyId(tx.id);
+                          try {
+                            await onRejectTx?.(tx.id);
+                          } catch (err) {
+                            setNotifError(err instanceof Error ? err.message : 'Failed to reject transaction in Google Sheets.');
+                          } finally {
+                            setBusyId('');
+                          }
+                        }}
+                        className="px-3 py-1.5 rounded border border-[#B83B3B]/40 text-xs font-semibold text-[#B83B3B] dark:text-[#EA7373] hover:bg-[#FCEAEA] dark:hover:bg-[#2B171B] disabled:opacity-60"
                       >
                         Reject
                       </button>
                       <button
                         type="button"
-                        onClick={() => onUpdateAndApproveTx?.(tx.id, draft)}
-                        className="px-4 py-1.5 rounded bg-[#2F6647] text-white text-xs font-semibold"
+                        disabled={busyId === tx.id}
+                        onClick={async () => {
+                          setNotifError('');
+                          setBusyId(tx.id);
+                          try {
+                            await onUpdateAndApproveTx?.(tx.id, draft);
+                          } catch (err) {
+                            setNotifError(err instanceof Error ? err.message : 'Failed to approve transaction in Google Sheets.');
+                          } finally {
+                            setBusyId('');
+                          }
+                        }}
+                        className="px-4 py-1.5 rounded bg-[#2F6647] text-white text-xs font-semibold disabled:opacity-60"
                       >
-                        Approve & Save
+                        Approve &amp; Save
                       </button>
                     </div>
                   </div>
@@ -1270,7 +1821,12 @@ export function NotificationsView({
                 } catch {
                   // ignore
                 }
-                const rawAction = String(parsed.action || 'Request');
+                const rawAction = String(
+                  parsed.action ||
+                    parsed.pendingAction ||
+                    (parsed.entityType ? `${String(parsed.entityType)}_request` : '') ||
+                    (parsed.amount !== undefined && parsed.category ? 'transaction_request' : 'Request')
+                );
                 const actionLabels: Record<string, string> = {
                   add_loan: 'Add Loan Request',
                   update_loan: 'Edit Loan Request',
@@ -1285,33 +1841,68 @@ export function NotificationsView({
                   delete_hatching: 'Delete Egg Batch Request',
                   delete_grocery: 'Delete Grocery Item Request',
                   delete_daily_task: 'Delete Daily Work Task Request',
+                  loan_request: 'Loan Approval Request',
+                  investment_request: 'Investment Approval Request',
+                  insurance_request: 'Insurance Approval Request',
+                  transaction_request: 'Transaction Approval Request',
                 };
                 const actionLabel = actionLabels[rawAction] || rawAction;
-                const isDeleteReq = rawAction.startsWith('delete_');
-                const detail = String(parsed.name || parsed.loanName || parsed.provider || parsed.symbol || item.target_id);
+                const isDeleteReq = rawAction.startsWith('delete_') || Boolean(parsed.delete || parsed.isDelete);
+                const detail = String(
+                  parsed.name ||
+                    parsed.loanName ||
+                    parsed.provider ||
+                    parsed.symbol ||
+                    parsed.category ||
+                    parsed.title ||
+                    item.target_id
+                );
                 return (
                   <div key={item.id} className="p-3.5 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] flex flex-wrap items-center justify-between gap-3">
                     <div>
                       <div className="text-sm font-semibold text-[#192231] dark:text-[#EEF2F7]">
                         {actionLabel}: {detail}
+                        {parsed.amount !== undefined && Number(parsed.amount) > 0 ? ` (${formatINR(Number(parsed.amount))})` : ''}
                       </div>
                       <div className="text-xs text-[#535E70] dark:text-[#A6B3C6]">
                         Requested by {item.submitted_by} on {fmtDateHuman(item.submitted_at)}
-                        {isDeleteReq ? ' · Requires Owner Approval to Delete' : ''}
+                        {isDeleteReq ? ` · Requires ${ownerLabel} Approval to Delete` : ''}
                       </div>
                     </div>
                     <div className="flex gap-2">
                       <button
                         type="button"
-                        onClick={() => onResolvePendingApproval?.(item, false)}
-                        className="px-3 py-1.5 rounded border border-[#B83B3B]/40 text-xs font-semibold text-[#B83B3B]"
+                        disabled={busyId === item.id}
+                        onClick={async () => {
+                          setNotifError('');
+                          setBusyId(item.id);
+                          try {
+                            await onResolvePendingApproval?.(item, false);
+                          } catch (err) {
+                            setNotifError(err instanceof Error ? err.message : 'Failed to reject request in Google Sheets.');
+                          } finally {
+                            setBusyId('');
+                          }
+                        }}
+                        className="px-3 py-1.5 rounded border border-[#B83B3B]/40 text-xs font-semibold text-[#B83B3B] dark:text-[#EA7373] hover:bg-[#FCEAEA] dark:hover:bg-[#2B171B] disabled:opacity-60"
                       >
                         Reject
                       </button>
                       <button
                         type="button"
-                        onClick={() => onResolvePendingApproval?.(item, true)}
-                        className={`px-4 py-1.5 rounded text-white text-xs font-semibold ${
+                        disabled={busyId === item.id}
+                        onClick={async () => {
+                          setNotifError('');
+                          setBusyId(item.id);
+                          try {
+                            await onResolvePendingApproval?.(item, true);
+                          } catch (err) {
+                            setNotifError(err instanceof Error ? err.message : 'Failed to approve request in Google Sheets.');
+                          } finally {
+                            setBusyId('');
+                          }
+                        }}
+                        className={`px-4 py-1.5 rounded text-white text-xs font-semibold disabled:opacity-60 ${
                           isDeleteReq ? 'bg-[#B83B3B] hover:bg-[#9C2F2F]' : 'bg-[#2F6647] hover:bg-[#255239]'
                         }`}
                       >
@@ -1342,7 +1933,7 @@ export function NotificationsView({
           </button>
         </Panel>
         <Panel>
-          <SectionHeading title="Install Ledger on Mobile" subtitle="Works offline via Service Worker & IndexedDB" />
+          <SectionHeading title="Install Ledger on Mobile" subtitle="Direct Google Sheets sync with installable PWA shell" />
           <div className="space-y-2 text-xs text-[#535E70] dark:text-[#A6B3C6] leading-relaxed">
             <p><strong className="text-[#192231] dark:text-[#EEF2F7]">iPhone Safari:</strong> Tap the Share icon, then choose <strong>Add to Home Screen</strong>.</p>
             <p><strong className="text-[#192231] dark:text-[#EEF2F7]">Android Chrome:</strong> Open the browser menu and tap <strong>Install app</strong>.</p>

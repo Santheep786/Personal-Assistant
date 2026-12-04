@@ -20,48 +20,54 @@ import {
 } from 'lucide-react';
 import type {
   DeletedRecord,
+  ETFItem,
   InsurancePolicy,
   LedgerSettings,
   LedgerState,
   Loan,
+  LoanPaymentDetails,
+  MFItem,
   PendingApproval,
+  PortfolioItem,
   Reminder,
+  SyncAuditReport,
   TabKey,
   Transaction,
   TransportBooking,
   UserRole,
 } from './types/ledger';
 import {
-  DEFAULT_LOANS,
   DEFAULT_SETTINGS,
-  DEFAULT_SPREADSHEET_ID,
   EXPENSE_CATEGORIES,
   filterStateForUser,
   getEffectiveAllowedModules,
   INCOME_CATEGORIES,
   INITIAL_LEDGER_STATE,
   isAuthorizedUserEmail,
-  mergeLedgerStates,
+  ownerDisplayName,
 } from './lib/defaults';
-import { formatINR, todayISO, uid } from './lib/ledgerMath';
+import { fmtDateHuman, formatINR, formatPaymentMetaNote, todayISO, uid } from './lib/ledgerMath';
+import { clearOfflineCache } from './lib/offlineCache';
 import {
-  clearOfflineMutationQueue,
-  enqueueOfflineMutation,
-  getOfflineMutationCount,
-  loadCachedLedgerState,
-  saveCachedLedgerState,
-} from './lib/offlineCache';
-import {
+  clearWorkspaceAccessToken,
+  getAuthDiagnostics,
   getWorkspaceAccessToken,
   initGoogleAuthListener,
+  setCustomGoogleOAuthClientId,
   signInWithGoogleWorkspace,
   signOutGoogleWorkspace,
 } from './lib/firebaseAuth';
 import {
+  auditGoogleSheetSync,
   createHouseholdSpreadsheet,
-  loadLedgerFromGoogleSheet,
+  extractSpreadsheetId,
+  GoogleSheetsError,
+  listAppSpreadsheets,
+  loadLedgerFromGoogleSheetWithAudit,
+  reconcileGoogleSheetSync,
   syncLedgerToGoogleSheet,
   uploadBackupToGoogleDrive,
+  type DriveSpreadsheetInfo,
 } from './lib/googleSheets';
 import { DashboardView } from './components/DashboardView';
 import { AddTransactionView } from './components/AddTransactionView';
@@ -175,25 +181,33 @@ function parseQuickEntryText(text: string, settings: LedgerSettings, userEmail: 
 }
 
 export default function App() {
-  const [state, setState] = useState<LedgerState>(INITIAL_LEDGER_STATE);
-  const [hydrated, setHydrated] = useState(false);
+  const [state, setState] = useState<LedgerState>(() => {
+    const savedSheetId = extractSpreadsheetId(localStorage.getItem('ledger-spreadsheet-id-v1') || '');
+    if (savedSheetId) {
+      return {
+        ...INITIAL_LEDGER_STATE,
+        settings: { ...INITIAL_LEDGER_STATE.settings, spreadsheetId: savedSheetId },
+      };
+    }
+    return INITIAL_LEDGER_STATE;
+  });
   const [tab, setTab] = useState<TabKey>('dashboard');
   const [cardFilter, setCardFilter] = useState('');
   const [userEmail, setUserEmail] = useState<string>('');
   const [previewUserEmail, setPreviewUserEmail] = useState<string>('');
   const [googleTokenReady, setGoogleTokenReady] = useState(false);
   const [authLoading, setAuthLoading] = useState(false);
-  const [offlineCount, setOfflineCount] = useState(0);
+  const [sheetConnectError, setSheetConnectError] = useState('');
+  const [sheetBusy, setSheetBusy] = useState(false);
+  const [quickSheetInput, setQuickSheetInput] = useState('');
+  const [availableSheets, setAvailableSheets] = useState<DriveSpreadsheetInfo[]>([]);
+  const [syncAudit, setSyncAudit] = useState<SyncAuditReport | null>(null);
   const [theme, setTheme] = useState<'light' | 'dark'>(() =>
     localStorage.getItem('ledger-theme-v2') === 'dark' ? 'dark' : 'light'
   );
   const [toast, setToast] = useState<{ text: string; tone: 'ok' | 'err' } | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const latestStateRef = useRef<LedgerState>(state);
-  const hasPulledRemoteRef = useRef<boolean>(false);
-  const autoSyncTimerRef = useRef<number | null>(null);
-  const syncInFlightRef = useRef<boolean>(false);
-  const syncPendingRef = useRef<boolean>(false);
 
   useEffect(() => {
     latestStateRef.current = state;
@@ -212,25 +226,25 @@ export default function App() {
     toastTimerRef.current = window.setTimeout(() => {
       setToast(null);
       toastTimerRef.current = null;
-    }, 4000);
+    }, 4500);
   };
 
   useEffect(() => {
+    localStorage.removeItem('ledger-access-seeded-v1');
+    void clearOfflineCache();
     return () => {
       if (toastTimerRef.current !== null) {
         window.clearTimeout(toastTimerRef.current);
       }
-      if (autoSyncTimerRef.current !== null) {
-        window.clearTimeout(autoSyncTimerRef.current);
-      }
     };
   }, []);
 
+  const ownerEmailLower = state.settings.ownerEmail.trim().toLowerCase();
   const realUserRole: UserRole =
-    !userEmail || userEmail.trim().toLowerCase() === state.settings.ownerEmail.trim().toLowerCase()
+    !userEmail || !ownerEmailLower || userEmail.trim().toLowerCase() === ownerEmailLower
       ? 'owner'
       : 'family';
-  const isAuthorized = !userEmail || isAuthorizedUserEmail(userEmail, state.settings);
+  const isAuthorized = !userEmail || !ownerEmailLower || isAuthorizedUserEmail(userEmail, state.settings);
   const activePreviewEmail = realUserRole === 'owner' ? previewUserEmail : '';
   const effectiveUserEmail = activePreviewEmail || userEmail || state.settings.ownerEmail;
   const userRole: UserRole = activePreviewEmail ? 'family' : realUserRole;
@@ -247,49 +261,6 @@ export default function App() {
   }, [userRole, effectiveUserEmail, state.settings, tab]);
 
   useEffect(() => {
-    let active = true;
-    (async () => {
-      const cached = await loadCachedLedgerState();
-      const qCount = await getOfflineMutationCount();
-      if (!active) return;
-      if (cached && Array.isArray(cached.transactions)) {
-        let nextCached = cached;
-        const patchedSettings = { ...DEFAULT_SETTINGS, ...(cached.settings || {}) };
-        let settingsChanged = false;
-        if (!patchedSettings.spreadsheetId) {
-          patchedSettings.spreadsheetId = DEFAULT_SPREADSHEET_ID;
-          settingsChanged = true;
-        }
-        if (
-          (!Array.isArray(cached.settings?.accessEmails) || cached.settings.accessEmails.length === 0) &&
-          !localStorage.getItem('ledger-access-seeded-v1')
-        ) {
-          patchedSettings.accessEmails = DEFAULT_SETTINGS.accessEmails;
-          localStorage.setItem('ledger-access-seeded-v1', '1');
-          settingsChanged = true;
-        }
-        if (settingsChanged) {
-          nextCached = { ...cached, settings: patchedSettings };
-        }
-        latestStateRef.current = nextCached;
-        setState(nextCached);
-      } else {
-        localStorage.setItem('ledger-access-seeded-v1', '1');
-      }
-      setOfflineCount(qCount);
-      setHydrated(true);
-    })();
-    return () => {
-      active = false;
-    };
-  }, []);
-
-  useEffect(() => {
-    if (!hydrated) return;
-    saveCachedLedgerState(state);
-  }, [state, hydrated]);
-
-  useEffect(() => {
     const unsub = initGoogleAuthListener(
       (session) => {
         setUserEmail(session.user.email || '');
@@ -299,7 +270,6 @@ export default function App() {
         setUserEmail('');
         setPreviewUserEmail('');
         setGoogleTokenReady(false);
-        hasPulledRemoteRef.current = false;
       }
     );
     return unsub;
@@ -314,111 +284,178 @@ export default function App() {
     setTab(next);
   };
 
-  const flushAutoSyncToSheet = async () => {
-    if (syncInFlightRef.current) {
-      syncPendingRef.current = true;
-      return;
+  const handleWorkspaceApiError = (err: unknown): boolean => {
+    if (err instanceof GoogleSheetsError) {
+      if (err.status === 401 || err.reason === 'UNAUTHENTICATED') {
+        clearWorkspaceAccessToken(false);
+        setGoogleTokenReady(false);
+        return true;
+      }
+      if (err.reason === 'INSUFFICIENT_SCOPE') {
+        clearWorkspaceAccessToken(true);
+        setGoogleTokenReady(false);
+        return true;
+      }
     }
-    const token = getWorkspaceAccessToken();
-    const targetSheetId = latestStateRef.current.settings.spreadsheetId;
-    if (!token || !targetSheetId) {
-      return;
-    }
-    syncInFlightRef.current = true;
+    return false;
+  };
+
+  const refreshAvailableSheets = async (tokenOverride?: string): Promise<DriveSpreadsheetInfo[]> => {
+    const token = tokenOverride || getWorkspaceAccessToken();
+    if (!token) return [];
     try {
-      if (!hasPulledRemoteRef.current) {
-        const remote = await loadLedgerFromGoogleSheet(
-          token,
-          targetSheetId,
-          latestStateRef.current.settings
-        );
-        const merged = mergeLedgerStates(remote, latestStateRef.current, true);
-        latestStateRef.current = merged;
-        setState(merged);
-        hasPulledRemoteRef.current = true;
-      }
-      await syncLedgerToGoogleSheet(token, targetSheetId, latestStateRef.current);
-      await clearOfflineMutationQueue();
-      setOfflineCount(0);
+      const files = await listAppSpreadsheets(token);
+      setAvailableSheets(files);
+      return files;
     } catch (err) {
-      showToast(
-        err instanceof Error
-          ? `Saved locally — Sheet sync pending: ${err.message}`
-          : 'Saved locally — Google Sheet sync pending',
-        'err'
-      );
-    } finally {
-      syncInFlightRef.current = false;
-      if (syncPendingRef.current) {
-        syncPendingRef.current = false;
-        void flushAutoSyncToSheet();
+      // Only clear session if the token itself is unauthorized (401); Drive listing errors shouldn't break Sheets access
+      if (err instanceof GoogleSheetsError && (err.status === 401 || err.reason === 'UNAUTHENTICATED')) {
+        handleWorkspaceApiError(err);
       }
+      return [];
     }
   };
 
-  const scheduleAutoSyncToSheet = (delayMs = 700) => {
-    if (autoSyncTimerRef.current !== null) {
-      window.clearTimeout(autoSyncTimerRef.current);
-    }
-    autoSyncTimerRef.current = window.setTimeout(() => {
-      autoSyncTimerRef.current = null;
-      void flushAutoSyncToSheet();
-    }, delayMs);
-  };
-
-  const commitState = async (updater: (prev: LedgerState) => LedgerState, queueNote = 'Workspace update') => {
+  const commitState = async (updater: (prev: LedgerState) => LedgerState): Promise<void> => {
     const token = getWorkspaceAccessToken();
-    const targetSheetId = latestStateRef.current.settings.spreadsheetId;
-    if (!token || !targetSheetId || targetSheetId === DEFAULT_SPREADSHEET_ID) {
-      showToast('Error: Google Sheets is not connected. Every single entry requires an active Google Sheets connection and Spreadsheet ID.', 'err');
-      throw new Error('Google Sheets is not connected. Single entry requires Google Sheets connection.');
+    const targetSheetId = extractSpreadsheetId(latestStateRef.current.settings.spreadsheetId);
+    if (!token) {
+      setGoogleTokenReady(false);
+      const msg = 'Google Sheets is not connected. Sign in with Google Sheets first.';
+      showToast(`Error: ${msg}`, 'err');
+      throw new Error(msg);
+    }
+    if (!targetSheetId) {
+      const msg = 'No Google Spreadsheet ID linked. Create a new Google Sheet or link an existing Spreadsheet ID in More & Sync.';
+      showToast(`Error: ${msg}`, 'err');
+      throw new Error(msg);
     }
     const next = updater(latestStateRef.current);
     try {
       await syncLedgerToGoogleSheet(token, targetSheetId, next);
       latestStateRef.current = next;
       setState(next);
-      await clearOfflineMutationQueue();
-      setOfflineCount(0);
-      showToast('Entry saved and synced to Google Sheets');
+      showToast('Saved directly to Google Sheets');
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Google Sheets sync failed';
-      showToast(`Error: ${msg}. Entry blocked.`, 'err');
-      throw err;
+      handleWorkspaceApiError(err);
+      const msg = err instanceof Error ? err.message : 'Google Sheets write failed';
+      showToast(`Error: ${msg}. Entry was not saved.`, 'err');
+      throw err instanceof Error ? err : new Error(msg);
     }
   };
 
-  const handleGoogleSignIn = async () => {
+  const handleGoogleSignIn = async (mode: 'gis' | 'firebase' = 'gis') => {
     setAuthLoading(true);
+    setSheetConnectError('');
     try {
-      const session = await signInWithGoogleWorkspace();
+      const session = await signInWithGoogleWorkspace(false, mode);
+      const signedEmail = (session.user.email || '').trim().toLowerCase();
       setUserEmail(session.user.email || '');
       setGoogleTokenReady(Boolean(session.accessToken));
-      hasPulledRemoteRef.current = false;
-      showToast(`Connected as ${session.user.email}`);
-      const targetSheetId = latestStateRef.current.settings.spreadsheetId || DEFAULT_SPREADSHEET_ID;
-      if (session.accessToken && targetSheetId) {
-        const qCount = await getOfflineMutationCount();
-        const remote = await loadLedgerFromGoogleSheet(
-          session.accessToken,
-          targetSheetId,
-          latestStateRef.current.settings
-        );
-        const merged = mergeLedgerStates(remote, latestStateRef.current, qCount > 0);
-        latestStateRef.current = merged;
-        setState(merged);
-        hasPulledRemoteRef.current = true;
-        if (qCount > 0) {
-          await syncLedgerToGoogleSheet(session.accessToken, targetSheetId, merged);
-          await clearOfflineMutationQueue();
-          setOfflineCount(0);
-          showToast('Merged offline updates and saved to Google Sheets');
-        } else {
-          showToast('Synced workspace from Google Sheets');
+
+      let discoveredSheets: DriveSpreadsheetInfo[] = [];
+      if (session.accessToken) {
+        discoveredSheets = await refreshAvailableSheets(session.accessToken);
+      }
+
+      let targetSheetId = extractSpreadsheetId(latestStateRef.current.settings.spreadsheetId);
+      let autoDiscovered = false;
+      if (!targetSheetId && discoveredSheets.length > 0) {
+        const preferred =
+          discoveredSheets.find((f) => /ledger/i.test(f.name)) || discoveredSheets[0];
+        if (preferred?.id) {
+          targetSheetId = preferred.id;
+          autoDiscovered = true;
         }
       }
+
+      if (session.accessToken && targetSheetId) {
+        try {
+          const { state: remote, audit } = await loadLedgerFromGoogleSheetWithAudit(
+            session.accessToken,
+            targetSheetId,
+            {
+              ...latestStateRef.current.settings,
+              ownerEmail: latestStateRef.current.settings.ownerEmail || signedEmail,
+            }
+          );
+          const nextState: LedgerState = {
+            ...remote,
+            settings: {
+              ...remote.settings,
+              spreadsheetId: targetSheetId,
+              ownerEmail: remote.settings.ownerEmail || signedEmail,
+            },
+          };
+          latestStateRef.current = nextState;
+          setState(nextState);
+          setSyncAudit(audit);
+          setSheetConnectError('');
+          localStorage.setItem('ledger-spreadsheet-id-v1', targetSheetId);
+          const skippedSum = audit.tabs.reduce((s, t) => s + t.skippedRows, 0);
+          const extraNote = skippedSum > 0 || audit.extraTabs.some((e) => e.nonEmptyRows > 0)
+            ? ` (Check More & Sync for ${skippedSum} skipped rows / extra sheet tabs)`
+            : '';
+          showToast(
+            autoDiscovered
+              ? `Connected as ${session.user.email || 'Google user'} and loaded your Drive sheet${extraNote}`
+              : `Connected as ${session.user.email || 'Google user'} and synced Google Sheet${extraNote}`
+          );
+        } catch (sheetErr) {
+          handleWorkspaceApiError(sheetErr);
+          const isMissingOrDenied =
+            sheetErr instanceof GoogleSheetsError &&
+            (sheetErr.status === 404 || sheetErr.reason === 'FORBIDDEN');
+          if (isMissingOrDenied) {
+            localStorage.removeItem('ledger-spreadsheet-id-v1');
+            const clearedState: LedgerState = {
+              ...latestStateRef.current,
+              settings: {
+                ...latestStateRef.current.settings,
+                spreadsheetId: '',
+                ownerEmail: latestStateRef.current.settings.ownerEmail || signedEmail,
+                ownerProfile: {
+                  ...latestStateRef.current.settings.ownerProfile,
+                  email: latestStateRef.current.settings.ownerProfile.email || signedEmail,
+                },
+              },
+            };
+            latestStateRef.current = clearedState;
+            setState(clearedState);
+            setSyncAudit(null);
+          }
+          const sheetMsg = sheetErr instanceof Error ? sheetErr.message : 'Could not load spreadsheet';
+          setSheetConnectError(sheetMsg);
+          showToast(
+            `Signed in as ${session.user.email || 'Google user'}, but Google Sheet load failed: ${sheetMsg}`,
+            'err'
+          );
+        }
+      } else {
+        if (!latestStateRef.current.settings.ownerEmail && signedEmail) {
+          const nextLocal: LedgerState = {
+            ...latestStateRef.current,
+            settings: {
+              ...latestStateRef.current.settings,
+              ownerEmail: signedEmail,
+              ownerProfile: {
+                ...latestStateRef.current.settings.ownerProfile,
+                email: latestStateRef.current.settings.ownerProfile.email || signedEmail,
+              },
+            },
+          };
+          latestStateRef.current = nextLocal;
+          setState(nextLocal);
+        }
+        setSheetConnectError('');
+        showToast(
+          `Connected as ${session.user.email || 'Google user'}. Create or link a Google Sheet to start saving entries.`
+        );
+      }
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Google sign-in failed', 'err');
+      const msg = err instanceof Error ? err.message : 'Google sign-in failed';
+      setSheetConnectError(msg);
+      showToast(msg, 'err');
     } finally {
       setAuthLoading(false);
     }
@@ -429,109 +466,223 @@ export default function App() {
     setUserEmail('');
     setPreviewUserEmail('');
     setGoogleTokenReady(false);
-    hasPulledRemoteRef.current = false;
+    setAvailableSheets([]);
+    setSyncAudit(null);
+    setSheetConnectError('');
     showToast('Signed out of Google Workspace');
   };
 
   const handleSyncPull = async () => {
     const token = getWorkspaceAccessToken();
-    const targetSheetId = latestStateRef.current.settings.spreadsheetId;
+    const targetSheetId = extractSpreadsheetId(latestStateRef.current.settings.spreadsheetId);
     if (!token || !targetSheetId) {
-      showToast('Connect Google Sheets and set a Spreadsheet ID first.', 'err');
+      if (!token) setGoogleTokenReady(false);
+      showToast('Connect Google Sheets and link a Spreadsheet ID first.', 'err');
       return;
     }
+    setSheetBusy(true);
     try {
-      const qCount = await getOfflineMutationCount();
-      const remote = await loadLedgerFromGoogleSheet(token, targetSheetId, latestStateRef.current.settings);
-      const merged = mergeLedgerStates(remote, latestStateRef.current, qCount > 0);
-      latestStateRef.current = merged;
-      setState(merged);
-      hasPulledRemoteRef.current = true;
-      if (qCount > 0) {
-        await syncLedgerToGoogleSheet(token, targetSheetId, merged);
-        await clearOfflineMutationQueue();
-        setOfflineCount(0);
-        showToast('Pulled Google Sheet and merged your pending offline changes');
-      } else {
-        showToast('Pulled latest ledger data from Google Sheets');
-      }
+      const { state: remote, audit } = await loadLedgerFromGoogleSheetWithAudit(
+        token,
+        targetSheetId,
+        latestStateRef.current.settings
+      );
+      latestStateRef.current = remote;
+      setState(remote);
+      setSyncAudit(audit);
+      showToast(`Pulled latest data from Google Sheets (${remote.transactions.length} transactions, ${remote.loans.length} loans)`);
     } catch (err) {
+      handleWorkspaceApiError(err);
       showToast(err instanceof Error ? err.message : 'Sheet pull failed', 'err');
+    } finally {
+      setSheetBusy(false);
     }
   };
 
   const handleSyncPush = async () => {
     const token = getWorkspaceAccessToken();
-    const targetSheetId = latestStateRef.current.settings.spreadsheetId;
+    const targetSheetId = extractSpreadsheetId(latestStateRef.current.settings.spreadsheetId);
     if (!token || !targetSheetId) {
-      showToast('Connect Google Sheets and set a Spreadsheet ID first.', 'err');
+      if (!token) setGoogleTokenReady(false);
+      showToast('Connect Google Sheets and link a Spreadsheet ID first.', 'err');
       return;
     }
+    setSheetBusy(true);
     try {
-      if (!hasPulledRemoteRef.current) {
-        const remote = await loadLedgerFromGoogleSheet(token, targetSheetId, latestStateRef.current.settings);
-        const merged = mergeLedgerStates(remote, latestStateRef.current, true);
-        latestStateRef.current = merged;
-        setState(merged);
-        hasPulledRemoteRef.current = true;
-      }
       await syncLedgerToGoogleSheet(token, targetSheetId, latestStateRef.current);
-      await clearOfflineMutationQueue();
-      setOfflineCount(0);
+      const { audit } = await auditGoogleSheetSync(token, targetSheetId, latestStateRef.current);
+      setSyncAudit(audit);
       showToast('Pushed workspace changes to Google Sheets');
     } catch (err) {
+      handleWorkspaceApiError(err);
       showToast(err instanceof Error ? err.message : 'Sheet push failed', 'err');
+    } finally {
+      setSheetBusy(false);
+    }
+  };
+
+  const handleAuditSync = async (): Promise<SyncAuditReport | null> => {
+    const token = getWorkspaceAccessToken();
+    const targetSheetId = extractSpreadsheetId(latestStateRef.current.settings.spreadsheetId);
+    if (!token || !targetSheetId) {
+      if (!token) setGoogleTokenReady(false);
+      showToast('Connect Google Sheets and link a Spreadsheet ID first.', 'err');
+      return null;
+    }
+    setSheetBusy(true);
+    try {
+      const { audit } = await auditGoogleSheetSync(token, targetSheetId, latestStateRef.current);
+      setSyncAudit(audit);
+      showToast(
+        audit.inSync
+          ? 'All tabs verified in sync with Google Sheets'
+          : `Sync check found ${audit.totalIssues} discrepancy/non-synced item(s)`
+      );
+      return audit;
+    } catch (err) {
+      handleWorkspaceApiError(err);
+      showToast(err instanceof Error ? err.message : 'Sync audit failed', 'err');
+      return null;
+    } finally {
+      setSheetBusy(false);
+    }
+  };
+
+  const handleReconcileSyncAll = async (): Promise<void> => {
+    const token = getWorkspaceAccessToken();
+    const targetSheetId = extractSpreadsheetId(latestStateRef.current.settings.spreadsheetId);
+    if (!token || !targetSheetId) {
+      if (!token) setGoogleTokenReady(false);
+      showToast('Connect Google Sheets and link a Spreadsheet ID first.', 'err');
+      return;
+    }
+    setSheetBusy(true);
+    try {
+      const result = await reconcileGoogleSheetSync(token, targetSheetId, latestStateRef.current);
+      latestStateRef.current = result.state;
+      setState(result.state);
+      setSyncAudit(result.audit);
+      showToast(
+        `Synced all data cleanly (pulled ${result.pulledMissing} from Sheet, pushed ${result.pushedMissing} from app)`
+      );
+    } catch (err) {
+      handleWorkspaceApiError(err);
+      showToast(err instanceof Error ? err.message : 'Full sync reconciliation failed', 'err');
+    } finally {
+      setSheetBusy(false);
     }
   };
 
   const handleCreateSheet = async () => {
+    if (sheetBusy) return;
     const token = getWorkspaceAccessToken();
     if (!token) {
+      setGoogleTokenReady(false);
       showToast('Sign in with Google first.', 'err');
       return;
     }
+    setSheetBusy(true);
     try {
       const newId = await createHouseholdSpreadsheet(token, 'Ledger Household Finance');
+      const ownerEmailToUse = (latestStateRef.current.settings.ownerEmail || userEmail || '').trim().toLowerCase();
       const nextState: LedgerState = {
         ...latestStateRef.current,
-        settings: { ...latestStateRef.current.settings, spreadsheetId: newId },
+        settings: {
+          ...latestStateRef.current.settings,
+          spreadsheetId: newId,
+          ownerEmail: ownerEmailToUse,
+          ownerProfile: {
+            ...latestStateRef.current.settings.ownerProfile,
+            email: latestStateRef.current.settings.ownerProfile.email || ownerEmailToUse,
+          },
+        },
       };
-      await syncLedgerToGoogleSheet(token, newId, nextState);
       latestStateRef.current = nextState;
       setState(nextState);
-      hasPulledRemoteRef.current = true;
-      await clearOfflineMutationQueue();
-      setOfflineCount(0);
-      showToast(`Created Google Sheet (${newId.slice(0, 8)}...) and synced data`);
+      localStorage.setItem('ledger-spreadsheet-id-v1', newId);
+      await syncLedgerToGoogleSheet(token, newId, nextState);
+      setSyncAudit(null);
+      void refreshAvailableSheets(token);
+      showToast(`Created Google Sheet (${newId.slice(0, 8)}...) and connected`);
     } catch (err) {
+      handleWorkspaceApiError(err);
       showToast(err instanceof Error ? err.message : 'Could not create spreadsheet', 'err');
+    } finally {
+      setSheetBusy(false);
+    }
+  };
+
+  const handleLinkAndPullSheet = async (rawSheetId: string): Promise<void> => {
+    const cleanId = extractSpreadsheetId(rawSheetId);
+    if (!cleanId) {
+      const msg = 'Enter a valid Google Spreadsheet ID or URL.';
+      showToast(`Error: ${msg}`, 'err');
+      throw new Error(msg);
+    }
+    const token = getWorkspaceAccessToken();
+    if (!token) {
+      setGoogleTokenReady(false);
+      const msg = 'Sign in with Google Sheets first before linking a Spreadsheet ID.';
+      showToast(`Error: ${msg}`, 'err');
+      throw new Error(msg);
+    }
+    setSheetBusy(true);
+    try {
+      const { state: remote, audit } = await loadLedgerFromGoogleSheetWithAudit(token, cleanId, {
+        ...latestStateRef.current.settings,
+        spreadsheetId: cleanId,
+        ownerEmail: latestStateRef.current.settings.ownerEmail || userEmail.trim().toLowerCase(),
+      });
+      const nextState: LedgerState = {
+        ...remote,
+        settings: {
+          ...remote.settings,
+          spreadsheetId: cleanId,
+          ownerEmail: remote.settings.ownerEmail || userEmail.trim().toLowerCase(),
+        },
+      };
+      latestStateRef.current = nextState;
+      setState(nextState);
+      setSyncAudit(audit);
+      setSheetConnectError('');
+      localStorage.setItem('ledger-spreadsheet-id-v1', cleanId);
+      showToast(`Linked and synced Google Sheet (${remote.transactions.length} transactions, ${remote.loans.length} loans)`);
+    } catch (err) {
+      handleWorkspaceApiError(err);
+      const msg = err instanceof Error ? err.message : 'Could not open linked Google Sheet';
+      setSheetConnectError(msg);
+      showToast(`Error: ${msg}`, 'err');
+      throw err instanceof Error ? err : new Error(msg);
+    } finally {
+      setSheetBusy(false);
     }
   };
 
   const handleBackupDrive = async () => {
     const token = getWorkspaceAccessToken();
     if (!token) {
+      setGoogleTokenReady(false);
       showToast('Sign in with Google first.', 'err');
       return;
     }
+    setSheetBusy(true);
     try {
       const file = await uploadBackupToGoogleDrive(token, latestStateRef.current);
       showToast(`Saved "${file.name}" to Google Drive`);
     } catch (err) {
+      handleWorkspaceApiError(err);
       showToast(err instanceof Error ? err.message : 'Drive backup failed', 'err');
+    } finally {
+      setSheetBusy(false);
     }
   };
 
-  const addTransaction = (tx: Transaction) => {
-    commitState(
-      (prev) => ({ ...prev, transactions: [tx, ...prev.transactions] }),
-      `Add ${tx.type} ${tx.category}`
-    );
-  };
+  const addTransaction = (tx: Transaction) =>
+    commitState((prev) => ({ ...prev, transactions: [tx, ...prev.transactions] }));
 
-  const deleteTransaction = (tx: Transaction) => {
+  const deleteTransaction = async (tx: Transaction) => {
     if (userRole !== 'owner') {
-      queueApprovalRequest('delete_transaction', tx.id, {
+      await queueApprovalRequest('delete_transaction', tx.id, {
         txId: tx.id,
         name: `${tx.category} (${formatINR(tx.amount)} · ${tx.date})`,
       });
@@ -544,58 +695,48 @@ export default function App() {
       deletedBy: userEmail || state.settings.ownerEmail,
       recordSnapshot: JSON.stringify(tx),
     };
-    commitState(
-      (prev) => ({
-        ...prev,
-        transactions: prev.transactions.filter((t) => t.id !== tx.id),
-        deletedRecords: [archive, ...prev.deletedRecords],
-      }),
-      `Delete transaction ${tx.id}`
-    );
+    await commitState((prev) => ({
+      ...prev,
+      transactions: prev.transactions.filter((t) => t.id !== tx.id),
+      deletedRecords: [archive, ...prev.deletedRecords],
+    }));
     showToast('Transaction moved to Deleted Records archive');
   };
 
-  const approveTransaction = (txId: string, approved: boolean) => {
-    commitState(
-      (prev) => ({
-        ...prev,
-        transactions: prev.transactions.map((t) =>
-          t.id === txId
-            ? {
-                ...t,
-                approvalStatus: approved ? 'approved' : 'rejected',
-                reviewedBy: userEmail || prev.settings.ownerEmail,
-                reviewedAt: new Date().toISOString(),
-              }
-            : t
-        ),
-      }),
-      `${approved ? 'Approve' : 'Reject'} ${txId}`
-    );
-  };
+  const approveTransaction = (txId: string, approved: boolean) =>
+    commitState((prev) => ({
+      ...prev,
+      transactions: prev.transactions.map((t) =>
+        t.id === txId
+          ? {
+              ...t,
+              approvalStatus: approved ? 'approved' : 'rejected',
+              reviewedBy: userEmail || prev.settings.ownerEmail,
+              reviewedAt: new Date().toISOString(),
+            }
+          : t
+      ),
+    }));
 
-  const updateAndApproveTx = (txId: string, patch: Partial<Transaction>) => {
-    commitState(
-      (prev) => ({
-        ...prev,
-        transactions: prev.transactions.map((t) =>
-          t.id === txId
-            ? {
-                ...t,
-                ...patch,
-                approvalStatus: 'approved',
-                reviewedBy: userEmail || prev.settings.ownerEmail,
-                reviewedAt: new Date().toISOString(),
-              }
-            : t
-        ),
-      }),
-      `Approve tx ${txId}`
-    );
+  const updateAndApproveTx = async (txId: string, patch: Partial<Transaction>) => {
+    await commitState((prev) => ({
+      ...prev,
+      transactions: prev.transactions.map((t) =>
+        t.id === txId
+          ? {
+              ...t,
+              ...patch,
+              approvalStatus: 'approved',
+              reviewedBy: userEmail || prev.settings.ownerEmail,
+              reviewedAt: new Date().toISOString(),
+            }
+          : t
+      ),
+    }));
     showToast('Family transaction approved');
   };
 
-  const queueApprovalRequest = (action: string, targetId: string, payload: unknown) => {
+  const queueApprovalRequest = async (action: string, targetId: string, payload: unknown) => {
     const reqItem: PendingApproval = {
       id: uid(),
       target_id: targetId,
@@ -604,17 +745,18 @@ export default function App() {
       submitted_at: todayISO(),
       status: 'pending',
     };
-    commitState((prev) => ({
+    await commitState((prev) => ({
       ...prev,
       pendingApprovals: [reqItem, ...prev.pendingApprovals],
     }));
-    showToast('Submitted request for Owner approval');
+    showToast(`Submitted request for ${ownerDisplayName(state.settings)} approval`);
   };
 
-  const resolvePendingApproval = (item: PendingApproval, approve: boolean) => {
+  const resolvePendingApproval = async (item: PendingApproval, approve: boolean) => {
     if (userRole !== 'owner') {
-      showToast('Only the Owner can approve or reject requests.', 'err');
-      return;
+      const msg = `Only ${ownerDisplayName(state.settings)} can approve or reject requests.`;
+      showToast(msg, 'err');
+      throw new Error(msg);
     }
     let parsed: Record<string, unknown> = {};
     try {
@@ -624,13 +766,16 @@ export default function App() {
     }
     const action = String(parsed.action || '');
 
-    commitState((prev) => {
+    await commitState((prev) => {
       let nextTransactions = prev.transactions;
       let nextLoans = prev.loans;
       let nextReminders = prev.reminders;
       let nextBudgets = prev.budgets;
       let nextMilkUsers = prev.milkUsers;
       let nextHatching = prev.hatchingTracker;
+      let nextPortfolio = prev.portfolio;
+      let nextMf = prev.mfPortfolio;
+      let nextEtf = prev.etfPortfolio;
       let nextDeleted = prev.deletedRecords;
       let nextSettings = prev.settings;
 
@@ -651,6 +796,22 @@ export default function App() {
                   foreclosureDate: String(parsed.foreclosureDate || todayISO()),
                 }
               : l
+          );
+        } else if (action === 'edit_transaction') {
+          const id = String(parsed.txId || item.target_id);
+          const patch = (parsed.patch && typeof parsed.patch === 'object' ? parsed.patch : {}) as Partial<Transaction>;
+          nextTransactions = prev.transactions.map((t) =>
+            t.id === id
+              ? {
+                  ...t,
+                  ...patch,
+                  approvalStatus: 'approved',
+                  reviewedBy: userEmail || prev.settings.ownerEmail,
+                  reviewedAt: new Date().toISOString(),
+                  version: (Number(t.version) || 1) + 1,
+                  updatedAt: new Date().toISOString(),
+                }
+              : t
           );
         } else if (action === 'delete_transaction') {
           const id = String(parsed.txId || item.target_id);
@@ -746,6 +907,85 @@ export default function App() {
             ...nextSettings,
             dailyTasks: (nextSettings.dailyTasks || []).filter((t) => t.id !== id),
           };
+        } else {
+          // Legacy PendingApproval payloads written without `action`
+          const entityType = String(parsed.entityType || '').toLowerCase();
+          const pendingAct = String(parsed.pendingAction || '').toLowerCase();
+          if (entityType === 'loan') {
+            const loanId = String(parsed.id || item.target_id);
+            if (pendingAct === 'delete') {
+              nextLoans = prev.loans.filter((l) => l.id !== loanId);
+            } else if (pendingAct === 'foreclosure') {
+              nextLoans = prev.loans.map((l) =>
+                l.id === loanId
+                  ? {
+                      ...l,
+                      loanStatus: 'Foreclosed',
+                      foreclosureAmount: Number(parsed.foreclosureAmount) || l.foreclosureAmount || 0,
+                      foreclosureDate: String(parsed.foreclosureDate || todayISO()),
+                    }
+                  : l
+              );
+            } else {
+              const incomingLoan = {
+                ...(parsed as unknown as Loan),
+                id: loanId || uid(),
+                visibility: ((parsed.visibility === 'Only me' ? 'Only me' : 'Household') as Loan['visibility']),
+              };
+              const exists = prev.loans.some((l) => l.id === incomingLoan.id);
+              nextLoans = exists
+                ? prev.loans.map((l) => (l.id === incomingLoan.id ? { ...l, ...incomingLoan } : l))
+                : [...prev.loans, incomingLoan];
+            }
+          } else if (entityType === 'investment') {
+            const invType = String(parsed.investmentType || '').toUpperCase();
+            const invId = String(parsed.id || item.target_id);
+            if (invType === 'ETF') {
+              nextEtf =
+                pendingAct === 'delete'
+                  ? prev.etfPortfolio.filter((x) => x.id !== invId)
+                  : [parsed as unknown as ETFItem, ...prev.etfPortfolio.filter((x) => x.id !== invId)];
+            } else {
+              nextMf =
+                pendingAct === 'delete'
+                  ? prev.mfPortfolio.filter((x) => x.id !== invId)
+                  : [parsed as unknown as MFItem, ...prev.mfPortfolio.filter((x) => x.id !== invId)];
+            }
+          } else if (entityType === 'insurance') {
+            const insId = String(parsed.id || item.target_id);
+            if (pendingAct === 'delete') {
+              nextSettings = {
+                ...nextSettings,
+                insurancePolicies: nextSettings.insurancePolicies.filter((p) => p.id !== insId),
+              };
+            }
+          } else if (parsed.category || parsed.amount !== undefined) {
+            const txId = String(parsed.id || item.target_id || uid());
+            const approvedTx: Transaction = {
+              id: txId,
+              date: String(parsed.date || todayISO()).slice(0, 10),
+              type: (parsed.type || 'Expense') as Transaction['type'],
+              category: String(parsed.category || 'Miscellaneous'),
+              subcategory: String(parsed.subcategory || ''),
+              paymentMethod: String(parsed.paymentMethod || 'Cash'),
+              amount: Number(parsed.amount) || 0,
+              notes: String(parsed.notes || ''),
+              addedBy: String(parsed.addedBy || item.submitted_by || ''),
+              timestamp: String(parsed.timestamp || item.submitted_at || new Date().toISOString()),
+              approvalStatus: 'approved',
+              reviewedBy: userEmail || prev.settings.ownerEmail,
+              reviewedAt: new Date().toISOString(),
+              visibility: (parsed.visibility === 'Only me' ? 'Only me' : 'Household') as Transaction['visibility'],
+              loanId: String(parsed.loanId || ''),
+              status: 'active',
+              version: Number(parsed.version) || 1,
+              updatedAt: new Date().toISOString(),
+            };
+            const exists = prev.transactions.some((t) => t.id === txId);
+            nextTransactions = exists
+              ? prev.transactions.map((t) => (t.id === txId ? approvedTx : t))
+              : [approvedTx, ...prev.transactions];
+          }
         }
       }
       return {
@@ -756,6 +996,9 @@ export default function App() {
         budgets: nextBudgets,
         milkUsers: nextMilkUsers,
         hatchingTracker: nextHatching,
+        portfolio: nextPortfolio,
+        mfPortfolio: nextMf,
+        etfPortfolio: nextEtf,
         deletedRecords: nextDeleted,
         settings: nextSettings,
         pendingApprovals: prev.pendingApprovals.map((p) =>
@@ -773,53 +1016,156 @@ export default function App() {
     showToast(approve ? 'Approved and applied family request' : 'Rejected family request');
   };
 
-  const recordLoanPayment = (loan: Loan, amount: number) => {
-    addTransaction({
+  const recordLoanPayment = async (loan: Loan, paymentOrAmount: number | LoanPaymentDetails) => {
+    const details: LoanPaymentDetails =
+      typeof paymentOrAmount === 'number'
+        ? {
+            amount: paymentOrAmount,
+            date: todayISO(),
+            category: loan.loanMode === 'Renewable - interest only' ? 'Loan Interest' : 'Loan EMI',
+            paymentMethod: state.settings.banks[0] || 'Cash',
+            paidBy: state.settings.ownerProfile?.name?.trim() || effectiveUserEmail || ownerDisplayName(state.settings),
+            fromWhom: 'Self / Primary Account',
+            notes: 'Recorded from Loans / Assist',
+          }
+        : paymentOrAmount;
+
+    const paymentDate = details.date || todayISO();
+    const method = details.paymentMethod || state.settings.banks[0] || 'Cash';
+    const category = details.category || 'Loan EMI';
+
+    await addTransaction({
       id: uid(),
-      date: todayISO(),
+      date: paymentDate,
+      loanInstallmentDate: paymentDate,
       type: 'Loan Payment',
-      category: 'Loan EMI',
+      category,
       subcategory: loan.name,
-      paymentMethod: state.settings.banks[0] || 'ICICI Bank',
-      amount,
-      notes: 'Recorded from Loans / Assist',
+      paymentMethod: method,
+      amount: details.amount,
+      notes: formatPaymentMetaNote({
+        paidBy: details.paidBy || effectiveUserEmail,
+        fromWhom: details.fromWhom,
+        paymentMethod: method,
+        notes: details.notes,
+      }),
       addedBy: effectiveUserEmail,
       timestamp: new Date().toISOString(),
       approvalStatus: userRole === 'owner' ? 'approved' : 'pending',
-      visibility: 'Household',
+      visibility: loan.visibility || 'Household',
       loanId: loan.id,
       status: 'active',
       version: 1,
+      updatedAt: new Date().toISOString(),
     });
-    showToast(`Recorded payment for ${loan.name}`);
+    showToast(
+      userRole === 'owner'
+        ? `Recorded ${category} (${formatINR(details.amount)}) on ${fmtDateHuman(paymentDate)} for ${loan.name}`
+        : `Submitted ${category} (${formatINR(details.amount)}) for ${ownerDisplayName(state.settings)} approval`
+    );
   };
 
-  const restoreDeletedRecord = (rec: DeletedRecord) => {
-    try {
-      const parsed = JSON.parse(rec.recordSnapshot);
-      if (rec.entityType === 'Transaction') {
-        commitState((prev) => ({
-          ...prev,
-          transactions: [parsed as Transaction, ...prev.transactions],
-          deletedRecords: prev.deletedRecords.filter((d) => d.id !== rec.id),
-        }));
-      } else if (rec.entityType === 'Loan') {
-        commitState((prev) => ({
-          ...prev,
-          loans: [...prev.loans, parsed as Loan],
-          deletedRecords: prev.deletedRecords.filter((d) => d.id !== rec.id),
-        }));
-      } else if (rec.entityType === 'Reminder') {
-        commitState((prev) => ({
-          ...prev,
-          reminders: [...prev.reminders, parsed as Reminder],
-          deletedRecords: prev.deletedRecords.filter((d) => d.id !== rec.id),
-        }));
-      }
-      showToast('Record restored to active ledger');
-    } catch {
-      showToast('Unable to parse archived record', 'err');
+  const updateLoanTransaction = async (
+    tx: Transaction,
+    loan: Loan,
+    details: LoanPaymentDetails
+  ) => {
+    const paymentDate = details.date || tx.date || todayISO();
+    const method = details.paymentMethod || tx.paymentMethod || state.settings.banks[0] || 'Cash';
+    const category = details.category || tx.category || 'Loan EMI';
+    const patch: Partial<Transaction> = {
+      date: paymentDate,
+      loanInstallmentDate: paymentDate,
+      category,
+      subcategory: tx.subcategory || loan.name,
+      paymentMethod: method,
+      amount: details.amount,
+      notes: formatPaymentMetaNote({
+        paidBy: details.paidBy || effectiveUserEmail,
+        fromWhom: details.fromWhom,
+        paymentMethod: method,
+        notes: details.notes,
+      }),
+      loanId: tx.loanId || loan.id,
+    };
+
+    if (userRole !== 'owner') {
+      await queueApprovalRequest('edit_transaction', tx.id, {
+        txId: tx.id,
+        name: `${loan.name} · ${category} (${formatINR(details.amount)} · ${paymentDate})`,
+        patch,
+      });
+      return;
     }
+
+    await commitState((prev) => ({
+      ...prev,
+      transactions: prev.transactions.map((t) =>
+        t.id === tx.id
+          ? {
+              ...t,
+              ...patch,
+              version: (Number(t.version) || 1) + 1,
+              updatedAt: new Date().toISOString(),
+            }
+          : t
+      ),
+    }));
+    showToast(`Updated ${category} (${formatINR(details.amount)}) for ${loan.name}`);
+  };
+
+  const restoreDeletedRecord = async (rec: DeletedRecord) => {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rec.recordSnapshot);
+    } catch {
+      const msg = 'Unable to parse archived record';
+      showToast(msg, 'err');
+      throw new Error(msg);
+    }
+    const kind = String(rec.entityType || '').trim().toLowerCase();
+    if (kind === 'transaction') {
+      await commitState((prev) => ({
+        ...prev,
+        transactions: [parsed as Transaction, ...prev.transactions],
+        deletedRecords: prev.deletedRecords.filter((d) => d.id !== rec.id),
+      }));
+    } else if (kind === 'loan') {
+      await commitState((prev) => ({
+        ...prev,
+        loans: [...prev.loans, parsed as Loan],
+        deletedRecords: prev.deletedRecords.filter((d) => d.id !== rec.id),
+      }));
+    } else if (kind === 'reminder') {
+      await commitState((prev) => ({
+        ...prev,
+        reminders: [...prev.reminders, parsed as Reminder],
+        deletedRecords: prev.deletedRecords.filter((d) => d.id !== rec.id),
+      }));
+    } else if (kind === 'portfolio') {
+      await commitState((prev) => ({
+        ...prev,
+        portfolio: [parsed as PortfolioItem, ...prev.portfolio],
+        deletedRecords: prev.deletedRecords.filter((d) => d.id !== rec.id),
+      }));
+    } else if (kind === 'etf') {
+      await commitState((prev) => ({
+        ...prev,
+        etfPortfolio: [parsed as ETFItem, ...prev.etfPortfolio],
+        deletedRecords: prev.deletedRecords.filter((d) => d.id !== rec.id),
+      }));
+    } else if (kind === 'mutual_fund' || kind === 'mf') {
+      await commitState((prev) => ({
+        ...prev,
+        mfPortfolio: [parsed as MFItem, ...prev.mfPortfolio],
+        deletedRecords: prev.deletedRecords.filter((d) => d.id !== rec.id),
+      }));
+    } else {
+      const msg = `Unsupported archived record type "${rec.entityType}"`;
+      showToast(msg, 'err');
+      throw new Error(msg);
+    }
+    showToast('Record restored to active ledger');
   };
 
   const pendingCount =
@@ -884,7 +1230,7 @@ export default function App() {
     return (
       <div className="min-h-screen flex items-center justify-center bg-[#FAF8F3] dark:bg-[#0D131E] text-[#192231] dark:text-[#EEF2F7] p-6">
         <div className="max-w-md w-full bg-white dark:bg-[#131C2B] border border-[#E4DDD0] dark:border-[#27354A] rounded-2xl p-6 space-y-4 shadow-sm">
-          <div className="w-11 h-11 rounded-xl bg-[#FCEAEA] dark:bg-[#3A1E22] flex items-center justify-center text-[#B83B3B]">
+          <div className="w-11 h-11 rounded-xl bg-[#FCEAEA] dark:bg-[#3A1E22] flex items-center justify-center text-[#B83B3B] dark:text-[#EA7373]">
             <ShieldAlert className="w-5 h-5" />
           </div>
           <div className="space-y-1.5">
@@ -893,7 +1239,7 @@ export default function App() {
               The Google account <strong className="text-[#192231] dark:text-[#EEF2F7] font-mono-num">{userEmail}</strong> is not on the authorized access list for this Household Ledger workspace.
             </p>
             <p className="text-xs text-[#535E70] dark:text-[#A6B3C6] leading-relaxed">
-              Ask the household owner (<span className="font-mono-num">{state.settings.ownerEmail}</span>) to grant access to your email under <strong>More &amp; Sync → User-Based Access</strong> or <strong>Family Members</strong>.
+              Ask {ownerDisplayName(state.settings)} (<span className="font-mono-num">{state.settings.ownerEmail}</span>) to grant access to your email under <strong>More &amp; Sync → User-Based Access</strong> or <strong>Family Members</strong>.
             </p>
           </div>
           <div className="pt-2 flex flex-wrap gap-2.5">
@@ -903,6 +1249,25 @@ export default function App() {
               className="flex-1 px-4 py-2.5 rounded-lg bg-[#192231] dark:bg-[#2F6647] text-white text-xs font-semibold hover:opacity-95"
             >
               Sign Out &amp; Switch Account
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                localStorage.removeItem('ledger-spreadsheet-id-v1');
+                const resetState: LedgerState = {
+                  ...INITIAL_LEDGER_STATE,
+                  settings: {
+                    ...INITIAL_LEDGER_STATE.settings,
+                    ownerEmail: userEmail.trim().toLowerCase(),
+                  },
+                };
+                latestStateRef.current = resetState;
+                setState(resetState);
+                showToast('Unlinked spreadsheet — link or create your own Google Sheet.');
+              }}
+              className="px-4 py-2.5 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] text-xs font-semibold text-[#535E70] dark:text-[#A6B3C6]"
+            >
+              Unlink Sheet
             </button>
           </div>
         </div>
@@ -949,7 +1314,7 @@ export default function App() {
               {theme === 'dark' ? <Sun className="w-4 h-4 text-[#E7A83B]" /> : <Moon className="w-4 h-4" />}
             </button>
             {!googleTokenReady ? (
-              <GoogleSignInButton onClick={handleGoogleSignIn} loading={authLoading} label="Connect Sheets" />
+              <GoogleSignInButton onClick={() => void handleGoogleSignIn('gis')} loading={authLoading} label="Connect Sheets" />
             ) : (
               <button
                 type="button"
@@ -1002,7 +1367,7 @@ export default function App() {
               <div className="mb-4 px-4 py-2.5 rounded-lg border border-[#B87914]/40 bg-[#FDF5E6] dark:bg-[#2C2212] flex flex-wrap items-center justify-between gap-3 text-xs">
                 <span className="inline-flex items-center gap-2 font-medium text-[#7A4E0B] dark:text-[#F4C46D]">
                   <Eye className="w-4 h-4 shrink-0" />
-                  Previewing User Access for <strong className="font-mono-num">{activePreviewEmail}</strong> — Owner private records and restricted sections are hidden.
+                  Previewing User Access for <strong className="font-mono-num">{activePreviewEmail}</strong> — {ownerDisplayName(state.settings)}&apos;s private records and restricted sections are hidden.
                 </span>
                 <button
                   type="button"
@@ -1014,13 +1379,124 @@ export default function App() {
               </div>
             )}
 
+            {(!googleTokenReady || !state.settings.spreadsheetId.trim() || sheetConnectError) && (
+              <div className="mb-4 px-4 py-3 rounded-xl border border-[#B87914]/40 bg-[#FDF5E6] dark:bg-[#2C2212] space-y-2.5 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <span className="font-medium text-[#7A4E0B] dark:text-[#F4C46D]">
+                    {!googleTokenReady
+                      ? userEmail
+                        ? `Google Sheets session expired for ${userEmail} — reconnect to load your ledger and save entries directly to Google Sheets.`
+                        : 'Google Sheets disconnected — connect your Google account to load your existing spreadsheet or create a new one.'
+                      : state.settings.spreadsheetId.trim()
+                        ? `Signed in as ${userEmail || 'Google user'} — spreadsheet connection needs attention.`
+                        : `Signed in as ${userEmail || 'Google user'} — paste your existing Google Sheet URL/ID below to sync your data, or create a new Ledger Sheet.`}
+                  </span>
+                  {!googleTokenReady ? (
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <GoogleSignInButton onClick={() => void handleGoogleSignIn('gis')} loading={authLoading} label="Connect Sheets" />
+                      {getAuthDiagnostics().hasFirebaseFallback && (
+                        <button
+                          type="button"
+                          disabled={authLoading}
+                          onClick={() => void handleGoogleSignIn('firebase')}
+                          className="px-3 py-2 rounded-lg border border-[#B87914]/50 bg-white/80 dark:bg-[#131C2B] text-[#7A4E0B] dark:text-[#F4C46D] text-xs font-semibold hover:bg-white dark:hover:bg-[#1A2538] disabled:opacity-50"
+                        >
+                          Use Built-in Sign-In
+                        </button>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        disabled={sheetBusy}
+                        onClick={handleCreateSheet}
+                        className="px-3 py-1.5 rounded-lg bg-[#2F6647] text-white text-xs font-semibold hover:bg-[#255239] disabled:opacity-50"
+                      >
+                        {sheetBusy ? 'Creating Sheet...' : 'Create Google Sheet'}
+                      </button>
+                      {availableSheets.length > 0 && (
+                        <button
+                          type="button"
+                          disabled={sheetBusy}
+                          onClick={() => void handleLinkAndPullSheet(availableSheets[0].id)}
+                          className="px-3 py-1.5 rounded-lg border border-[#2F6647]/40 bg-white/80 dark:bg-[#131C2B] text-[#2F6647] dark:text-[#57B67D] text-xs font-semibold disabled:opacity-50"
+                        >
+                          Load &ldquo;{availableSheets[0].name}&rdquo;
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => goToTab('more')}
+                        className="px-3 py-1.5 rounded-lg border border-[#B87914]/50 text-[#7A4E0B] dark:text-[#F4C46D] text-xs font-semibold"
+                      >
+                        More &amp; Sync
+                      </button>
+                    </div>
+                  )}
+                </div>
+                {sheetConnectError && (
+                  <div className="px-3 py-2.5 rounded-lg border border-[#B83B3B]/40 bg-[#FCEAEA] dark:bg-[#2B171B] text-[#8F2424] dark:text-[#F39B9B] space-y-2">
+                    <div className="font-semibold">Connection Error: {sheetConnectError}</div>
+                    {!googleTokenReady && (
+                      <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                        <span className="text-[#7A2020] dark:text-[#E7B5B5]">
+                          Origin: <code className="font-mono-num">{getAuthDiagnostics().origin}</code>
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void navigator.clipboard?.writeText(getAuthDiagnostics().origin);
+                            showToast('Copied current Origin URL to clipboard');
+                          }}
+                          className="px-2 py-0.5 rounded border border-[#B83B3B]/40 bg-white/80 dark:bg-[#131C2B] text-[#8F2424] dark:text-[#F39B9B] font-semibold"
+                        >
+                          Copy Origin
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+                {googleTokenReady && (
+                  <form
+                    onSubmit={async (e) => {
+                      e.preventDefault();
+                      const cleanId = extractSpreadsheetId(quickSheetInput);
+                      if (!cleanId) return;
+                      try {
+                        await handleLinkAndPullSheet(cleanId);
+                        setQuickSheetInput('');
+                      } catch {
+                        // toast and sheetConnectError already set
+                      }
+                    }}
+                    className="flex flex-wrap items-center gap-2"
+                  >
+                    <input
+                      value={quickSheetInput}
+                      onChange={(e) => setQuickSheetInput(e.target.value)}
+                      placeholder="Paste your existing Google Sheet URL or Spreadsheet ID..."
+                      className="flex-1 min-w-[240px] px-3 py-1.5 rounded-lg border border-[#B87914]/40 bg-white dark:bg-[#131C2B] text-[#192231] dark:text-[#EEF2F7] font-mono-num text-xs"
+                    />
+                    <button
+                      type="submit"
+                      disabled={sheetBusy || !extractSpreadsheetId(quickSheetInput)}
+                      className="px-3.5 py-1.5 rounded-lg bg-[#192231] dark:bg-[#2F6647] text-white text-xs font-semibold disabled:opacity-50"
+                    >
+                      {sheetBusy ? 'Syncing...' : 'Sync Existing Sheet'}
+                    </button>
+                  </form>
+                )}
+              </div>
+            )}
+
             {toast && (
               <div
                 role="status"
                 className={`mb-5 px-4 py-2.5 rounded-lg border text-xs font-semibold ${
                   toast.tone === 'err'
-                    ? 'bg-[#FCEAEA] border-[#B83B3B]/30 text-[#B83B3B]'
-                    : 'bg-[#E9F3ED] border-[#2F6647]/30 text-[#2F6647]'
+                    ? 'bg-[#FCEAEA] dark:bg-[#2B171B] border-[#B83B3B]/30 text-[#B83B3B] dark:text-[#EA7373]'
+                    : 'bg-[#E9F3ED] dark:bg-[#142A21] border-[#2F6647]/30 text-[#2F6647] dark:text-[#57B67D]'
                 }`}
               >
                 {toast.text}
@@ -1071,9 +1547,7 @@ export default function App() {
                   settings={scopedState.settings}
                   userEmail={effectiveUserEmail}
                   userRole={userRole}
-                  onSaveSettings={(settings) => {
-                    commitState((prev) => ({ ...prev, settings }), 'Update grocery list');
-                  }}
+                  onSaveSettings={(settings) => commitState((prev) => ({ ...prev, settings }))}
                   onQueueApproval={queueApprovalRequest}
                 />
               )}
@@ -1082,9 +1556,9 @@ export default function App() {
                 <DailyWorkView
                   tasks={scopedState.settings.dailyTasks || []}
                   userRole={userRole}
-                  onSaveTasks={(dailyTasks) => {
-                    commitState((prev) => ({ ...prev, settings: { ...prev.settings, dailyTasks } }), 'Update daily work');
-                  }}
+                  onSaveTasks={(dailyTasks) =>
+                    commitState((prev) => ({ ...prev, settings: { ...prev.settings, dailyTasks } }))
+                  }
                   onQueueApproval={queueApprovalRequest}
                 />
               )}
@@ -1095,15 +1569,12 @@ export default function App() {
                   familyBudgets={scopedState.settings.familyBudgets || {}}
                   transactions={scopedState.transactions}
                   userRole={userRole}
-                  onSaveBudgets={(next) => {
-                    commitState((prev) => ({ ...prev, budgets: next }), 'Update home budgets');
+                  onSaveBudgets={async (next) => {
+                    await commitState((prev) => ({ ...prev, budgets: next }));
                     showToast('Home budgets updated');
                   }}
-                  onSaveFamilyBudgets={(familyBudgets) => {
-                    commitState(
-                      (prev) => ({ ...prev, settings: { ...prev.settings, familyBudgets } }),
-                      'Update family budgets'
-                    );
+                  onSaveFamilyBudgets={async (familyBudgets) => {
+                    await commitState((prev) => ({ ...prev, settings: { ...prev.settings, familyBudgets } }));
                     showToast('Family budgets updated');
                   }}
                   onQueueApproval={queueApprovalRequest}
@@ -1114,68 +1585,66 @@ export default function App() {
                 <LoansView
                   loans={scopedState.loans}
                   transactions={scopedState.transactions}
+                  settings={scopedState.settings}
+                  userEmail={effectiveUserEmail}
                   userRole={userRole}
-                  onSaveLoan={(loan) => {
-                    commitState((prev) => ({ ...prev, loans: [...prev.loans, loan] }), `Add loan ${loan.name}`);
+                  onSaveLoan={async (loan) => {
+                    await commitState((prev) => ({ ...prev, loans: [...prev.loans, loan] }));
                     showToast(`Added loan "${loan.name}"`);
                   }}
-                  onUpdateLoan={(updated) => {
-                    commitState(
-                      (prev) => ({
-                        ...prev,
-                        loans: prev.loans.map((l) => (l.id === updated.id ? updated : l)),
-                      }),
-                      `Update loan ${updated.name}`
-                    );
+                  onUpdateLoan={async (updated) => {
+                    await commitState((prev) => ({
+                      ...prev,
+                      loans: prev.loans.map((l) => (l.id === updated.id ? updated : l)),
+                    }));
                     showToast(`Updated loan "${updated.name}"`);
                   }}
-                  onReorderLoans={(ordered) => {
-                    commitState((prev) => ({ ...prev, loans: ordered }), 'Reorder loans');
-                  }}
-                  onForecloseLoan={(loan, settlementAmount, foreclosureDate) => {
-                    commitState(
-                      (prev) => ({
+                  onReorderLoans={(ordered) => commitState((prev) => ({ ...prev, loans: ordered }))}
+                  onForecloseLoan={async (loan, settlementAmount, foreclosureDate) => {
+                    await commitState((prev) => {
+                      const nextLoans = prev.loans.map((l) =>
+                        l.id === loan.id
+                          ? {
+                              ...l,
+                              loanStatus: 'Foreclosed' as const,
+                              foreclosureAmount: settlementAmount,
+                              foreclosureDate,
+                            }
+                          : l
+                      );
+                      const settlementTx: Transaction | null =
+                        settlementAmount > 0
+                          ? {
+                              id: uid(),
+                              date: foreclosureDate,
+                              loanInstallmentDate: foreclosureDate,
+                              type: 'Loan Payment',
+                              category: 'Loan Foreclosure',
+                              subcategory: `${loan.name} (Foreclosure)`,
+                              paymentMethod: prev.settings.banks[0] || 'Cash',
+                              amount: settlementAmount,
+                              notes: 'Loan foreclosure settlement',
+                              addedBy: userEmail || prev.settings.ownerEmail,
+                              timestamp: new Date().toISOString(),
+                              approvalStatus: 'approved',
+                              visibility: loan.visibility || 'Household',
+                              loanId: loan.id,
+                              status: 'active',
+                              version: 1,
+                            }
+                          : null;
+                      return {
                         ...prev,
-                        loans: prev.loans.map((l) =>
-                          l.id === loan.id
-                            ? {
-                                ...l,
-                                loanStatus: 'Foreclosed',
-                                foreclosureAmount: settlementAmount,
-                                foreclosureDate,
-                              }
-                            : l
-                        ),
-                      }),
-                      `Foreclose loan ${loan.name}`
-                    );
-                    if (settlementAmount > 0) {
-                      addTransaction({
-                        id: uid(),
-                        date: foreclosureDate,
-                        type: 'Loan Payment',
-                        category: 'Loan EMI',
-                        subcategory: `${loan.name} (Foreclosure)`,
-                        paymentMethod: state.settings.banks[0] || 'ICICI Bank',
-                        amount: settlementAmount,
-                        notes: 'Loan foreclosure settlement',
-                        addedBy: userEmail || state.settings.ownerEmail,
-                        timestamp: new Date().toISOString(),
-                        approvalStatus: 'approved',
-                        visibility: loan.visibility || 'Household',
-                        loanId: loan.id,
-                        status: 'active',
-                        version: 1,
-                      });
-                    }
+                        loans: nextLoans,
+                        transactions: settlementTx ? [settlementTx, ...prev.transactions] : prev.transactions,
+                      };
+                    });
                     showToast(`Foreclosed loan "${loan.name}"`);
                   }}
-                  onRestoreDefaults={() => {
-                    commitState((prev) => ({ ...prev, loans: DEFAULT_LOANS }), 'Restore default loans');
-                    showToast(`Restored ${DEFAULT_LOANS.length} default loans`);
-                  }}
                   onRecordPayment={recordLoanPayment}
-                  onDeleteLoan={(loan) => {
+                  onUpdateLoanTransaction={updateLoanTransaction}
+                  onDeleteLoanTransaction={deleteTransaction}
+                  onDeleteLoan={async (loan) => {
                     const archive: DeletedRecord = {
                       id: uid(),
                       entityType: 'Loan',
@@ -1183,7 +1652,7 @@ export default function App() {
                       deletedBy: userEmail || state.settings.ownerEmail,
                       recordSnapshot: JSON.stringify(loan),
                     };
-                    commitState((prev) => ({
+                    await commitState((prev) => ({
                       ...prev,
                       loans: prev.loans.filter((l) => l.id !== loan.id),
                       deletedRecords: [archive, ...prev.deletedRecords],
@@ -1198,8 +1667,8 @@ export default function App() {
                 <CardsView
                   settings={scopedState.settings}
                   transactions={scopedState.transactions}
-                  onSaveCards={(cards) => {
-                    commitState((prev) => ({ ...prev, settings: { ...prev.settings, cards } }));
+                  onSaveCards={async (cards) => {
+                    await commitState((prev) => ({ ...prev, settings: { ...prev.settings, cards } }));
                     showToast('Credit cards updated');
                   }}
                   onInspectCardTransactions={(cardName) => {
@@ -1213,8 +1682,8 @@ export default function App() {
                 <RemindersView
                   reminders={scopedState.reminders}
                   userRole={userRole}
-                  onSaveReminder={(r) => {
-                    commitState((prev) => ({ ...prev, reminders: [r, ...prev.reminders] }));
+                  onSaveReminder={async (r) => {
+                    await commitState((prev) => ({ ...prev, reminders: [r, ...prev.reminders] }));
                     showToast('Reminder added');
                   }}
                   onToggleReminder={(id) =>
@@ -1262,8 +1731,8 @@ export default function App() {
                     commitState((prev) => ({ ...prev, settings: { ...prev.settings, transportBookings } }))
                   }
                   onQueueApproval={queueApprovalRequest}
-                  onLogTransportExpense={(booking) => {
-                    addTransaction({
+                  onLogTransportExpense={async (booking) => {
+                    await addTransaction({
                       id: uid(),
                       date: booking.travelDate || todayISO(),
                       type: 'Expense',
@@ -1290,8 +1759,8 @@ export default function App() {
                   milkUsers={scopedState.milkUsers}
                   userEmail={effectiveUserEmail}
                   userRole={userRole}
-                  onAddTransaction={(tx) => {
-                    addTransaction(tx);
+                  onAddTransaction={async (tx) => {
+                    await addTransaction(tx);
                     showToast('Farm activity recorded');
                   }}
                   onSaveMilkUsers={(milkUsers) => commitState((prev) => ({ ...prev, milkUsers }))}
@@ -1304,8 +1773,8 @@ export default function App() {
                   transactions={scopedState.transactions}
                   animalLogs={scopedState.animalLogs}
                   userRole={userRole}
-                  onUpdateAnimalTransaction={(txId, updates) => {
-                    commitState((prev) => ({
+                  onUpdateAnimalTransaction={async (txId, updates) => {
+                    await commitState((prev) => ({
                       ...prev,
                       transactions: prev.transactions.map((t) => (t.id === txId ? { ...t, ...updates } : t)),
                     }));
@@ -1330,7 +1799,7 @@ export default function App() {
                   goToTab={goToTab}
                   onToggleDailyTask={(taskId) => {
                     const today = todayISO();
-                    commitState((prev) => ({
+                    return commitState((prev) => ({
                       ...prev,
                       settings: {
                         ...prev.settings,
@@ -1354,27 +1823,29 @@ export default function App() {
                 <WeeklyPlannerView
                   dietPlan={state.settings.weeklyDietPlan}
                   workPlan={state.settings.weeklyWorkPlan}
-                  onSaveWeeklyPlan={(kind, next) => {
-                    commitState((prev) => ({
+                  onSaveWeeklyPlans={async (weeklyDietPlan, weeklyWorkPlan) => {
+                    await commitState((prev) => ({
                       ...prev,
                       settings: {
                         ...prev.settings,
-                        ...(kind === 'diet' ? { weeklyDietPlan: next } : { weeklyWorkPlan: next }),
+                        weeklyDietPlan,
+                        weeklyWorkPlan,
                       },
                     }));
-                    showToast(`Updated ${kind === 'diet' ? 'Diet' : 'Workout'} schedule`);
+                    showToast('Updated Weekly Planner in Google Sheets');
                   }}
-                  onScheduleReminders={(items: Reminder[]) => {
-                    commitState((prev) => ({ ...prev, reminders: [...items, ...prev.reminders] }));
-                  }}
+                  onScheduleReminders={(items: Reminder[]) =>
+                    commitState((prev) => ({ ...prev, reminders: [...items, ...prev.reminders] }))
+                  }
                 />
               )}
 
               {tab === 'import' && (
                 <ImportStatementView
+                  banks={state.settings.banks}
                   userEmail={userEmail || state.settings.ownerEmail}
-                  onImportTransactions={(txs) => {
-                    commitState((prev) => ({ ...prev, transactions: [...txs, ...prev.transactions] }));
+                  onImportTransactions={async (txs) => {
+                    await commitState((prev) => ({ ...prev, transactions: [...txs, ...prev.transactions] }));
                     showToast(`Imported ${txs.length} transactions`);
                   }}
                 />
@@ -1393,22 +1864,22 @@ export default function App() {
               {tab === 'itos' && (
                 <MarketWorkspaceView
                   state={state}
-                  onSyncBrokerHoldings={(incoming) => {
-                    commitState((prev) => {
+                  onSyncBrokerHoldings={async (incoming) => {
+                    await commitState((prev) => {
                       const existingMap = new Map<string, (typeof incoming)[number]>(
                         prev.portfolio.map((item) => [`${item.exchange}:${item.symbol}`.toUpperCase(), item])
                       );
                       for (const row of incoming) {
                         const k = `${row.exchange}:${row.symbol}`.toUpperCase();
                         const old = existingMap.get(k);
-                        existingMap.set(k, old ? { ...old, ...row, id: old.id } : row);
+                        existingMap.set(k, old ? { ...old, ...row, id: old.id, _formulas: undefined } : row);
                       }
                       return { ...prev, portfolio: Array.from(existingMap.values()) };
-                    }, 'Sync broker holdings');
+                    });
                     showToast(`Synced ${incoming.length} live holdings from broker`);
                   }}
-                  onSyncBrokerMFHoldings={(incomingMf) => {
-                    commitState((prev) => {
+                  onSyncBrokerMFHoldings={async (incomingMf) => {
+                    await commitState((prev) => {
                       const existingMap = new Map<string, (typeof incomingMf)[number]>(
                         prev.mfPortfolio.map((item) => [
                           (item.schemeCode || item.name).trim().toUpperCase(),
@@ -1421,7 +1892,7 @@ export default function App() {
                         existingMap.set(k, old ? { ...old, ...row, id: old.id } : row);
                       }
                       return { ...prev, mfPortfolio: Array.from(existingMap.values()) };
-                    }, 'Sync Zerodha MF holdings');
+                    });
                     showToast(`Synced ${incomingMf.length} Zerodha MF holding${incomingMf.length === 1 ? '' : 's'}`);
                   }}
                 />
@@ -1430,15 +1901,19 @@ export default function App() {
               {tab === 'familyMembers' && (
                 <FamilyMembersView
                   settings={state.settings}
-                  onSaveSettings={(settings: LedgerSettings) => {
-                    commitState((prev) => ({ ...prev, settings }));
+                  onSaveSettings={async (settings: LedgerSettings) => {
+                    await commitState((prev) => ({ ...prev, settings }));
                     showToast('Family profile settings saved');
                   }}
                 />
               )}
 
               {tab === 'deletedRecords' && (
-                <DeletedRecordsView records={state.deletedRecords} onRestoreRecord={restoreDeletedRecord} />
+                <DeletedRecordsView
+                  records={state.deletedRecords}
+                  ownerName={ownerDisplayName(state.settings)}
+                  onRestoreRecord={restoreDeletedRecord}
+                />
               )}
 
               {tab === 'notifications' && (
@@ -1461,47 +1936,73 @@ export default function App() {
                   previewUserEmail={activePreviewEmail}
                   onSetPreviewUser={(email) => {
                     setPreviewUserEmail(email);
-                    showToast(email ? `Previewing access as ${email}` : 'Returned to Owner access');
+                    showToast(email ? `Previewing access as ${email}` : `Returned to ${ownerDisplayName(state.settings)} access`);
                   }}
                   googleTokenReady={googleTokenReady}
-                  offlineQueueCount={offlineCount}
+                  sheetConnectError={sheetConnectError}
+                  availableSheets={availableSheets}
+                  syncAudit={syncAudit}
+                  sheetBusy={authLoading || sheetBusy}
+                  offlineQueueCount={0}
                   pendingCount={pendingCount}
                   theme={theme}
                   onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
-                  onQuickAdd={(text) => {
+                  onQuickAdd={async (text) => {
                     const tx = parseQuickEntryText(text, state.settings, effectiveUserEmail, userRole);
                     if (!tx) {
-                      showToast('Include an amount in Quick Entry (e.g. "450 groceries upi")', 'err');
-                      return;
+                      const msg = 'Include an amount in Quick Entry (e.g. "450 groceries upi")';
+                      showToast(msg, 'err');
+                      throw new Error(msg);
                     }
-                    addTransaction(tx);
+                    await addTransaction(tx);
                     showToast(`Quick added ${tx.type}: ${tx.category} (${tx.amount})`);
                   }}
                   onSignInGoogle={handleGoogleSignIn}
+                  onUpdateOAuthClientId={(clientId) => {
+                    const saved = setCustomGoogleOAuthClientId(clientId);
+                    setSheetConnectError('');
+                    showToast(`Updated Google OAuth Client ID (${saved.slice(0, 18)}...)`);
+                  }}
                   onSignOutGoogle={handleGoogleSignOut}
                   onSyncPush={handleSyncPush}
                   onSyncPull={handleSyncPull}
+                  onAuditSync={handleAuditSync}
+                  onReconcileSyncAll={handleReconcileSyncAll}
                   onCreateSheet={handleCreateSheet}
+                  onLinkSpreadsheet={handleLinkAndPullSheet}
+                  onRefreshSheets={async () => {
+                    await refreshAvailableSheets();
+                  }}
                   onBackupDrive={handleBackupDrive}
-                  onUpdateSettings={(settings) => {
-                    commitState((prev) => ({ ...prev, settings }));
+                  onUpdateSettings={async (settings) => {
+                    const prevId = extractSpreadsheetId(latestStateRef.current.settings.spreadsheetId);
+                    const nextId = extractSpreadsheetId(settings.spreadsheetId);
+                    const normalizedSettings = { ...settings, spreadsheetId: nextId };
+                    if (nextId && nextId !== prevId) {
+                      await handleLinkAndPullSheet(nextId);
+                      return;
+                    }
+                    await commitState((prev) => ({ ...prev, settings: normalizedSettings }));
+                    if (nextId) {
+                      localStorage.setItem('ledger-spreadsheet-id-v1', nextId);
+                    }
                     showToast('Settings saved');
                   }}
-                  onImportFullBackup={(next) => {
+                  onImportFullBackup={async (next) => {
                     const mergedSettings = {
                       ...DEFAULT_SETTINGS,
                       ...(next.settings || {}),
                       spreadsheetId:
                         next.settings?.spreadsheetId ||
                         latestStateRef.current.settings.spreadsheetId ||
-                        DEFAULT_SPREADSHEET_ID,
+                        '',
                     };
                     const restored = { ...next, settings: mergedSettings };
-                    commitState(() => restored, 'Restore JSON backup');
-                    showToast('Backup restored');
+                    await commitState(() => restored);
+                    showToast('Backup restored to Google Sheets');
                   }}
-                  onClearSection={(section) => {
-                    commitState((prev) => ({
+                  onClearSection={async (section) => {
+                    await commitState((prev) => ({
                       ...prev,
                       transactions: section === 'transactions' ? [] : prev.transactions,
                       loans: section === 'loans' ? [] : prev.loans,
@@ -1518,7 +2019,7 @@ export default function App() {
                       mfPortfolio: section === 'portfolio' ? [] : prev.mfPortfolio,
                       etfPortfolio: section === 'portfolio' ? [] : prev.etfPortfolio,
                     }));
-                    showToast(`Cleared ${section} data`);
+                    showToast(`Cleared ${section} data in Google Sheets`);
                   }}
                   goToTab={goToTab}
                 />

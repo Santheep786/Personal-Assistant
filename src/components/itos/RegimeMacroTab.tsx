@@ -62,6 +62,7 @@ export function RegimeMacroTab({
   const momentumCount = stockData.filter((r) => r.momentum).length;
   const aboveVwapCount = stockData.filter((r) => r.aboveVwap).length;
 
+  const hasMarketInputs = stockData.length > 0 || upstoxQuotes.length > 0;
   let regimeScore = 50;
   if (nifty?.changePct !== null && nifty?.changePct !== undefined) {
     regimeScore += nifty.changePct >= 0.4 ? 12 : nifty.changePct <= -0.5 ? -12 : 3;
@@ -73,8 +74,13 @@ export function RegimeMacroTab({
     regimeScore += Math.round(((stage2Count + momentumCount) / (stockData.length * 2)) * 26 - 10);
   }
   regimeScore = Math.max(0, Math.min(100, regimeScore));
-  const regimeLabel =
-    regimeScore >= 65 ? 'BULLISH / RISK-ON' : regimeScore >= 45 ? 'CONSOLIDATION / NEUTRAL' : 'DEFENSIVE / RISK-OFF';
+  const regimeLabel = !hasMarketInputs
+    ? 'NO MARKET DATA'
+    : regimeScore >= 65
+      ? 'BULLISH / RISK-ON'
+      : regimeScore >= 45
+        ? 'CONSOLIDATION / NEUTRAL'
+        : 'DEFENSIVE / RISK-OFF';
 
   // Aggregate sectors from StockData across standard 17-sector grid
   const bySector = stockData.reduce<Record<string, { count: number; avgChg: number; mom: number }>>((acc, row) => {
@@ -114,7 +120,7 @@ export function RegimeMacroTab({
     try {
       const context = {
         regimeLabel,
-        regimeScore,
+        regimeScore: hasMarketInputs ? regimeScore : null,
         upstoxQuotes,
         stockUniverseSize: stockData.length,
         avgUniverseChangePct: Number(avgChg.toFixed(2)),
@@ -145,8 +151,8 @@ export function RegimeMacroTab({
         <MetricTile
           label="Market Regime"
           value={regimeLabel}
-          meta={`Score ${regimeScore} / 100`}
-          tone={regimeScore >= 65 ? 'positive' : regimeScore >= 45 ? 'warning' : 'negative'}
+          meta={hasMarketInputs ? `Score ${regimeScore} / 100` : 'Add StockData or connect Upstox'}
+          tone={!hasMarketInputs ? 'default' : regimeScore >= 65 ? 'positive' : regimeScore >= 45 ? 'warning' : 'negative'}
         />
         <MetricTile
           label="Nifty 50 Spot"
@@ -189,7 +195,7 @@ export function RegimeMacroTab({
                 >
                   <div className="font-semibold text-[#192231] dark:text-[#EEF2F7] truncate">{sec.name}</div>
                   <div className="flex items-center justify-between mt-1 font-mono-num">
-                    <span className={positive ? 'text-[#2F6647] font-semibold' : negative ? 'text-[#B83B3B] font-semibold' : 'text-[#535E70]'}>
+                    <span className={positive ? 'text-[#2F6647] dark:text-[#57B67D] font-semibold' : negative ? 'text-[#B83B3B] dark:text-[#EA7373] font-semibold' : 'text-[#535E70] dark:text-[#A6B3C6]'}>
                       {sec.changePct !== null ? `${sec.changePct >= 0 ? '+' : ''}${sec.changePct.toFixed(2)}%` : 'N/A'}
                     </span>
                     <span className="text-[10px] text-[#535E70] dark:text-[#A6B3C6]">{sec.source}</span>
@@ -204,12 +210,12 @@ export function RegimeMacroTab({
           <SectionHeading
             title="Regime Drivers & AI Brief"
             subtitle="On-demand Gemini macro readout"
-            action={<Globe className="w-4 h-4 text-[#2F6647]" />}
+            action={<Globe className="w-4 h-4 text-[#2F6647] dark:text-[#57B67D]" />}
           />
           <ul className="text-xs text-[#535E70] dark:text-[#A6B3C6] space-y-1.5">
             <li>• StockData Universe: <strong className="text-[#192231] dark:text-[#EEF2F7]">{stockData.length} tracked equities</strong></li>
-            <li>• Momentum Passing: <strong className="text-[#2F6647]">{momentumCount} / {stockData.length}</strong></li>
-            <li>• Stage-2 Uptrend: <strong className="text-[#2F6647]">{stage2Count} / {stockData.length}</strong></li>
+            <li>• Momentum Passing: <strong className="text-[#2F6647] dark:text-[#57B67D]">{momentumCount} / {stockData.length}</strong></li>
+            <li>• Stage-2 Uptrend: <strong className="text-[#2F6647] dark:text-[#57B67D]">{stage2Count} / {stockData.length}</strong></li>
             <li>• Live Broker Quote Stream: <strong>{upstoxQuotes.length > 0 ? `${upstoxQuotes.length} indices active` : 'Offline'}</strong></li>
           </ul>
 
@@ -222,7 +228,7 @@ export function RegimeMacroTab({
             <Sparkles className="w-3.5 h-3.5" />
             {macroLoading ? 'Generating Macro Brief...' : 'Generate AI Macro Readout'}
           </button>
-          {macroError && <p className="text-xs text-[#B83B3B]">{macroError}</p>}
+          {macroError && <p className="text-xs text-[#B83B3B] dark:text-[#EA7373]">{macroError}</p>}
           {macroBrief && (
             <div className="p-3 rounded-lg bg-[#FAF8F3] dark:bg-[#1A2538] border border-[#E4DDD0] dark:border-[#27354A] text-xs text-[#192231] dark:text-[#EEF2F7] whitespace-pre-wrap leading-relaxed">
               {macroBrief}

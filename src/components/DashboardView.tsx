@@ -14,8 +14,9 @@ import {
   TrendingUp,
 } from 'lucide-react';
 import type { LedgerState, TabKey, UserRole } from '../types/ledger';
-import { WEEKLY_DIET_PLAN, WEEKLY_WORKOUT_PLAN } from '../lib/defaults';
 import {
+  calcGroceryLineTotal,
+  etfValuation,
   extractAnimalRegister,
   fmtDateHuman,
   formatINR,
@@ -23,14 +24,24 @@ import {
   fyMonthLabel,
   fyMonths,
   fyRange,
+  getTransactionPayer,
+  isCalcTransaction,
+  isDailyTaskDoneOn,
+  isExpenseOutflow,
   isFarmTransaction,
+  localDateISO,
   loanSchedule,
+  mfValuation,
   monthKey,
   reminderDateFor,
   reminderDaysUntil,
+  stockValuation,
   todayISO,
 } from '../lib/ledgerMath';
 import { EmptyState, MetricTile, Panel, ProgressTrack, SectionHeading } from './ui';
+import { DashboardLoansSection } from './DashboardLoansSection';
+import { DashboardBudgetsSection } from './DashboardBudgetsSection';
+import { ownerDisplayName } from '../lib/defaults';
 
 interface DashboardProps {
   state: LedgerState;
@@ -82,8 +93,9 @@ export function DashboardView({ state, userRole, allowedModules = null, goToTab 
   const fyLabel = `FY ${settings.fyStartYear}–${String(settings.fyStartYear + 1).slice(-2)}`;
   const weekdayName = new Date(`${today}T00:00:00`).toLocaleDateString('en-US', { weekday: 'long' });
 
-  const monthTx = transactions.filter((t) => monthKey(t.date) === thisMonth);
-  const fyTx = transactions.filter((t) => t.date >= start && t.date <= end);
+  const calcTransactions = transactions.filter(isCalcTransaction);
+  const monthTx = calcTransactions.filter((t) => monthKey(t.date) === thisMonth);
+  const fyTx = calcTransactions.filter((t) => t.date >= start && t.date <= end);
   const scopedPeriodTx = period === 'month' ? monthTx : fyTx;
 
   // Cash flow aggregates
@@ -97,10 +109,9 @@ export function DashboardView({ state, userRole, allowedModules = null, goToTab 
   const periodNet = periodIncome - periodExpense;
   const periodSavingsRate = periodIncome > 0 ? (periodNet / periodIncome) * 100 : 0;
 
-  const todayExpense = sumByType(
-    transactions.filter((t) => t.date === today),
-    'Expense'
-  );
+  const todayExpense = calcTransactions
+    .filter((t) => t.date === today && isExpenseOutflow(t))
+    .reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
 
   const fyIncome = sumByType(fyTx, 'Income');
   const fyExpense = sumByType(fyTx, 'Expense');
@@ -116,7 +127,7 @@ export function DashboardView({ state, userRole, allowedModules = null, goToTab 
     .reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
   const farmNet = farmIncome - farmExpense;
 
-  const allAnimals = extractAnimalRegister(transactions);
+  const allAnimals = extractAnimalRegister(calcTransactions);
   const activeAnimals = allAnimals.filter((a) => a.status === 'Active');
   const livestockValue = activeAnimals.reduce((sum, a) => sum + (Number(a.amount) || 0), 0);
   const cowCount = activeAnimals.filter((a) => a.animalType === 'Cow').length;
@@ -138,7 +149,7 @@ export function DashboardView({ state, userRole, allowedModules = null, goToTab 
   const loanSchedules = activeLoans
     .map((l) => ({
       loan: l,
-      schedule: loanSchedule(l, transactions),
+      schedule: loanSchedule(l, calcTransactions),
     }))
     .sort((a, b) => a.schedule.dueInDays - b.schedule.dueInDays);
 
@@ -149,19 +160,22 @@ export function DashboardView({ state, userRole, allowedModules = null, goToTab 
   const nextLoanDue = openLoanSchedules[0];
 
   // Investments & Net Worth
-  const stockValue = portfolio.reduce((s, p) => s + (Number(p.marketValue) || 0), 0);
-  const stockInvested = portfolio.reduce((s, p) => s + (Number(p.quantity) || 0) * (Number(p.avgCost) || 0), 0);
+  const stockVals = portfolio.map(stockValuation);
+  const stockValue = stockVals.reduce((s, v) => s + v.marketValue, 0);
+  const stockInvested = stockVals.reduce((s, v) => s + v.invested, 0);
   const stockPnl = stockValue - stockInvested;
 
-  const mfValue = mfPortfolio.reduce((s, m) => s + (Number(m.marketValue) || 0), 0);
-  const mfInvested = mfPortfolio.reduce((s, m) => s + (Number(m.invested) || 0), 0);
+  const mfVals = mfPortfolio.map(mfValuation);
+  const mfValue = mfVals.reduce((s, v) => s + v.marketValue, 0);
+  const mfInvested = mfVals.reduce((s, v) => s + v.invested, 0);
   const mfPnl = mfValue - mfInvested;
   const mfMonthlySip = mfPortfolio
     .filter((m) => m.investmentType === 'SIP')
     .reduce((s, m) => s + (Number(m.monthlyAmount) || 0), 0);
 
-  const etfValue = etfPortfolio.reduce((s, e) => s + (Number(e.marketValue) || 0), 0);
-  const etfInvested = etfPortfolio.reduce((s, e) => s + (Number(e.quantity) || 0) * (Number(e.avgCost) || 0), 0);
+  const etfVals = etfPortfolio.map(etfValuation);
+  const etfValue = etfVals.reduce((s, v) => s + v.marketValue, 0);
+  const etfInvested = etfVals.reduce((s, v) => s + v.invested, 0);
   const etfPnl = etfValue - etfInvested;
   const etfMonthlySip = etfPortfolio
     .filter((e) => e.investmentType === 'SIP')
@@ -186,18 +200,23 @@ export function DashboardView({ state, userRole, allowedModules = null, goToTab 
 
   // Budgets (Home + Family) & Credit Cards
   const familyBudgets = settings.familyBudgets || {};
-  const homeBudgetTotal = Object.values(budgets).reduce((s, v) => s + (Number(v) || 0), 0);
-  const familyBudgetTotal = Object.values(familyBudgets).reduce((s, v) => s + (Number(v) || 0), 0);
-  const combinedBudgets: Record<string, number> = { ...budgets };
+  const homeBudgetTotal = Object.values(budgets).reduce((s, v) => s + Math.max(0, Number(v) || 0), 0);
+  const familyBudgetTotal = Object.values(familyBudgets).reduce((s, v) => s + Math.max(0, Number(v) || 0), 0);
+  const combinedBudgets: Record<string, number> = {};
+  Object.entries(budgets).forEach(([cat, amt]) => {
+    const val = Number(amt) || 0;
+    if (val > 0) combinedBudgets[cat] = (combinedBudgets[cat] || 0) + val;
+  });
   Object.entries(familyBudgets).forEach(([cat, amt]) => {
-    combinedBudgets[cat] = (combinedBudgets[cat] || 0) + (Number(amt) || 0);
+    const val = Number(amt) || 0;
+    if (val > 0) combinedBudgets[cat] = (combinedBudgets[cat] || 0) + val;
   });
   const totalBudget = homeBudgetTotal + familyBudgetTotal;
   const totalMonthBudgetSpend = Object.keys(combinedBudgets).reduce(
     (s, cat) =>
       s +
       monthTx
-        .filter((t) => t.type === 'Expense' && t.category === cat)
+        .filter((t) => isExpenseOutflow(t) && t.category === cat)
         .reduce((cs, t) => cs + (Number(t.amount) || 0), 0),
     0
   );
@@ -205,7 +224,7 @@ export function DashboardView({ state, userRole, allowedModules = null, goToTab 
   const overBudgetItems = Object.entries(combinedBudgets)
     .map(([cat, limit]) => {
       const spent = monthTx
-        .filter((t) => t.type === 'Expense' && t.category === cat)
+        .filter((t) => isExpenseOutflow(t) && t.category === cat)
         .reduce((cs, t) => cs + (Number(t.amount) || 0), 0);
       return { cat, limit, spent, pct: limit > 0 ? (spent / limit) * 100 : 0 };
     })
@@ -214,7 +233,7 @@ export function DashboardView({ state, userRole, allowedModules = null, goToTab 
 
   const cardUtilization = (settings.cards || []).map((card) => {
     const spend = monthTx
-      .filter((t) => t.type === 'Expense' && t.paymentMethod === card.name)
+      .filter((t) => isExpenseOutflow(t) && t.paymentMethod === card.name)
       .reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
     const pct = card.creditLimit > 0 ? (spend / card.creditLimit) * 100 : 0;
     return { ...card, spend, pct };
@@ -223,7 +242,7 @@ export function DashboardView({ state, userRole, allowedModules = null, goToTab 
   // Expense Categories & Payment Channels (for active PeriodScope)
   const expenseByCategory: Record<string, number> = {};
   scopedPeriodTx
-    .filter((t) => t.type === 'Expense')
+    .filter((t) => isExpenseOutflow(t))
     .forEach((t) => {
       expenseByCategory[t.category] = (expenseByCategory[t.category] || 0) + (Number(t.amount) || 0);
     });
@@ -242,7 +261,7 @@ export function DashboardView({ state, userRole, allowedModules = null, goToTab 
   const topPaymentMethods = Object.entries(outflowByMethod)
     .sort((a, b) => b[1] - a[1])
     .slice(0, 5);
-  const totalPaymentOutflow = topPaymentMethods.reduce((s, [, amt]) => s + amt, 0) || 1;
+  const totalPaymentOutflow = Object.values(outflowByMethod).reduce((s, amt) => s + amt, 0) || 1;
 
   // Reminders, Insurance, Groceries, Transport, Daily Tasks & Plans
   const openReminders = [...reminders]
@@ -258,10 +277,13 @@ export function DashboardView({ state, userRole, allowedModules = null, goToTab 
 
   const currentMonthGroceries = settings.groceryLists?.[thisMonth] || [];
   const pendingGroceries = currentMonthGroceries.filter((g) => !g.bought);
-  const pendingGroceryEstimate = pendingGroceries.reduce((s, g) => s + (Number(g.price) || 0), 0);
+  const pendingGroceryEstimate = pendingGroceries.reduce(
+    (s, g) => s + calcGroceryLineTotal(g.price, g.quantity),
+    0
+  );
 
   const upcomingTransport = [...(settings.transportBookings || [])]
-    .filter((b) => !b.travelDate || b.travelDate >= today)
+    .filter((b) => Boolean(b.travelDate && b.travelDate >= today))
     .sort((a, b) => String(a.travelDate || '').localeCompare(String(b.travelDate || '')));
   const allTransportSorted = [...(settings.transportBookings || [])].sort((a, b) =>
     String(b.travelDate || '').localeCompare(String(a.travelDate || ''))
@@ -270,13 +292,13 @@ export function DashboardView({ state, userRole, allowedModules = null, goToTab 
   const todayTasks = [...(settings.dailyTasks || [])]
     .filter((t) => !t.days?.length || t.days.includes(weekdayName))
     .sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
-  const todayTasksDone = todayTasks.filter((t) => t.completed && t.completedOn === today).length;
+  const todayTasksDone = todayTasks.filter((t) => isDailyTaskDoneOn(t, today)).length;
   const taskProgressPct = todayTasks.length > 0 ? Math.round((todayTasksDone / todayTasks.length) * 100) : 0;
 
-  const dietWeek = settings.weeklyDietPlan?.length ? settings.weeklyDietPlan : WEEKLY_DIET_PLAN;
-  const workWeek = settings.weeklyWorkPlan?.length ? settings.weeklyWorkPlan : WEEKLY_WORKOUT_PLAN;
-  const todayDiet = dietWeek.find((d) => d.day === weekdayName) || WEEKLY_DIET_PLAN[0];
-  const todayWorkout = workWeek.find((w) => w.day === weekdayName) || WEEKLY_WORKOUT_PLAN[0];
+  const dietWeek = settings.weeklyDietPlan || [];
+  const workWeek = settings.weeklyWorkPlan || [];
+  const todayDiet = dietWeek.find((d) => d.day === weekdayName);
+  const todayWorkout = workWeek.find((w) => w.day === weekdayName);
 
   const pendingApprovalsCount =
     transactions.filter((t) => t.approvalStatus === 'pending').length +
@@ -288,6 +310,8 @@ export function DashboardView({ state, userRole, allowedModules = null, goToTab 
 
   const hour = new Date().getHours();
   const greeting = hour < 12 ? 'Good morning' : hour < 17 ? 'Good afternoon' : 'Good evening';
+  const ownerLabel = settings.ownerProfile?.name?.trim() || ownerDisplayName(settings);
+  const greetingHeadline = userRole === 'owner' && ownerLabel ? `${greeting}, ${ownerLabel}` : greeting;
 
   // ============================================================================
   // FAMILY WORKSPACE DASHBOARD (strictly adheres to user's allowedModules)
@@ -353,7 +377,7 @@ export function DashboardView({ state, userRole, allowedModules = null, goToTab 
                 onClick={() => goToTab('groceryList')}
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-white dark:bg-[#131C2B] text-[#192231] dark:text-[#EEF2F7] text-xs font-semibold hover:bg-[#F3EEE3] dark:hover:bg-[#1A2538] transition-colors whitespace-nowrap shrink-0"
               >
-                <ShoppingBasket className="w-3.5 h-3.5 text-[#2F6647]" />
+                <ShoppingBasket className="w-3.5 h-3.5 text-[#2F6647] dark:text-[#57B67D]" />
                 Grocery ({pendingGroceries.length})
               </button>
             )}
@@ -416,61 +440,29 @@ export function DashboardView({ state, userRole, allowedModules = null, goToTab 
           </div>
         )}
 
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-          {canLoans && (
-            <Panel>
-              <SectionHeading
-                title="Household Loans"
-                subtitle="Active balances, payoff progress & due dates"
-                action={
-                  <button
-                    type="button"
-                    onClick={() => goToTab('loans')}
-                    className="text-xs font-semibold text-[#2F6647] dark:text-[#57B67D] hover:underline whitespace-nowrap"
-                  >
-                    Open loans
-                  </button>
-                }
-              />
-              {loanSchedules.length === 0 ? (
-                <EmptyState
-                  title="No active loans"
-                  description="Active household and farm loans will appear here once added."
-                />
-              ) : (
-                <div className="divide-y divide-[#EFE9DC] dark:divide-[#27354A]">
-                  {loanSchedules.map(({ loan, schedule }) => (
-                    <div key={loan.id} className="py-3 first:pt-0 last:pb-0 space-y-2">
-                      <div className="flex items-center justify-between gap-3">
-                        <div className="min-w-0">
-                          <div className="text-sm font-semibold text-[#192231] dark:text-[#EEF2F7] truncate">
-                            {loan.name}
-                          </div>
-                          <div className="text-xs text-[#535E70] dark:text-[#A6B3C6]">
-                            {loan.lender}
-                            {' · '}
-                            {schedule.balance <= 0
-                              ? 'Paid off'
-                              : `${fmtDateHuman(schedule.nextDue.toISOString().slice(0, 10))} (${formatDueBadgeText(schedule.dueInDays)})`}
-                          </div>
-                        </div>
-                        <div className="text-right font-mono-num shrink-0">
-                          <div className="text-sm font-semibold text-[#192231] dark:text-[#EEF2F7]">
-                            {formatINRShort(schedule.balance)}
-                          </div>
-                          <div className="text-xs text-[#535E70] dark:text-[#A6B3C6]">
-                            EMI {formatINRShort(schedule.payment)}
-                          </div>
-                        </div>
-                      </div>
-                      <ProgressTrack pct={schedule.progressPct} tone="green" />
-                    </div>
-                  ))}
-                </div>
-              )}
-            </Panel>
-          )}
+        {canBudgets && (
+          <DashboardBudgetsSection
+            myBudgets={budgets}
+            familyBudgets={familyBudgets}
+            transactions={calcTransactions}
+            settings={settings}
+            fyStartYear={settings.fyStartYear}
+            ownerLabel={ownerLabel}
+            showMyScope={false}
+            onOpenBudgets={() => goToTab('budgets')}
+          />
+        )}
 
+        {canLoans && (
+          <DashboardLoansSection
+            loans={loans}
+            transactions={calcTransactions}
+            onOpenLoans={() => goToTab('loans')}
+            title="Household Loans & Amount Breakdown"
+          />
+        )}
+
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
           {canFarm && (
             <Panel>
               <SectionHeading
@@ -565,7 +557,11 @@ export function DashboardView({ state, userRole, allowedModules = null, goToTab 
                               {item.name}
                               {item.quantity ? ` (${item.quantity})` : ''} · {item.category}
                             </span>
-                            {item.price && <span className="font-mono-num shrink-0">{formatINR(Number(item.price) || 0)}</span>}
+                            {calcGroceryLineTotal(item.price, item.quantity) > 0 && (
+                              <span className="font-mono-num shrink-0">
+                                {formatINR(calcGroceryLineTotal(item.price, item.quantity))}
+                              </span>
+                            )}
                           </div>
                         ))}
                       </div>
@@ -649,10 +645,12 @@ export function DashboardView({ state, userRole, allowedModules = null, goToTab 
                       Today&apos;s Plan ({weekdayName})
                     </div>
                     <div className="text-[#535E70] dark:text-[#A6B3C6] truncate">
-                      Diet: {todayDiet.morning} · {todayDiet.midday}
+                      {todayDiet && (todayDiet.morning || todayDiet.midday)
+                        ? `Diet: ${[todayDiet.morning, todayDiet.midday].filter(Boolean).join(' · ')}`
+                        : 'Diet: Not configured yet'}
                     </div>
                     <div className="text-[#535E70] dark:text-[#A6B3C6] truncate">
-                      Workout: {todayWorkout.morning}
+                      {todayWorkout?.morning ? `Workout: ${todayWorkout.morning}` : 'Workout: Not configured yet'}
                     </div>
                   </div>
                 )}
@@ -725,10 +723,11 @@ export function DashboardView({ state, userRole, allowedModules = null, goToTab 
               ) : (
                 <div className="divide-y divide-[#EFE9DC] dark:divide-[#27354A]">
                   {recentTx.map((t) => {
+                    const payer = getTransactionPayer(t, settings);
                     const amountColor =
                       t.type === 'Income'
                         ? 'text-[#2F6647] dark:text-[#57B67D]'
-                        : t.type === 'Expense'
+                        : isExpenseOutflow(t)
                           ? 'text-[#B83B3B] dark:text-[#EA7373]'
                           : 'text-[#192231] dark:text-[#EEF2F7]';
                     return (
@@ -739,8 +738,7 @@ export function DashboardView({ state, userRole, allowedModules = null, goToTab 
                             {t.subcategory ? ` · ${t.subcategory}` : ''}
                           </div>
                           <div className="text-xs text-[#535E70] dark:text-[#A6B3C6]">
-                            {fmtDateHuman(t.date)} · {t.paymentMethod}
-                            {t.addedBy ? ` · ${t.addedBy.split('@')[0]}` : ''}
+                            {fmtDateHuman(t.date)} · {t.paymentMethod} · Paid by {payer}
                           </div>
                         </div>
                         <div className={`font-mono-num text-sm font-semibold shrink-0 ${amountColor}`}>
@@ -764,7 +762,7 @@ export function DashboardView({ state, userRole, allowedModules = null, goToTab 
   // ============================================================================
   const fyMonthsList = fyMonths(settings.fyStartYear);
   const trendData = fyMonthsList.map((mk) => {
-    const mTx = transactions.filter((t) => monthKey(t.date) === mk);
+    const mTx = calcTransactions.filter((t) => monthKey(t.date) === mk);
     const income = Math.round(sumByType(mTx, 'Income'));
     const expense = Math.round(sumByType(mTx, 'Expense'));
     const invested = Math.round(sumByType(mTx, 'Investment'));
@@ -826,7 +824,7 @@ export function DashboardView({ state, userRole, allowedModules = null, goToTab 
             )}
           </p>
           <h1 className="font-display text-3xl font-semibold text-[#192231] dark:text-[#EEF2F7] mt-1">
-            {greeting}
+            {greetingHeadline}
           </h1>
         </div>
 
@@ -1218,8 +1216,8 @@ export function DashboardView({ state, userRole, allowedModules = null, goToTab 
 
         <Panel>
           <SectionHeading
-            title="Loans & Credit Cards"
-            subtitle={`${openLoanCount} open loans · ${cardUtilization.length} tracked cards`}
+            title="Credit Cards & Debt Snapshot"
+            subtitle={`${loans.length} total loans · ${cardUtilization.length} tracked cards`}
             action={
               <div className="flex items-center gap-3">
                 <button
@@ -1241,35 +1239,26 @@ export function DashboardView({ state, userRole, allowedModules = null, goToTab 
           />
 
           <div className="space-y-4">
-            {openLoanSchedules.length === 0 ? (
-              <p className="text-xs text-[#535E70] dark:text-[#A6B3C6]">No open loans right now.</p>
-            ) : (
-              <div className="space-y-3 pb-3 border-b border-[#EFE9DC] dark:border-[#27354A]">
-                {openLoanSchedules.slice(0, 3).map(({ loan, schedule }) => (
-                  <div key={loan.id} className="space-y-1">
-                    <div className="flex items-center justify-between gap-2 text-xs">
-                      <span className="font-semibold text-[#192231] dark:text-[#EEF2F7] truncate">{loan.name}</span>
-                      <span className="font-mono-num font-semibold text-[#192231] dark:text-[#EEF2F7] shrink-0">
-                        {formatINRShort(schedule.balance)}
-                      </span>
-                    </div>
-                    <div className="flex items-center justify-between text-[11px] text-[#535E70] dark:text-[#A6B3C6]">
-                      <span>
-                        {loan.lender} · {formatDueBadgeText(schedule.dueInDays)}
-                      </span>
-                      <span className="font-mono-num">EMI {formatINRShort(schedule.payment)}</span>
-                    </div>
-                    <ProgressTrack pct={schedule.progressPct} tone="green" />
-                  </div>
-                ))}
+            <div className="grid grid-cols-2 gap-2.5 pb-3 border-b border-[#EFE9DC] dark:border-[#27354A] text-xs">
+              <div className="rounded-lg bg-[#FAF8F3] dark:bg-[#1A2538] px-3 py-2">
+                <div className="text-[11px] text-[#535E70] dark:text-[#A6B3C6]">Open Debt</div>
+                <div className="font-mono-num font-semibold text-[#192231] dark:text-[#EEF2F7] mt-0.5">
+                  {formatINRShort(totalOutstanding)}
+                </div>
               </div>
-            )}
+              <div className="rounded-lg bg-[#FAF8F3] dark:bg-[#1A2538] px-3 py-2">
+                <div className="text-[11px] text-[#535E70] dark:text-[#A6B3C6]">Monthly EMI</div>
+                <div className="font-mono-num font-semibold text-[#192231] dark:text-[#EEF2F7] mt-0.5">
+                  {formatINRShort(totalMonthlyEmi)}
+                </div>
+              </div>
+            </div>
 
             {cardUtilization.length === 0 ? (
               <p className="text-xs text-[#535E70] dark:text-[#A6B3C6]">No credit cards configured in Settings.</p>
             ) : (
               <div className="space-y-2.5">
-                {cardUtilization.slice(0, 3).map((card) => {
+                {cardUtilization.map((card) => {
                   const high = card.pct > 80;
                   return (
                     <div key={card.id} className="space-y-1">
@@ -1353,7 +1342,7 @@ export function DashboardView({ state, userRole, allowedModules = null, goToTab 
                   {openReminders.slice(0, 4).map((r) => {
                     const days = reminderDaysUntil(r);
                     const nextDt = reminderDateFor(r);
-                    const dateStr = Number.isNaN(nextDt.getTime()) ? r.dueDate : nextDt.toISOString().slice(0, 10);
+                    const dateStr = Number.isNaN(nextDt.getTime()) ? r.dueDate : localDateISO(nextDt);
                     return (
                       <div key={r.id} className="flex items-center justify-between gap-2 text-xs">
                         <span className="text-[#192231] dark:text-[#EEF2F7] truncate">
@@ -1412,6 +1401,25 @@ export function DashboardView({ state, userRole, allowedModules = null, goToTab 
           </div>
         </Panel>
       </div>
+
+      {/* Band 3b: Full-Width Expense Manager (Monthly & Yearly) */}
+      <DashboardBudgetsSection
+        myBudgets={budgets}
+        familyBudgets={familyBudgets}
+        transactions={calcTransactions}
+        settings={settings}
+        fyStartYear={settings.fyStartYear}
+        ownerLabel={ownerLabel}
+        showMyScope={true}
+        onOpenBudgets={() => goToTab('budgets')}
+      />
+
+      {/* Band 3c: Full-Width All Loans & Amount Analytics */}
+      <DashboardLoansSection
+        loans={loans}
+        transactions={calcTransactions}
+        onOpenLoans={() => goToTab('loans')}
+      />
 
       {/* Band 4: Investments & ITOS | Farm, Dairy & Hatching | Daily Work, Groceries & Recent Activity */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
@@ -1648,10 +1656,12 @@ export function DashboardView({ state, userRole, allowedModules = null, goToTab 
                 </button>
               </div>
               <div className="text-[#535E70] dark:text-[#A6B3C6] truncate">
-                Diet: {todayDiet.morning} · {todayDiet.midday}
+                {todayDiet && (todayDiet.morning || todayDiet.midday)
+                  ? `Diet: ${[todayDiet.morning, todayDiet.midday].filter(Boolean).join(' · ')}`
+                  : 'Diet: Not configured yet'}
               </div>
               <div className="text-[#535E70] dark:text-[#A6B3C6] truncate">
-                Move: {todayWorkout.morning}
+                {todayWorkout?.morning ? `Move: ${todayWorkout.morning}` : 'Move: Not configured yet'}
               </div>
             </div>
 
@@ -1720,10 +1730,11 @@ export function DashboardView({ state, userRole, allowedModules = null, goToTab 
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-x-8 divide-y md:divide-y-0 border-t border-[#EFE9DC] dark:border-[#27354A] pt-3">
             {recentTx.map((t) => {
+              const payer = getTransactionPayer(t, settings);
               const amountColor =
                 t.type === 'Income'
                   ? 'text-[#2F6647] dark:text-[#57B67D]'
-                  : t.type === 'Expense'
+                  : isExpenseOutflow(t)
                     ? 'text-[#B83B3B] dark:text-[#EA7373]'
                     : t.type === 'Investment'
                       ? 'text-[#B87914] dark:text-[#E7A83B]'
@@ -1739,7 +1750,7 @@ export function DashboardView({ state, userRole, allowedModules = null, goToTab 
                       {t.subcategory ? ` · ${t.subcategory}` : ''}
                     </div>
                     <div className="text-xs text-[#535E70] dark:text-[#A6B3C6] truncate">
-                      {fmtDateHuman(t.date)} · {t.paymentMethod}
+                      {fmtDateHuman(t.date)} · {t.paymentMethod} · Paid by {payer}
                       {t.visibility === 'Only me' ? ' · Private' : ''}
                       {t.approvalStatus === 'pending' ? ' · Pending' : ''}
                     </div>

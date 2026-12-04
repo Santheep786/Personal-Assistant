@@ -82,8 +82,8 @@ export function MarketWorkspaceView({
   onSyncBrokerMFHoldings,
 }: {
   state: LedgerState;
-  onSyncBrokerHoldings?: (holdings: PortfolioItem[]) => void;
-  onSyncBrokerMFHoldings?: (mfHoldings: MFItem[]) => void;
+  onSyncBrokerHoldings?: (holdings: PortfolioItem[]) => Promise<void> | void;
+  onSyncBrokerMFHoldings?: (mfHoldings: MFItem[]) => Promise<void> | void;
 }) {
   const [section, setSection] = useState<ItosSection>('overview');
   const [brokers, setBrokers] = useState<Record<string, BrokerInfo> | null>(null);
@@ -101,7 +101,7 @@ export function MarketWorkspaceView({
   const [upstoxExpiries, setUpstoxExpiries] = useState<UpstoxExpiryItem[]>([]);
   const [selectedExpiry, setSelectedExpiry] = useState<string>('');
   const [liveLotSize, setLiveLotSize] = useState<number>(75);
-  const [spot, setSpot] = useState<number>(24400);
+  const [spot, setSpot] = useState<number>(0);
   const [holdingsSyncing, setHoldingsSyncing] = useState(false);
 
   // Screener state + filter/reset
@@ -148,6 +148,7 @@ export function MarketWorkspaceView({
             }
           } else {
             setUpstoxQuotes([]);
+            setSpot(0);
           }
           if (uer?.ok) {
             const expJson = (await uer.json()) as { expiries?: UpstoxExpiryItem[] };
@@ -167,6 +168,7 @@ export function MarketWorkspaceView({
           setLiveMfHoldings([]);
           setUpstoxQuotes([]);
           setUpstoxExpiries([]);
+          setSpot(0);
         }
       }
     } catch {
@@ -291,7 +293,7 @@ export function MarketWorkspaceView({
           notes: `Synced from ${h.broker}`,
           updatedAt: todayISO(),
         }));
-        onSyncBrokerHoldings(mapped);
+        await onSyncBrokerHoldings(mapped);
       }
       if (onSyncBrokerMFHoldings && mfRows.length > 0) {
         const mappedMf: MFItem[] = mfRows.map((m) => ({
@@ -315,14 +317,17 @@ export function MarketWorkspaceView({
           remindDaysBefore: 3,
           schemeCode: m.symbol,
         }));
-        onSyncBrokerMFHoldings(mappedMf);
+        await onSyncBrokerMFHoldings(mappedMf);
       }
       setBrokerMessage({
-        text: `Synced ${rows.length} stock${rows.length === 1 ? '' : 's'}${mfRows.length > 0 ? ` and ${mfRows.length} Zerodha MF${mfRows.length === 1 ? '' : 's'}` : ''} into your Investments ledger.`,
+        text: `Synced ${rows.length} stock${rows.length === 1 ? '' : 's'}${mfRows.length > 0 ? ` and ${mfRows.length} Zerodha MF${mfRows.length === 1 ? '' : 's'}` : ''} into your Google Sheet.`,
         tone: 'ok',
       });
-    } catch {
-      setBrokerMessage({ text: 'Failed to fetch live holdings from brokers.', tone: 'err' });
+    } catch (err) {
+      setBrokerMessage({
+        text: err instanceof Error ? err.message : 'Failed to sync live holdings to Google Sheets.',
+        tone: 'err',
+      });
     } finally {
       setHoldingsSyncing(false);
     }
@@ -497,7 +502,7 @@ export function MarketWorkspaceView({
                     setScreenerSearch('');
                     setScreenerSector('All');
                   }}
-                  className="px-3 py-1.5 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] text-xs font-semibold text-[#B83B3B]"
+                  className="px-3 py-1.5 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] text-xs font-semibold text-[#B83B3B] dark:text-[#EA7373]"
                 >
                   Reset Filters
                 </button>
@@ -552,7 +557,7 @@ export function MarketWorkspaceView({
                     <RefreshCw className={`w-3 h-3 ${brokersRefreshing ? 'animate-spin' : ''}`} />
                     Refresh
                   </button>
-                  <ShieldCheck className="w-4 h-4 text-[#2F6647]" />
+                  <ShieldCheck className="w-4 h-4 text-[#2F6647] dark:text-[#57B67D]" />
                 </div>
               }
             />
@@ -561,8 +566,8 @@ export function MarketWorkspaceView({
               <div
                 className={`mb-3 px-3 py-2 rounded-lg border text-xs font-medium ${
                   brokerMessage.tone === 'err'
-                    ? 'bg-[#FCEAEA] border-[#B83B3B]/30 text-[#B83B3B]'
-                    : 'bg-[#E9F3ED] border-[#2F6647]/30 text-[#2F6647]'
+                    ? 'bg-[#FCEAEA] dark:bg-[#2B171B] border-[#B83B3B]/30 text-[#B83B3B] dark:text-[#EA7373]'
+                    : 'bg-[#E9F3ED] dark:bg-[#142A21] border-[#2F6647]/30 text-[#2F6647] dark:text-[#57B67D]'
                 }`}
               >
                 {brokerMessage.text}
@@ -602,7 +607,7 @@ export function MarketWorkspaceView({
                           <button
                             type="button"
                             onClick={() => handleDisconnectBroker(key)}
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-[#535E70] dark:text-[#A6B3C6] hover:text-[#B83B3B] font-semibold"
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-[#535E70] dark:text-[#A6B3C6] hover:text-[#B83B3B] dark:hover:text-[#EA7373] font-semibold"
                           >
                             <LogOut className="w-3 h-3" />
                             Disconnect
@@ -665,7 +670,7 @@ export function MarketWorkspaceView({
                           <span className="font-mono-num text-[#192231] dark:text-[#EEF2F7]">
                             {q.livePrice != null ? formatINR(q.livePrice) : '—'}
                             {q.changePct != null && (
-                              <span className={`ml-1.5 ${q.changePct >= 0 ? 'text-[#2F6647]' : 'text-[#B83B3B]'}`}>
+                              <span className={`ml-1.5 ${q.changePct >= 0 ? 'text-[#2F6647] dark:text-[#57B67D]' : 'text-[#B83B3B] dark:text-[#EA7373]'}`}>
                                 ({q.changePct >= 0 ? '+' : ''}{q.changePct.toFixed(2)}%)
                               </span>
                             )}
@@ -702,7 +707,7 @@ export function MarketWorkspaceView({
                                 <button
                                   type="button"
                                   onClick={() => handleCopyCallbackUrl(k, cb)}
-                                  className="inline-flex items-center gap-1 font-semibold text-[#2F6647] hover:underline shrink-0"
+                                  className="inline-flex items-center gap-1 font-semibold text-[#2F6647] dark:text-[#57B67D] hover:underline shrink-0"
                                 >
                                   {copiedKey === k ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
                                   {copiedKey === k ? 'Copied' : 'Copy'}

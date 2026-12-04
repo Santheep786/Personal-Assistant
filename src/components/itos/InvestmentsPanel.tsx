@@ -9,7 +9,7 @@ import {
   TrendingUp,
 } from 'lucide-react';
 import type { ETFItem, LedgerState, MFItem, PortfolioItem } from '../../types/ledger';
-import { formatINR, formatINRShort, todayISO, uid } from '../../lib/ledgerMath';
+import { etfValuation, formatINR, formatINRShort, mfValuation, stockValuation, todayISO, uid } from '../../lib/ledgerMath';
 import { ConfirmModal, EmptyState, MetricTile, Panel, SectionHeading } from '../ui';
 
 interface ContributionEntry {
@@ -42,7 +42,8 @@ function monthsBetween(startMonth: string, endMonth = todayISO().slice(0, 7)): n
   if (!Number.isFinite(sy) || !Number.isFinite(sm) || !Number.isFinite(ey) || !Number.isFinite(em)) {
     return 0;
   }
-  return Math.max(1, (ey - sy) * 12 + (em - sm) + 1);
+  const diff = (ey - sy) * 12 + (em - sm) + 1;
+  return diff > 0 ? diff : 0;
 }
 
 export function InvestmentsPanel({
@@ -53,12 +54,14 @@ export function InvestmentsPanel({
   onOpenMarketWorkspace,
 }: {
   state: LedgerState;
-  onUpdatePortfolio: (next: PortfolioItem[]) => void;
-  onUpdateMF: (next: MFItem[]) => void;
-  onUpdateETF: (next: ETFItem[]) => void;
+  onUpdatePortfolio: (next: PortfolioItem[]) => Promise<void> | void;
+  onUpdateMF: (next: MFItem[]) => Promise<void> | void;
+  onUpdateETF: (next: ETFItem[]) => Promise<void> | void;
   onOpenMarketWorkspace: () => void;
 }) {
   const [tab, setTab] = useState<'stocks' | 'mf' | 'etf'>('stocks');
+  const [investError, setInvestError] = useState('');
+  const [saving, setSaving] = useState(false);
 
   // Stock add / edit
   const [editingStockId, setEditingStockId] = useState('');
@@ -74,9 +77,9 @@ export function InvestmentsPanel({
   const [mfName, setMfName] = useState('');
   const [mfCategory, setMfCategory] = useState('Flexi Cap');
   const [mfType, setMfType] = useState<'SIP' | 'Lumpsum' | 'SWP'>('SIP');
-  const [mfMonthlyAmt, setMfMonthlyAmt] = useState('5000');
+  const [mfMonthlyAmt, setMfMonthlyAmt] = useState('');
   const [mfStartDate, setMfStartDate] = useState(todayISO());
-  const [mfRemindDays, setMfRemindDays] = useState('3');
+  const [mfRemindDays, setMfRemindDays] = useState('');
   const [mfUnits, setMfUnits] = useState('');
   const [mfAvgNav, setMfAvgNav] = useState('');
   const [mfRefreshing, setMfRefreshing] = useState(false);
@@ -102,18 +105,18 @@ export function InvestmentsPanel({
   const [etfSym, setEtfSym] = useState('');
   const [etfName, setEtfName] = useState('');
   const [etfType, setEtfType] = useState<'SIP' | 'Lumpsum' | 'SWP'>('Lumpsum');
-  const [etfMonthlyAmt, setEtfMonthlyAmt] = useState('0');
+  const [etfMonthlyAmt, setEtfMonthlyAmt] = useState('');
   const [etfStartDate, setEtfStartDate] = useState(todayISO());
-  const [etfRemindDays, setEtfRemindDays] = useState('5');
+  const [etfRemindDays, setEtfRemindDays] = useState('');
   const [etfQty, setEtfQty] = useState('');
   const [etfCost, setEtfCost] = useState('');
 
   // Delete confirmation modal
   const [deleteConfirm, setDeleteConfirm] = useState<{ kind: 'stock' | 'mf' | 'etf'; id: string; label: string } | null>(null);
 
-  const stockTotal = state.portfolio.reduce((s, p) => s + (p.marketValue || p.quantity * p.avgCost), 0);
-  const mfTotal = state.mfPortfolio.reduce((s, m) => s + (m.marketValue || m.invested), 0);
-  const etfTotal = state.etfPortfolio.reduce((s, e) => s + (e.marketValue || e.quantity * e.avgCost), 0);
+  const stockTotal = state.portfolio.reduce((s, p) => s + stockValuation(p).marketValue, 0);
+  const mfTotal = state.mfPortfolio.reduce((s, m) => s + mfValuation(m).marketValue, 0);
+  const etfTotal = state.etfPortfolio.reduce((s, e) => s + etfValuation(e).marketValue, 0);
 
   const sipStartSummary = [...state.mfPortfolio, ...state.etfPortfolio].reduce(
     (acc, item) => {
@@ -151,6 +154,7 @@ export function InvestmentsPanel({
   const refreshMfNavs = async () => {
     setMfRefreshing(true);
     setMfStatus('');
+    setInvestError('');
     try {
       const updated = await Promise.all(
         state.mfPortfolio.map(async (item) => {
@@ -174,10 +178,10 @@ export function InvestmentsPanel({
           };
         })
       );
-      onUpdateMF(updated);
-      setMfStatus('Refreshed latest Mutual Fund NAVs from AMFI/MFAPI.');
-    } catch {
-      setMfStatus('Could not refresh MF NAVs right now.');
+      await onUpdateMF(updated);
+      setMfStatus('Refreshed latest Mutual Fund NAVs from AMFI/MFAPI and saved to Google Sheets.');
+    } catch (err) {
+      setInvestError(err instanceof Error ? err.message : 'Could not refresh and save MF NAVs right now.');
     } finally {
       setMfRefreshing(false);
     }
@@ -198,9 +202,9 @@ export function InvestmentsPanel({
     setMfScheme('');
     setMfCategory('Flexi Cap');
     setMfType('SIP');
-    setMfMonthlyAmt('5000');
+    setMfMonthlyAmt('');
     setMfStartDate(todayISO());
-    setMfRemindDays('3');
+    setMfRemindDays('');
     setMfUnits('');
     setMfAvgNav('');
   };
@@ -210,9 +214,9 @@ export function InvestmentsPanel({
     setEtfSym('');
     setEtfName('');
     setEtfType('Lumpsum');
-    setEtfMonthlyAmt('0');
+    setEtfMonthlyAmt('');
     setEtfStartDate(todayISO());
-    setEtfRemindDays('5');
+    setEtfRemindDays('');
     setEtfQty('');
     setEtfCost('');
   };
@@ -282,6 +286,11 @@ export function InvestmentsPanel({
       </div>
 
       {mfStatus && <p className="text-xs font-medium text-[#2F6647] dark:text-[#57B67D]">{mfStatus}</p>}
+      {investError && (
+        <div className="px-3.5 py-2.5 rounded-lg border border-[#B83B3B]/30 bg-[#FCEAEA] dark:bg-[#2B171B] text-xs font-medium text-[#B83B3B]">
+          {investError}
+        </div>
+      )}
 
       {/* Contribution Drawer */}
       {contribTarget && (
@@ -291,11 +300,13 @@ export function InvestmentsPanel({
             subtitle="Appends contribution record and updates invested balance & units"
           />
           <form
-            onSubmit={(e) => {
+            onSubmit={async (e) => {
               e.preventDefault();
               const amt = Number(contribAmount);
               const u = Number(contribUnits) || 0;
               if (!Number.isFinite(amt) || amt <= 0) return;
+              setInvestError('');
+              setSaving(true);
               const entry: ContributionEntry = {
                 id: uid(),
                 date: contribDate,
@@ -303,54 +314,60 @@ export function InvestmentsPanel({
                 units: u > 0 ? u : undefined,
                 note: contribNote.trim() || undefined,
               };
-              if (contribTarget.kind === 'mf') {
-                onUpdateMF(
-                  state.mfPortfolio.map((m) => {
-                    if (m.id !== contribTarget.id) return m;
-                    const list = [...parseContributions(m.contributions), entry];
-                    const nextUnits = m.units + (u > 0 ? u : m.livePrice > 0 ? amt / m.livePrice : 0);
-                    const nextInvested = m.invested + amt;
-                    const nextMv = nextUnits * (m.livePrice || m.avgCost);
-                    return {
-                      ...m,
-                      units: nextUnits,
-                      invested: nextInvested,
-                      avgCost: nextUnits > 0 ? nextInvested / nextUnits : m.avgCost,
-                      marketValue: nextMv,
-                      pnl: nextMv - nextInvested,
-                      pnlPct: nextInvested > 0 ? ((nextMv - nextInvested) / nextInvested) * 100 : 0,
-                      contributions: JSON.stringify(list),
-                      updatedAt: todayISO(),
-                    };
-                  })
-                );
-              } else {
-                onUpdateETF(
-                  state.etfPortfolio.map((et) => {
-                    if (et.id !== contribTarget.id) return et;
-                    const list = [...parseContributions(et.contributions), entry];
-                    const nextQty = et.quantity + (u > 0 ? u : et.livePrice > 0 ? amt / et.livePrice : 0);
-                    const prevInv = et.quantity * et.avgCost;
-                    const nextInv = prevInv + amt;
-                    const nextAvg = nextQty > 0 ? nextInv / nextQty : et.avgCost;
-                    const nextMv = nextQty * (et.livePrice || nextAvg);
-                    return {
-                      ...et,
-                      quantity: nextQty,
-                      avgCost: nextAvg,
-                      marketValue: nextMv,
-                      pnl: nextMv - nextInv,
-                      pnlPct: nextInv > 0 ? ((nextMv - nextInv) / nextInv) * 100 : 0,
-                      contributions: JSON.stringify(list),
-                      updatedAt: todayISO(),
-                    };
-                  })
-                );
+              try {
+                if (contribTarget.kind === 'mf') {
+                  await onUpdateMF(
+                    state.mfPortfolio.map((m) => {
+                      if (m.id !== contribTarget.id) return m;
+                      const list = [...parseContributions(m.contributions), entry];
+                      const nextUnits = m.units + (u > 0 ? u : m.livePrice > 0 ? amt / m.livePrice : 0);
+                      const nextInvested = m.invested + amt;
+                      const nextMv = nextUnits * (m.livePrice || m.avgCost);
+                      return {
+                        ...m,
+                        units: nextUnits,
+                        invested: nextInvested,
+                        avgCost: nextUnits > 0 ? nextInvested / nextUnits : m.avgCost,
+                        marketValue: nextMv,
+                        pnl: nextMv - nextInvested,
+                        pnlPct: nextInvested > 0 ? ((nextMv - nextInvested) / nextInvested) * 100 : 0,
+                        contributions: JSON.stringify(list),
+                        updatedAt: todayISO(),
+                      };
+                    })
+                  );
+                } else {
+                  await onUpdateETF(
+                    state.etfPortfolio.map((et) => {
+                      if (et.id !== contribTarget.id) return et;
+                      const list = [...parseContributions(et.contributions), entry];
+                      const nextQty = et.quantity + (u > 0 ? u : et.livePrice > 0 ? amt / et.livePrice : 0);
+                      const prevInv = et.quantity * et.avgCost;
+                      const nextInv = prevInv + amt;
+                      const nextAvg = nextQty > 0 ? nextInv / nextQty : et.avgCost;
+                      const nextMv = nextQty * (et.livePrice || nextAvg);
+                      return {
+                        ...et,
+                        quantity: nextQty,
+                        avgCost: nextAvg,
+                        marketValue: nextMv,
+                        pnl: nextMv - nextInv,
+                        pnlPct: nextInv > 0 ? ((nextMv - nextInv) / nextInv) * 100 : 0,
+                        contributions: JSON.stringify(list),
+                        updatedAt: todayISO(),
+                      };
+                    })
+                  );
+                }
+                setContribTarget(null);
+                setContribAmount('');
+                setContribUnits('');
+                setContribNote('');
+              } catch (err) {
+                setInvestError(err instanceof Error ? err.message : 'Failed to save contribution to Google Sheets.');
+              } finally {
+                setSaving(false);
               }
-              setContribTarget(null);
-              setContribAmount('');
-              setContribUnits('');
-              setContribNote('');
             }}
             className="grid grid-cols-1 sm:grid-cols-5 gap-3"
           >
@@ -359,7 +376,7 @@ export function InvestmentsPanel({
             <input type="number" min="0" step="0.001" value={contribUnits} onChange={(e) => setContribUnits(e.target.value)} placeholder="Units (optional)" className="px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num text-xs" />
             <input value={contribNote} onChange={(e) => setContribNote(e.target.value)} placeholder="Note (e.g. Dip top-up)" className="px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-xs" />
             <div className="flex gap-2">
-              <button type="submit" className="flex-1 px-3 py-2 rounded-lg bg-[#2F6647] text-white text-xs font-semibold">Add</button>
+              <button type="submit" disabled={saving} className="flex-1 px-3 py-2 rounded-lg bg-[#2F6647] text-white text-xs font-semibold disabled:opacity-60">Add</button>
               <button type="button" onClick={() => setContribTarget(null)} className="px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] text-xs font-semibold">Cancel</button>
             </div>
           </form>
@@ -370,11 +387,13 @@ export function InvestmentsPanel({
         <Panel>
           <SectionHeading title={editingStockId ? 'Edit Equity Holding' : 'Direct Equity Holdings'} />
           <form
-            onSubmit={(e) => {
+            onSubmit={async (e) => {
               e.preventDefault();
               const q = Number(qty);
               const c = Number(cost);
               if (!sym.trim() || !Number.isFinite(q) || q <= 0 || !Number.isFinite(c) || c <= 0) return;
+              setInvestError('');
+              setSaving(true);
               const upper = sym.trim().toUpperCase();
               const existing = editingStockId ? state.portfolio.find((p) => p.id === editingStockId) : undefined;
               const ltp = existing?.livePrice || c;
@@ -392,16 +411,22 @@ export function InvestmentsPanel({
                 marketValue: mv,
                 pnl: mv - inv,
                 pnlPct: inv > 0 ? ((mv - inv) / inv) * 100 : 0,
-                targetWeight: existing?.targetWeight ?? 10,
+                targetWeight: existing?.targetWeight ?? 0,
                 notes: existing?.notes || '',
                 updatedAt: todayISO(),
               };
-              if (editingStockId) {
-                onUpdatePortfolio(state.portfolio.map((p) => (p.id === editingStockId ? nextItem : p)));
-              } else {
-                onUpdatePortfolio([...state.portfolio, nextItem]);
+              try {
+                if (editingStockId) {
+                  await onUpdatePortfolio(state.portfolio.map((p) => (p.id === editingStockId ? nextItem : p)));
+                } else {
+                  await onUpdatePortfolio([...state.portfolio, nextItem]);
+                }
+                resetStockForm();
+              } catch (err) {
+                setInvestError(err instanceof Error ? err.message : 'Failed to save equity holding to Google Sheets.');
+              } finally {
+                setSaving(false);
               }
-              resetStockForm();
             }}
             className="flex flex-wrap gap-2.5 mb-5"
           >
@@ -413,7 +438,7 @@ export function InvestmentsPanel({
             </select>
             <input required type="number" min="0.01" step="0.01" value={qty} onChange={(e) => setQty(e.target.value)} placeholder="Quantity" className="w-28 px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num text-xs" />
             <input required type="number" min="0.01" step="0.01" value={cost} onChange={(e) => setCost(e.target.value)} placeholder="Avg Cost (INR)" className="w-36 px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num text-xs" />
-            <button type="submit" className="px-4 py-2 rounded-lg bg-[#2F6647] text-white text-xs font-semibold">
+            <button type="submit" disabled={saving} className="px-4 py-2 rounded-lg bg-[#2F6647] text-white text-xs font-semibold disabled:opacity-60">
               {editingStockId ? 'Save Changes' : 'Add Holding'}
             </button>
             {editingStockId && (
@@ -427,19 +452,21 @@ export function InvestmentsPanel({
             <EmptyState title="No stock holdings" description="Add your equity holdings above or sync from a connected broker in ITOS." />
           ) : (
             <div className="divide-y divide-[#EFE9DC] dark:divide-[#27354A]">
-              {state.portfolio.map((p) => (
+              {state.portfolio.map((p) => {
+                const val = stockValuation(p);
+                return (
                 <div key={p.id} className="py-3 flex items-center justify-between gap-3 text-sm">
                   <div>
                     <div className="font-semibold text-[#192231] dark:text-[#EEF2F7]">{p.symbol} <span className="text-xs font-normal text-[#535E70] dark:text-[#A6B3C6]">· {p.name}</span></div>
                     <div className="text-xs text-[#535E70] dark:text-[#A6B3C6] font-mono-num">
-                      {p.quantity} shares · {p.exchange} · Avg {formatINR(p.avgCost)} · LTP {formatINR(p.livePrice || p.avgCost)}
+                      {p.quantity} shares · {p.exchange} · Avg {formatINR(p.avgCost)} · LTP {formatINR(val.livePrice)}
                     </div>
                   </div>
                   <div className="flex items-center gap-3">
                     <div className="text-right font-mono-num">
-                      <div className="font-semibold text-[#192231] dark:text-[#EEF2F7]">{formatINR(p.marketValue || p.quantity * p.avgCost)}</div>
-                      <div className={`text-xs ${p.pnl >= 0 ? 'text-[#2F6647]' : 'text-[#B83B3B]'}`}>
-                        {p.pnl >= 0 ? '+' : ''}{formatINR(p.pnl)} ({p.pnlPct.toFixed(1)}%)
+                      <div className="font-semibold text-[#192231] dark:text-[#EEF2F7]">{formatINR(val.marketValue)}</div>
+                      <div className={`text-xs ${val.pnl >= 0 ? 'text-[#2F6647] dark:text-[#57B67D]' : 'text-[#B83B3B] dark:text-[#EA7373]'}`}>
+                        {val.pnl >= 0 ? '+' : ''}{formatINR(val.pnl)} ({val.pnlPct.toFixed(1)}%)
                       </div>
                     </div>
                     <button
@@ -452,7 +479,7 @@ export function InvestmentsPanel({
                         setQty(String(p.quantity));
                         setCost(String(p.avgCost));
                       }}
-                      className="p-1.5 text-[#535E70] hover:text-[#192231] dark:hover:text-white"
+                      className="p-1.5 text-[#535E70] dark:text-[#A6B3C6] hover:text-[#192231] dark:hover:text-white"
                       aria-label={`Edit ${p.symbol}`}
                     >
                       <Edit3 className="w-4 h-4" />
@@ -460,14 +487,15 @@ export function InvestmentsPanel({
                     <button
                       type="button"
                       onClick={() => setDeleteConfirm({ kind: 'stock', id: p.id, label: p.symbol })}
-                      className="p-1.5 text-[#535E70] hover:text-[#B83B3B]"
+                      className="p-1.5 text-[#535E70] dark:text-[#A6B3C6] hover:text-[#B83B3B] dark:hover:text-[#EA7373]"
                       aria-label={`Delete ${p.symbol}`}
                     >
                       <Trash2 className="w-4 h-4" />
                     </button>
                   </div>
                 </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </Panel>
@@ -510,7 +538,7 @@ export function InvestmentsPanel({
                     className="w-full py-1.5 text-left flex items-center justify-between gap-2 hover:bg-white/70 dark:hover:bg-[#131C2B] px-1 rounded"
                   >
                     <span className="truncate font-medium text-[#192231] dark:text-[#EEF2F7]">{hit.schemeName}</span>
-                    <span className="font-mono-num text-[#2F6647] font-semibold shrink-0">{hit.schemeCode}</span>
+                    <span className="font-mono-num text-[#2F6647] dark:text-[#57B67D] font-semibold shrink-0">{hit.schemeCode}</span>
                   </button>
                 ))}
               </div>
@@ -518,13 +546,19 @@ export function InvestmentsPanel({
           </div>
 
           <form
-            onSubmit={(e) => {
+            onSubmit={async (e) => {
               e.preventDefault();
               const u = Number(mfUnits);
               const nav = Number(mfAvgNav);
               if (!mfName.trim() || !Number.isFinite(u) || u <= 0) return;
               const existing = editingMfId ? state.mfPortfolio.find((m) => m.id === editingMfId) : undefined;
-              const avg = Number.isFinite(nav) && nav > 0 ? nav : existing?.avgCost || 10;
+              const avg = Number.isFinite(nav) && nav > 0 ? nav : existing?.avgCost || 0;
+              if (avg <= 0) {
+                setInvestError('Enter a valid Avg NAV greater than 0.');
+                return;
+              }
+              setInvestError('');
+              setSaving(true);
               const invested = u * avg;
               const live = existing?.livePrice || avg;
               const mv = u * live;
@@ -544,19 +578,25 @@ export function InvestmentsPanel({
                 investmentType: mfType,
                 startMonth: (mfStartDate || todayISO()).slice(0, 7),
                 startDate: mfStartDate || todayISO(),
-                remindDaysBefore: Number(mfRemindDays) || 3,
+                remindDaysBefore: Number(mfRemindDays) || 0,
                 monthlyAmount: mfType === 'Lumpsum' ? 0 : Number(mfMonthlyAmt) || 0,
                 schemeCode: mfScheme.trim(),
                 contributions: existing?.contributions,
                 valuationMode: existing?.valuationMode || 'live',
                 valuationDate: existing?.valuationDate || todayISO(),
               };
-              if (editingMfId) {
-                onUpdateMF(state.mfPortfolio.map((m) => (m.id === editingMfId ? nextMf : m)));
-              } else {
-                onUpdateMF([...state.mfPortfolio, nextMf]);
+              try {
+                if (editingMfId) {
+                  await onUpdateMF(state.mfPortfolio.map((m) => (m.id === editingMfId ? nextMf : m)));
+                } else {
+                  await onUpdateMF([...state.mfPortfolio, nextMf]);
+                }
+                resetMfForm();
+              } catch (err) {
+                setInvestError(err instanceof Error ? err.message : 'Failed to save mutual fund to Google Sheets.');
+              } finally {
+                setSaving(false);
               }
-              resetMfForm();
             }}
             className="grid grid-cols-1 sm:grid-cols-4 gap-2.5 mb-5"
           >
@@ -570,11 +610,11 @@ export function InvestmentsPanel({
             </select>
             <input type="number" step="100" value={mfMonthlyAmt} onChange={(e) => setMfMonthlyAmt(e.target.value)} placeholder="Monthly SIP/SWP (INR)" className="px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num text-xs" />
             <input type="date" value={mfStartDate} onChange={(e) => setMfStartDate(e.target.value)} className="px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num text-xs" />
-            <input type="number" min="0" value={mfRemindDays} onChange={(e) => setMfRemindDays(e.target.value)} placeholder="Remind days pre" className="px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num text-xs" />
+            <input type="number" min="0" value={mfRemindDays} onChange={(e) => setMfRemindDays(e.target.value)} placeholder="Remind days before" className="px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num text-xs" />
             <input required type="number" step="0.001" value={mfUnits} onChange={(e) => setMfUnits(e.target.value)} placeholder="Units" className="px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num text-xs" />
-            <input type="number" step="0.01" value={mfAvgNav} onChange={(e) => setMfAvgNav(e.target.value)} placeholder="Avg NAV" className="px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num text-xs" />
+            <input required={!editingMfId} type="number" step="0.01" min="0.01" value={mfAvgNav} onChange={(e) => setMfAvgNav(e.target.value)} placeholder="Avg NAV" className="px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num text-xs" />
             <div className="sm:col-span-2 flex gap-2">
-              <button type="submit" className="flex-1 px-4 py-2 rounded-lg bg-[#2F6647] text-white text-xs font-semibold">
+              <button type="submit" disabled={saving} className="flex-1 px-4 py-2 rounded-lg bg-[#2F6647] text-white text-xs font-semibold disabled:opacity-60">
                 {editingMfId ? 'Save MF Changes' : 'Add Mutual Fund'}
               </button>
               {editingMfId && (
@@ -588,6 +628,7 @@ export function InvestmentsPanel({
           <div className="divide-y divide-[#EFE9DC] dark:divide-[#27354A]">
             {state.mfPortfolio.map((m) => {
               const contribs = parseContributions(m.contributions);
+              const val = mfValuation(m);
               return (
                 <div key={m.id} className="py-3.5 space-y-2">
                   <div className="flex flex-wrap items-start justify-between gap-3 text-sm">
@@ -599,22 +640,22 @@ export function InvestmentsPanel({
                         </span>
                       </div>
                       <div className="text-xs text-[#535E70] dark:text-[#A6B3C6] font-mono-num">
-                        {m.units.toFixed(3)} units · Invested {formatINR(m.invested)} · NAV {formatINR(m.livePrice)}
+                        {m.units.toFixed(3)} units · Invested {formatINR(val.invested)} · NAV {formatINR(val.livePrice)}
                         {m.valuationMode === 'actual' ? ' [Actual override]' : ''}
                         {m.valuationDate ? ` (${m.valuationDate})` : ''}
                       </div>
                     </div>
                     <div className="flex items-center gap-2">
                       <div className="text-right font-mono-num mr-1">
-                        <div className="font-semibold text-[#192231] dark:text-[#EEF2F7]">{formatINR(m.marketValue)}</div>
-                        <div className={`text-xs ${m.pnl >= 0 ? 'text-[#2F6647]' : 'text-[#B83B3B]'}`}>
-                          {m.pnl >= 0 ? '+' : ''}{formatINR(m.pnl)} ({m.pnlPct.toFixed(1)}%)
+                        <div className="font-semibold text-[#192231] dark:text-[#EEF2F7]">{formatINR(val.marketValue)}</div>
+                        <div className={`text-xs ${val.pnl >= 0 ? 'text-[#2F6647] dark:text-[#57B67D]' : 'text-[#B83B3B] dark:text-[#EA7373]'}`}>
+                          {val.pnl >= 0 ? '+' : ''}{formatINR(val.pnl)} ({val.pnlPct.toFixed(1)}%)
                         </div>
                       </div>
                       <button
                         type="button"
                         onClick={() => setContribTarget({ kind: 'mf', id: m.id, label: m.name })}
-                        className="px-2 py-1 rounded border border-[#E4DDD0] dark:border-[#27354A] text-[11px] font-semibold text-[#2F6647]"
+                        className="px-2 py-1 rounded border border-[#E4DDD0] dark:border-[#27354A] text-[11px] font-semibold text-[#2F6647] dark:text-[#57B67D]"
                       >
                         + Lumpsum
                       </button>
@@ -643,7 +684,7 @@ export function InvestmentsPanel({
                           setMfUnits(String(m.units));
                           setMfAvgNav(String(m.avgCost));
                         }}
-                        className="p-1 text-[#535E70] hover:text-[#192231] dark:hover:text-white"
+                        className="p-1 text-[#535E70] dark:text-[#A6B3C6] hover:text-[#192231] dark:hover:text-white"
                         aria-label={`Edit ${m.name}`}
                       >
                         <Edit3 className="w-4 h-4" />
@@ -651,7 +692,7 @@ export function InvestmentsPanel({
                       <button
                         type="button"
                         onClick={() => setDeleteConfirm({ kind: 'mf', id: m.id, label: m.name })}
-                        className="p-1 text-[#535E70] hover:text-[#B83B3B]"
+                        className="p-1 text-[#535E70] dark:text-[#A6B3C6] hover:text-[#B83B3B] dark:hover:text-[#EA7373]"
                         aria-label={`Delete ${m.name}`}
                       >
                         <Trash2 className="w-4 h-4" />
@@ -666,30 +707,39 @@ export function InvestmentsPanel({
                       <input type="number" step="1" value={actualInvestedInput} onChange={(e) => setActualInvestedInput(e.target.value)} placeholder="Actual Invested" className="w-32 px-2 py-1 rounded border border-[#E4DDD0] dark:border-[#27354A] bg-white dark:bg-[#131C2B] font-mono-num" />
                       <button
                         type="button"
-                        onClick={() => {
+                        disabled={saving}
+                        onClick={async () => {
                           const u = Number(actualUnitsInput);
                           const inv = Number(actualInvestedInput);
                           if (!Number.isFinite(u) || u <= 0 || !Number.isFinite(inv) || inv <= 0) return;
-                          onUpdateMF(
-                            state.mfPortfolio.map((row) => {
-                              if (row.id !== m.id) return row;
-                              const mv = u * row.livePrice;
-                              return {
-                                ...row,
-                                units: u,
-                                invested: inv,
-                                avgCost: inv / u,
-                                marketValue: mv,
-                                pnl: mv - inv,
-                                pnlPct: (mv - inv) / inv * 100,
-                                valuationMode: 'actual',
-                                updatedAt: todayISO(),
-                              };
-                            })
-                          );
-                          setActualTargetId('');
+                          setInvestError('');
+                          setSaving(true);
+                          try {
+                            await onUpdateMF(
+                              state.mfPortfolio.map((row) => {
+                                if (row.id !== m.id) return row;
+                                const mv = u * row.livePrice;
+                                return {
+                                  ...row,
+                                  units: u,
+                                  invested: inv,
+                                  avgCost: inv / u,
+                                  marketValue: mv,
+                                  pnl: mv - inv,
+                                  pnlPct: (mv - inv) / inv * 100,
+                                  valuationMode: 'actual',
+                                  updatedAt: todayISO(),
+                                };
+                              })
+                            );
+                            setActualTargetId('');
+                          } catch (err) {
+                            setInvestError(err instanceof Error ? err.message : 'Failed to update folio override in Google Sheets.');
+                          } finally {
+                            setSaving(false);
+                          }
                         }}
-                        className="inline-flex items-center gap-1 px-3 py-1 rounded bg-[#2F6647] text-white font-semibold"
+                        className="inline-flex items-center gap-1 px-3 py-1 rounded bg-[#2F6647] text-white font-semibold disabled:opacity-60"
                       >
                         <CheckCircle2 className="w-3.5 h-3.5" /> Apply Actual
                       </button>
@@ -716,11 +766,13 @@ export function InvestmentsPanel({
         <Panel>
           <SectionHeading title={editingEtfId ? 'Edit ETF Holding' : 'ETF Holdings'} />
           <form
-            onSubmit={(e) => {
+            onSubmit={async (e) => {
               e.preventDefault();
               const q = Number(etfQty);
               const c = Number(etfCost);
               if (!etfSym.trim() || !Number.isFinite(q) || q <= 0 || !Number.isFinite(c) || c <= 0) return;
+              setInvestError('');
+              setSaving(true);
               const upper = etfSym.trim().toUpperCase();
               const existing = editingEtfId ? state.etfPortfolio.find((x) => x.id === editingEtfId) : undefined;
               const live = existing?.livePrice || c;
@@ -743,16 +795,22 @@ export function InvestmentsPanel({
                 investmentType: etfType,
                 startMonth: (etfStartDate || todayISO()).slice(0, 7),
                 startDate: etfStartDate || todayISO(),
-                remindDaysBefore: Number(etfRemindDays) || 5,
+                remindDaysBefore: Number(etfRemindDays) || 0,
                 monthlyAmount: etfType === 'Lumpsum' ? 0 : Number(etfMonthlyAmt) || 0,
                 contributions: existing?.contributions,
               };
-              if (editingEtfId) {
-                onUpdateETF(state.etfPortfolio.map((x) => (x.id === editingEtfId ? entry : x)));
-              } else {
-                onUpdateETF([...state.etfPortfolio, entry]);
+              try {
+                if (editingEtfId) {
+                  await onUpdateETF(state.etfPortfolio.map((x) => (x.id === editingEtfId ? entry : x)));
+                } else {
+                  await onUpdateETF([...state.etfPortfolio, entry]);
+                }
+                resetEtfForm();
+              } catch (err) {
+                setInvestError(err instanceof Error ? err.message : 'Failed to save ETF holding to Google Sheets.');
+              } finally {
+                setSaving(false);
               }
-              resetEtfForm();
             }}
             className="grid grid-cols-1 sm:grid-cols-4 gap-2.5 mb-5"
           >
@@ -763,12 +821,12 @@ export function InvestmentsPanel({
               <option value="SIP">SIP</option>
               <option value="SWP">SWP</option>
             </select>
-            <input type="number" step="100" value={etfMonthlyAmt} onChange={(e) => setEtfMonthlyAmt(e.target.value)} placeholder="Monthly SIP/SWP" className="px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num text-xs" />
+            <input type="number" step="100" value={etfMonthlyAmt} onChange={(e) => setEtfMonthlyAmt(e.target.value)} placeholder="Monthly SIP/SWP (INR)" className="px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num text-xs" />
             <input type="date" value={etfStartDate} onChange={(e) => setEtfStartDate(e.target.value)} className="px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num text-xs" />
             <input required type="number" step="0.01" value={etfQty} onChange={(e) => setEtfQty(e.target.value)} placeholder="Units" className="px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num text-xs" />
             <input required type="number" step="0.01" value={etfCost} onChange={(e) => setEtfCost(e.target.value)} placeholder="Avg Cost" className="px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num text-xs" />
             <div className="flex gap-2">
-              <button type="submit" className="flex-1 px-4 py-2 rounded-lg bg-[#2F6647] text-white text-xs font-semibold">
+              <button type="submit" disabled={saving} className="flex-1 px-4 py-2 rounded-lg bg-[#2F6647] text-white text-xs font-semibold disabled:opacity-60">
                 {editingEtfId ? 'Save Changes' : 'Add ETF'}
               </button>
               {editingEtfId && (
@@ -782,6 +840,7 @@ export function InvestmentsPanel({
           <div className="divide-y divide-[#EFE9DC] dark:divide-[#27354A]">
             {state.etfPortfolio.map((e) => {
               const contribs = parseContributions(e.contributions);
+              const val = etfValuation(e);
               return (
                 <div key={e.id} className="py-3 space-y-1.5">
                   <div className="flex items-center justify-between gap-3 text-sm">
@@ -790,15 +849,20 @@ export function InvestmentsPanel({
                         {e.symbol} <span className="text-xs font-normal text-[#535E70] dark:text-[#A6B3C6]">· {e.name} · {e.investmentType}</span>
                       </div>
                       <div className="text-xs text-[#535E70] dark:text-[#A6B3C6] font-mono-num">
-                        {e.quantity} units · Avg {formatINR(e.avgCost)} · Start {e.startDate || e.startMonth}
+                        {e.quantity} units · Avg {formatINR(e.avgCost)} · LTP {formatINR(val.livePrice)} · Start {e.startDate || e.startMonth}
                       </div>
                     </div>
                     <div className="flex items-center gap-2">
-                      <span className="font-mono-num font-semibold text-[#192231] dark:text-[#EEF2F7]">{formatINR(e.marketValue)}</span>
+                      <div className="text-right font-mono-num mr-1">
+                        <div className="font-semibold text-[#192231] dark:text-[#EEF2F7]">{formatINR(val.marketValue)}</div>
+                        <div className={`text-xs ${val.pnl >= 0 ? 'text-[#2F6647] dark:text-[#57B67D]' : 'text-[#B83B3B] dark:text-[#EA7373]'}`}>
+                          {val.pnl >= 0 ? '+' : ''}{formatINR(val.pnl)} ({val.pnlPct.toFixed(1)}%)
+                        </div>
+                      </div>
                       <button
                         type="button"
                         onClick={() => setContribTarget({ kind: 'etf', id: e.id, label: e.symbol })}
-                        className="px-2 py-1 rounded border border-[#E4DDD0] dark:border-[#27354A] text-[11px] font-semibold text-[#2F6647]"
+                        className="px-2 py-1 rounded border border-[#E4DDD0] dark:border-[#27354A] text-[11px] font-semibold text-[#2F6647] dark:text-[#57B67D]"
                       >
                         + Lumpsum
                       </button>
@@ -815,7 +879,7 @@ export function InvestmentsPanel({
                           setEtfQty(String(e.quantity));
                           setEtfCost(String(e.avgCost));
                         }}
-                        className="p-1 text-[#535E70] hover:text-[#192231] dark:hover:text-white"
+                        className="p-1 text-[#535E70] dark:text-[#A6B3C6] hover:text-[#192231] dark:hover:text-white"
                         aria-label={`Edit ${e.symbol}`}
                       >
                         <Edit3 className="w-4 h-4" />
@@ -823,7 +887,7 @@ export function InvestmentsPanel({
                       <button
                         type="button"
                         onClick={() => setDeleteConfirm({ kind: 'etf', id: e.id, label: e.symbol })}
-                        className="p-1 text-[#535E70] hover:text-[#B83B3B]"
+                        className="p-1 text-[#535E70] dark:text-[#A6B3C6] hover:text-[#B83B3B] dark:hover:text-[#EA7373]"
                         aria-label={`Delete ${e.symbol}`}
                       >
                         <Trash2 className="w-4 h-4" />
@@ -852,15 +916,21 @@ export function InvestmentsPanel({
         message={deleteConfirm ? `Remove "${deleteConfirm.label}" from your investments ledger?` : ''}
         confirmLabel="Delete"
         destructive
-        onConfirm={() => {
-          if (deleteConfirm?.kind === 'stock') {
-            onUpdatePortfolio(state.portfolio.filter((x) => x.id !== deleteConfirm.id));
-          } else if (deleteConfirm?.kind === 'mf') {
-            onUpdateMF(state.mfPortfolio.filter((x) => x.id !== deleteConfirm.id));
-          } else if (deleteConfirm?.kind === 'etf') {
-            onUpdateETF(state.etfPortfolio.filter((x) => x.id !== deleteConfirm.id));
+        onConfirm={async () => {
+          setInvestError('');
+          try {
+            if (deleteConfirm?.kind === 'stock') {
+              await onUpdatePortfolio(state.portfolio.filter((x) => x.id !== deleteConfirm.id));
+            } else if (deleteConfirm?.kind === 'mf') {
+              await onUpdateMF(state.mfPortfolio.filter((x) => x.id !== deleteConfirm.id));
+            } else if (deleteConfirm?.kind === 'etf') {
+              await onUpdateETF(state.etfPortfolio.filter((x) => x.id !== deleteConfirm.id));
+            }
+          } catch (err) {
+            setInvestError(err instanceof Error ? err.message : 'Failed to delete holding in Google Sheets.');
+          } finally {
+            setDeleteConfirm(null);
           }
-          setDeleteConfirm(null);
         }}
         onCancel={() => setDeleteConfirm(null)}
       />

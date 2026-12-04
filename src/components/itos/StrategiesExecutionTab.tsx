@@ -99,9 +99,7 @@ export function StrategiesExecutionTab({
       2
     )
   );
-  const [cClosesInput, setCClosesInput] = useState(
-    Array.from({ length: 55 }, (_, i) => (100 + i * 0.8 + Math.sin(i / 3) * 2).toFixed(2)).join(', ')
-  );
+  const [cClosesInput, setCClosesInput] = useState('');
   const [cMsg, setCMsg] = useState('');
 
   // 3. Daily Market Analysis & Confirmation Queue
@@ -118,15 +116,20 @@ export function StrategiesExecutionTab({
   });
   const [checkStates, setCheckStates] = useState<Record<string, [boolean, boolean, boolean]>>({});
 
-  // 4. Signal Backtest state
-  const [btCapital, setBtCapital] = useState('1000000');
-  const [btRiskPct, setBtRiskPct] = useState('1.0');
-  const [btHoldSessions, setBtHoldSessions] = useState('20');
+  // 4. Signal Backtest state (requires user-supplied real OHLC bars)
+  const [btCapital, setBtCapital] = useState('');
+  const [btRiskPct, setBtRiskPct] = useState('');
+  const [btHoldSessions, setBtHoldSessions] = useState('');
+  const [btSymbol, setBtSymbol] = useState(stockData[0]?.symbol || '');
+  const [btTrigger, setBtTrigger] = useState('');
+  const [btStop, setBtStop] = useState('');
+  const [btTarget1, setBtTarget1] = useState('');
+  const [btBarsJson, setBtBarsJson] = useState('');
   const [btResult, setBtResult] = useState<Record<string, unknown> | null>(null);
   const [btError, setBtError] = useState('');
 
   // 5. Three-AI Bot with Cache & Top-5 Batch
-  const [debateSymbol, setDebateSymbol] = useState(() => localStorage.getItem('ledger.itos.lastSymbol') || 'INFY');
+  const [debateSymbol, setDebateSymbol] = useState(() => localStorage.getItem('ledger.itos.lastSymbol') || stockData[0]?.symbol || '');
   const [debateLoading, setDebateLoading] = useState(false);
   const [debateError, setDebateError] = useState('');
   const [debateResult, setDebateResult] = useState<CachedDebate | null>(null);
@@ -315,7 +318,7 @@ export function StrategiesExecutionTab({
                     <button
                       type="button"
                       onClick={() => setDeleteStrategyTarget(s)}
-                      className="p-1 text-[#535E70] hover:text-[#B83B3B]"
+                      className="p-1 text-[#535E70] dark:text-[#A6B3C6] hover:text-[#B83B3B] dark:hover:text-[#EA7373]"
                       aria-label={`Delete ${s.name}`}
                     >
                       <Trash2 className="w-3.5 h-3.5" />
@@ -443,7 +446,7 @@ export function StrategiesExecutionTab({
                   setScreenSignals(Array.isArray(d.signals) ? d.signals : []);
                   setStrategyMsg(`Live screener matched ${d.signals?.length || 0} stocks from StockData.`);
                 }}
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#192231] text-white text-xs font-semibold"
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#192231] dark:bg-[#2F6647] text-white text-xs font-semibold"
               >
                 <Play className="w-3.5 h-3.5" /> Run Live Screen
               </button>
@@ -458,7 +461,7 @@ export function StrategiesExecutionTab({
                     <div>
                       <strong>{sig.symbol}</strong> · Score {sig.score} · Entry {formatINR(sig.trigger)} / Stop {formatINR(sig.stop)}
                     </div>
-                    <span className="font-mono-num text-[#2F6647]">T1 {formatINR(sig.target1)}</span>
+                    <span className="font-mono-num text-[#2F6647] dark:text-[#57B67D]">T1 {formatINR(sig.target1)}</span>
                   </div>
                 ))}
               </div>
@@ -490,7 +493,7 @@ export function StrategiesExecutionTab({
                   <button
                     type="button"
                     onClick={() => setDeleteConditionTarget(c)}
-                    className="p-1 text-[#535E70] hover:text-[#B83B3B]"
+                    className="p-1 text-[#535E70] dark:text-[#A6B3C6] hover:text-[#B83B3B] dark:hover:text-[#EA7373]"
                     aria-label={`Delete ${c.name}`}
                   >
                     <Trash2 className="w-3.5 h-3.5" />
@@ -513,10 +516,11 @@ export function StrategiesExecutionTab({
               className="w-full px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num text-xs"
             />
             <div>
-              <span className="block text-xs font-semibold text-[#535E70] dark:text-[#A6B3C6] mb-1">Test Closes Series (comma-separated)</span>
+              <span className="block text-xs font-semibold text-[#535E70] dark:text-[#A6B3C6] mb-1">Closes Series (comma-separated real prices)</span>
               <input
                 value={cClosesInput}
                 onChange={(e) => setCClosesInput(e.target.value)}
+                placeholder="Paste comma-separated closing prices (at least 2 values)"
                 className="w-full px-3 py-1.5 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num text-xs"
               />
             </div>
@@ -570,7 +574,14 @@ export function StrategiesExecutionTab({
                 onClick={async () => {
                   try {
                     const parsed = JSON.parse(cJson);
-                    const closes = cClosesInput.split(',').map((s) => Number(s.trim())).filter(Number.isFinite);
+                    const closes = cClosesInput
+                      .split(',')
+                      .map((s) => Number(s.trim()))
+                      .filter((n) => Number.isFinite(n) && n > 0);
+                    if (closes.length < 2) {
+                      setCMsg('Enter at least 2 real closing prices to evaluate.');
+                      return;
+                    }
                     const res = await fetch('/api/conditions/evaluate', {
                       method: 'POST',
                       headers: { 'Content-Type': 'application/json' },
@@ -582,7 +593,7 @@ export function StrategiesExecutionTab({
                     setCMsg('Invalid JSON syntax.');
                   }
                 }}
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#192231] text-white text-xs font-semibold"
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#192231] dark:bg-[#2F6647] text-white text-xs font-semibold"
               >
                 <Play className="w-3.5 h-3.5" /> Test Evaluate Series
               </button>
@@ -674,7 +685,7 @@ export function StrategiesExecutionTab({
             <SectionHeading
               title={`Trade Confirmations Queue (${confirmQueue.filter((q) => q.status === 'pending').length})`}
               subtitle="Requires 3 manual risk acknowledgements before logging. Never executes broker orders."
-              action={<ShieldCheck className="w-4 h-4 text-[#2F6647]" />}
+              action={<ShieldCheck className="w-4 h-4 text-[#2F6647] dark:text-[#57B67D]" />}
             />
             {confirmQueue.length === 0 ? (
               <EmptyState title="Queue is empty" description="Queue any daily signal from the left panel to complete the 3-step manual risk review." />
@@ -687,7 +698,7 @@ export function StrategiesExecutionTab({
                     <div key={item.id} className="p-3 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-xs space-y-2">
                       <div className="flex justify-between items-center">
                         <strong>{item.symbol} ({item.setup})</strong>
-                        <span className="font-mono-num text-[11px] uppercase font-semibold text-[#2F6647]">
+                        <span className="font-mono-num text-[11px] uppercase font-semibold text-[#2F6647] dark:text-[#57B67D]">
                           {item.status} · {item.queuedAt}
                         </span>
                       </div>
@@ -747,58 +758,89 @@ export function StrategiesExecutionTab({
         <Panel>
           <SectionHeading
             title="Deterministic Signal Backtest Engine (/api/swing/backtest)"
-            subtitle="Simulates bar-by-bar entry trigger, stop-loss, R-target exit, and time-stop across your StockData leaders"
+            subtitle="Simulates bar-by-bar entry trigger, stop-loss, R-target exit, and time-stop using real OHLC bars you provide"
           />
-          <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 text-xs mb-4">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs mb-3">
             <label>
               <span className="font-semibold block mb-1">Initial Capital (INR)</span>
-              <input type="number" step="50000" value={btCapital} onChange={(e) => setBtCapital(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num" />
+              <input type="number" step="50000" value={btCapital} onChange={(e) => setBtCapital(e.target.value)} placeholder="e.g. 1000000" className="w-full px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num" />
             </label>
             <label>
               <span className="font-semibold block mb-1">Risk / Trade (%)</span>
-              <input type="number" step="0.25" value={btRiskPct} onChange={(e) => setBtRiskPct(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num" />
+              <input type="number" step="0.25" value={btRiskPct} onChange={(e) => setBtRiskPct(e.target.value)} placeholder="e.g. 1.0" className="w-full px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num" />
             </label>
             <label>
               <span className="font-semibold block mb-1">Max Hold Sessions</span>
-              <input type="number" min="3" max="60" value={btHoldSessions} onChange={(e) => setBtHoldSessions(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num" />
+              <input type="number" min="3" max="60" value={btHoldSessions} onChange={(e) => setBtHoldSessions(e.target.value)} placeholder="e.g. 20" className="w-full px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num" />
+            </label>
+            <label>
+              <span className="font-semibold block mb-1">Symbol</span>
+              <input type="text" value={btSymbol} onChange={(e) => setBtSymbol(e.target.value.toUpperCase())} placeholder="Enter symbol" className="w-full px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num uppercase" />
+            </label>
+            <label>
+              <span className="font-semibold block mb-1">Trigger / Stop / Target1</span>
+              <div className="grid grid-cols-3 gap-1.5">
+                <input type="number" step="0.05" value={btTrigger} onChange={(e) => setBtTrigger(e.target.value)} placeholder="Entry" className="w-full px-2 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num" />
+                <input type="number" step="0.05" value={btStop} onChange={(e) => setBtStop(e.target.value)} placeholder="Stop" className="w-full px-2 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num" />
+                <input type="number" step="0.05" value={btTarget1} onChange={(e) => setBtTarget1(e.target.value)} placeholder="Target" className="w-full px-2 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num" />
+              </div>
             </label>
             <div className="flex items-end">
               <button
                 type="button"
                 onClick={async () => {
                   setBtError('');
-                  const baseSym = stockData[0]?.symbol || 'INFY';
-                  const basePx = stockData[0]?.price || 1800;
-                  const syntheticBars = Array.from({ length: 24 }, (_, idx) => {
-                    const drift = idx < 5 ? idx * 6 : idx * 9 - (idx % 4) * 5;
-                    const c = Math.round((basePx + drift) * 100) / 100;
-                    return {
-                      date: `2026-10-${String(idx + 1).padStart(2, '0')}`,
-                      open: c - 8,
-                      high: c + 14,
-                      low: c - 12,
-                      close: c,
-                      volume: 1500000 + idx * 20000,
-                    };
-                  });
+                  setBtResult(null);
+                  const sym = btSymbol.trim().toUpperCase();
+                  const capital = Number(btCapital);
+                  const riskPct = Number(btRiskPct);
+                  const holdSessions = Number(btHoldSessions);
+                  const trigger = Number(btTrigger);
+                  const stop = Number(btStop);
+                  const target1 = Number(btTarget1) || 0;
+                  if (!sym) {
+                    setBtError('Enter a stock symbol.');
+                    return;
+                  }
+                  if (!(capital > 0) || !(riskPct > 0) || !(holdSessions >= 1)) {
+                    setBtError('Enter positive capital, risk %, and max hold sessions.');
+                    return;
+                  }
+                  if (!(trigger > 0) || !(stop > 0) || trigger <= stop) {
+                    setBtError('Enter valid positive Trigger and Stop prices (Trigger > Stop).');
+                    return;
+                  }
+                  let bars: Array<{ date: string; open: number; high: number; low: number; close: number; volume?: number }> = [];
+                  try {
+                    const parsed = JSON.parse(btBarsJson || '[]');
+                    if (!Array.isArray(parsed)) throw new Error('OHLC bars must be a JSON array.');
+                    bars = parsed;
+                  } catch {
+                    setBtError('Paste a valid JSON array of real daily OHLC bars ({date, open, high, low, close}).');
+                    return;
+                  }
+                  if (bars.length < 2) {
+                    setBtError('At least 2 real daily OHLC bars are required to run a deterministic backtest.');
+                    return;
+                  }
                   try {
                     const res = await fetch('/api/swing/backtest', {
                       method: 'POST',
                       headers: { 'Content-Type': 'application/json' },
                       body: JSON.stringify({
-                        initial_capital: Number(btCapital) || 1000000,
-                        risk_per_trade_pct: Number(btRiskPct) || 1,
-                        max_holding_sessions: Number(btHoldSessions) || 20,
+                        initial_capital: capital,
+                        risk_per_trade_pct: riskPct,
+                        max_holding_sessions: holdSessions,
                         signals: [
                           {
-                            symbol: baseSym,
-                            date: '2026-10-01',
-                            trigger: basePx + 4,
-                            stop: basePx * 0.96,
-                            target1: basePx * 1.07,
+                            symbol: sym,
+                            date: String(bars[0]?.date || ''),
+                            trigger,
+                            stop,
+                            target1: target1 > trigger ? target1 : undefined,
                           },
                         ],
-                        bars_by_symbol: { [baseSym]: syntheticBars },
+                        bars_by_symbol: { [sym]: bars },
                       }),
                     });
                     const d = (await res.json()) as Record<string, unknown> & { error?: string };
@@ -810,12 +852,22 @@ export function StrategiesExecutionTab({
                 }}
                 className="w-full py-2 rounded-lg bg-[#2F6647] text-white font-semibold"
               >
-                Run Backtest Simulation
+                Run Backtest
               </button>
             </div>
           </div>
+          <label className="block text-xs mb-4">
+            <span className="font-semibold block mb-1">Real Daily OHLC Bars (JSON Array)</span>
+            <textarea
+              rows={4}
+              value={btBarsJson}
+              onChange={(e) => setBtBarsJson(e.target.value)}
+              placeholder='[{"date":"YYYY-MM-DD","open":100,"high":103,"low":99,"close":102}]'
+              className="w-full px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num"
+            />
+          </label>
 
-          {btError && <p className="text-xs text-[#B83B3B]">{btError}</p>}
+          {btError && <p className="text-xs text-[#B83B3B] dark:text-[#EA7373]">{btError}</p>}
           {btResult && (
             <div className="p-4 rounded-lg bg-[#FAF8F3] dark:bg-[#1A2538] border border-[#E4DDD0] dark:border-[#27354A] text-xs font-mono-num space-y-2">
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
@@ -836,7 +888,7 @@ export function StrategiesExecutionTab({
           <SectionHeading
             title="Enhanced Three-AI Research Bot (Buy / Sell / Judge + Top-5 Batch)"
             subtitle="Uses localStorage signature cache (up to 10 runs) to avoid redundant AI calls. Informational only."
-            action={<Bot className="w-4 h-4 text-[#2F6647]" />}
+            action={<Bot className="w-4 h-4 text-[#2F6647] dark:text-[#57B67D]" />}
           />
           <div className="flex flex-wrap gap-2.5 mb-5">
             <input
@@ -844,13 +896,13 @@ export function StrategiesExecutionTab({
               maxLength={25}
               value={debateSymbol}
               onChange={(e) => setDebateSymbol(e.target.value)}
-              placeholder="Symbol (e.g. INFY, HDFCBANK)"
+              placeholder="Enter symbol"
               className="w-56 px-3.5 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-sm font-mono-num uppercase"
             />
             <button
               type="button"
               onClick={() => runThreeAIDebate(debateSymbol, false)}
-              disabled={debateLoading}
+              disabled={debateLoading || !debateSymbol.trim()}
               className="px-4 py-2 rounded-lg bg-[#192231] dark:bg-[#2F6647] text-white text-xs font-semibold disabled:opacity-60"
             >
               {debateLoading ? 'Running 3-AI Debate...' : 'Run Research Debate'}
@@ -858,8 +910,8 @@ export function StrategiesExecutionTab({
             <button
               type="button"
               onClick={() => runThreeAIDebate(debateSymbol, true)}
-              disabled={debateLoading}
-              className="px-3.5 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] text-xs font-semibold"
+              disabled={debateLoading || !debateSymbol.trim()}
+              className="px-3.5 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] text-xs font-semibold disabled:opacity-60"
             >
               Force Fresh
             </button>
@@ -890,11 +942,11 @@ export function StrategiesExecutionTab({
             </button>
           </div>
 
-          {debateError && <p className="text-xs font-medium text-[#B83B3B] mb-4">{debateError}</p>}
+          {debateError && <p className="text-xs font-medium text-[#B83B3B] dark:text-[#EA7373] mb-4">{debateError}</p>}
 
           {batchResults.length > 0 && (
             <div className="mb-4 p-3.5 rounded-lg bg-[#FAF8F3] dark:bg-[#1A2538] border border-[#E4DDD0] dark:border-[#27354A] text-xs space-y-1">
-              <div className="font-semibold text-[#2F6647]">Top-5 Batch Judge Readout ({batchResults[0].symbol})</div>
+              <div className="font-semibold text-[#2F6647] dark:text-[#57B67D]">Top-5 Batch Judge Readout ({batchResults[0].symbol})</div>
               <div className="whitespace-pre-wrap leading-relaxed">{batchResults[0].summary}</div>
             </div>
           )}
@@ -902,11 +954,11 @@ export function StrategiesExecutionTab({
           {debateResult ? (
             <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
               <div className="p-4 rounded-xl border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538]">
-                <h3 className="text-xs font-semibold uppercase tracking-wider text-[#2F6647] mb-2">BUY Advocate</h3>
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-[#2F6647] dark:text-[#57B67D] mb-2">BUY Advocate</h3>
                 <div className="text-xs whitespace-pre-wrap leading-relaxed">{debateResult.buyArgument}</div>
               </div>
               <div className="p-4 rounded-xl border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538]">
-                <h3 className="text-xs font-semibold uppercase tracking-wider text-[#B83B3B] mb-2">SELL Advocate</h3>
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-[#B83B3B] dark:text-[#EA7373] mb-2">SELL Advocate</h3>
                 <div className="text-xs whitespace-pre-wrap leading-relaxed">{debateResult.sellArgument}</div>
               </div>
               <div className="p-4 rounded-xl border border-[#192231]/20 dark:border-[#27354A] bg-white dark:bg-[#131C2B]">

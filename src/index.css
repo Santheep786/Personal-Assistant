@@ -3,6 +3,7 @@
 
 @layer base {
   :root {
+    color-scheme: light;
     --bg-canvas: #FAF8F3;
     --bg-surface: #FFFFFF;
     --bg-subtle: #F3EEE3;
@@ -15,6 +16,7 @@
   }
 
   .dark {
+    color-scheme: dark;
     --bg-canvas: #0D131E;
     --bg-surface: #131C2B;
     --bg-subtle: #1A2538;
@@ -27,6 +29,23 @@
     font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
     background-color: var(--bg-canvas);
     color: var(--ink-primary);
+  }
+
+  .dark option {
+    background-color: #131C2B;
+    color: #EEF2F7;
+  }
+
+  .dark input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]),
+  .dark select,
+  .dark textarea {
+    color: #EEF2F7;
+  }
+
+  .dark input::placeholder,
+  .dark textarea::placeholder {
+    color: #8A99B0;
+    opacity: 1;
   }
 
   h1, h2, h3, .font-display {

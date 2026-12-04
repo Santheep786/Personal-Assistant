@@ -111,16 +111,16 @@ export function OptionsHealthTab({
   setSpot: (spot: number) => void;
 }) {
   const [regime, setRegime] = useState<'AUTO' | 'BULL' | 'BEAR' | 'NEUTRAL'>('AUTO');
-  const [maxLossInr, setMaxLossInr] = useState('25000');
-  const [minOi, setMinOi] = useState('5000');
+  const [maxLossInr, setMaxLossInr] = useState('');
+  const [minOi, setMinOi] = useState('');
   const [healthLoading, setHealthLoading] = useState(false);
   const [healthError, setHealthError] = useState('');
   const [healthData, setHealthData] = useState<OptionsHealthPayload | null>(null);
   const [selectedCandidateIdx, setSelectedCandidateIdx] = useState(0);
 
-  // Offline / Interactive Butterfly Payoff Inspector
-  const [wingWidth, setWingWidth] = useState(200);
-  const [netDebit, setNetDebit] = useState(55);
+  // Interactive Butterfly Payoff Inspector
+  const [wingWidth, setWingWidth] = useState('');
+  const [netDebit, setNetDebit] = useState('');
   const [hoverStrike, setHoverStrike] = useState<number | null>(null);
 
   // 4-Week Expiry Multi-AI Debate (Bull / Bear / Judge)
@@ -131,11 +131,9 @@ export function OptionsHealthTab({
     setHealthLoading(true);
     setHealthError('');
     try {
-      const qs = new URLSearchParams({
-        regime,
-        maximum_loss: String(Number(maxLossInr) || 25000),
-        minimum_open_interest: String(Number(minOi) || 5000),
-      });
+      const qs = new URLSearchParams({ regime });
+      if (maxLossInr.trim() && Number(maxLossInr) > 0) qs.set('maximum_loss', String(Number(maxLossInr)));
+      if (minOi.trim() && Number(minOi) >= 0) qs.set('minimum_open_interest', String(Number(minOi)));
       if (selectedExpiry) qs.set('expiry_date', selectedExpiry);
       const r = await fetch(`/api/upstox/options-health?${qs.toString()}`);
       const json = (await r.json()) as OptionsHealthPayload & { error?: string };
@@ -151,7 +149,14 @@ export function OptionsHealthTab({
     }
   };
 
+  const wingWidthNum = Math.max(0, Number(wingWidth) || 0);
+  const netDebitNum = Math.max(0, Number(netDebit) || 0);
+
   const runOptionsMultiAIDebate = async () => {
+    if (!healthData && (spot <= 0 || wingWidthNum <= 0)) {
+      setHealthError('Connect Upstox and run Live Options Health, or enter a positive Nifty spot and wing width first.');
+      return;
+    }
     setDebateLoading(true);
     setHealthError('');
     try {
@@ -165,12 +170,12 @@ export function OptionsHealthTab({
             topCandidate: healthData.results?.[selectedCandidateIdx] || null,
           }
         : {
-            mode: 'offline_simulator',
+            mode: 'manual_payoff_inputs',
             spot,
-            wingWidth,
-            netDebit,
+            wingWidth: wingWidthNum,
+            netDebit: netDebitNum,
             lotSize: liveLotSize,
-            expiry: selectedExpiry || 'estimated',
+            expiry: selectedExpiry || 'unspecified',
           };
       const callAi = async (system: string, prompt: string) => {
         const res = await fetch('/api/ai', {
@@ -206,30 +211,52 @@ export function OptionsHealthTab({
 
   const selectedCandidate = healthData?.results?.[selectedCandidateIdx] || null;
   const activeLot = healthData?.meta?.lot_size || liveLotSize;
-  const offlineCenter = Math.round(spot / 50) * 50;
-  const offlineLower = offlineCenter - wingWidth;
-  const offlineUpper = offlineCenter + wingWidth;
-  const offlineStrikes = Array.from({ length: 13 }, (_, i) => offlineCenter - 300 + i * 50);
+  const hasManualPayoff = !selectedCandidate && spot > 0 && wingWidthNum > 0;
+  const offlineCenter = spot > 0 ? Math.round(spot / 50) * 50 : 0;
+  const offlineLower = offlineCenter - wingWidthNum;
+  const offlineUpper = offlineCenter + wingWidthNum;
+  const offlineStrikes = hasManualPayoff
+    ? Array.from({ length: 13 }, (_, i) => offlineCenter - 300 + i * 50)
+    : [];
 
-  // Use exact backend payoff_curve sampled down to ~15 points when a candidate is selected
+  // Use exact backend payoff_curve sampled down to ~16 points, always retaining peak profit / body strike
   const curveBars: Array<{ strike: number; pnl: number }> = selectedCandidate?.payoff_curve?.length
-    ? selectedCandidate.payoff_curve
-        .filter((_, idx) => idx % 4 === 0 || idx === selectedCandidate.payoff_curve!.length - 1)
-        .map((pt) => ({ strike: Math.round(pt.price), pnl: pt.profit }))
-    : offlineStrikes.map((s) => {
-        const intrinsic =
-          Math.max(0, s - offlineLower) - 2 * Math.max(0, s - offlineCenter) + Math.max(0, s - offlineUpper);
-        return { strike: s, pnl: (intrinsic - netDebit) * activeLot };
-      });
+    ? (() => {
+        const pts = selectedCandidate.payoff_curve!;
+        let peakIdx = 0;
+        for (let i = 1; i < pts.length; i++) {
+          if (pts[i].profit > pts[peakIdx].profit) peakIdx = i;
+        }
+        return pts
+          .filter((_, idx) => idx % 4 === 0 || idx === pts.length - 1 || idx === peakIdx)
+          .map((pt) => ({ strike: Math.round(pt.price), pnl: pt.profit }));
+      })()
+    : hasManualPayoff
+      ? offlineStrikes.map((s) => {
+          const intrinsic =
+            Math.max(0, s - offlineLower) - 2 * Math.max(0, s - offlineCenter) + Math.max(0, s - offlineUpper);
+          return { strike: s, pnl: (intrinsic - netDebitNum) * activeLot };
+        })
+      : [];
 
-  const maxProfit = selectedCandidate ? selectedCandidate.max_profit : (wingWidth - netDebit) * activeLot;
-  const maxLoss = selectedCandidate ? -Math.abs(selectedCandidate.max_loss) : -netDebit * activeLot;
+  const maxProfit = selectedCandidate
+    ? selectedCandidate.max_profit
+    : hasManualPayoff
+      ? (wingWidthNum - netDebitNum) * activeLot
+      : 0;
+  const maxLoss = selectedCandidate
+    ? -Math.abs(selectedCandidate.max_loss)
+    : hasManualPayoff
+      ? -netDebitNum * activeLot
+      : 0;
   const activeStrike = hoverStrike ?? (selectedCandidate ? selectedCandidate.body : offlineCenter);
   const inspectedBar =
-    curveBars.reduce(
-      (best, cur) => (Math.abs(cur.strike - activeStrike) < Math.abs(best.strike - activeStrike) ? cur : best),
-      curveBars[0]
-    ) || { strike: activeStrike, pnl: 0 };
+    curveBars.length > 0
+      ? curveBars.reduce(
+          (best, cur) => (Math.abs(cur.strike - activeStrike) < Math.abs(best.strike - activeStrike) ? cur : best),
+          curveBars[0]
+        )
+      : { strike: activeStrike, pnl: 0 };
 
   const maxOi = Math.max(
     1,
@@ -306,6 +333,7 @@ export function OptionsHealthTab({
               step="5000"
               value={maxLossInr}
               onChange={(e) => setMaxLossInr(e.target.value)}
+              placeholder="e.g. 25000"
               className="w-full px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num"
             />
           </label>
@@ -316,12 +344,13 @@ export function OptionsHealthTab({
               step="1000"
               value={minOi}
               onChange={(e) => setMinOi(e.target.value)}
+              placeholder="e.g. 5000"
               className="w-full px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num"
             />
           </label>
         </div>
 
-        {healthError && <p className="text-xs text-[#B83B3B] mt-3">{healthError}</p>}
+        {healthError && <p className="text-xs text-[#B83B3B] dark:text-[#EA7373] mt-3">{healthError}</p>}
       </Panel>
 
       {healthData && (
@@ -390,7 +419,7 @@ export function OptionsHealthTab({
                 })}
               </div>
               {healthData.unavailable.length > 0 && (
-                <div className="mt-3 pt-2 border-t border-[#EFE9DC] dark:border-[#27354A] text-[11px] text-[#B87914]">
+                <div className="mt-3 pt-2 border-t border-[#EFE9DC] dark:border-[#27354A] text-[11px] text-[#B87914] dark:text-[#E7A83B]">
                   {healthData.unavailable.map((u, i) => (
                     <div key={i}>• {u}</div>
                   ))}
@@ -438,8 +467,8 @@ export function OptionsHealthTab({
                             <div className="text-[10px] font-mono-num text-[#535E70] dark:text-[#A6B3C6]">{cand.legs}</div>
                           </td>
                           <td className="py-1.5 pr-2 text-right">{formatINR(cand.net_per_lot)}</td>
-                          <td className="py-1.5 pr-2 text-right text-[#2F6647]">{formatINR(cand.max_profit)}</td>
-                          <td className="py-1.5 pr-2 text-right text-[#B83B3B]">{formatINR(cand.max_loss)}</td>
+                          <td className="py-1.5 pr-2 text-right text-[#2F6647] dark:text-[#57B67D]">{formatINR(cand.max_profit)}</td>
+                          <td className="py-1.5 pr-2 text-right text-[#B83B3B] dark:text-[#EA7373]">{formatINR(cand.max_loss)}</td>
                           <td className="py-1.5 text-right">
                             {cand.rr.toFixed(2)}x · {(cand.pop * 100).toFixed(0)}%
                           </td>
@@ -465,17 +494,23 @@ export function OptionsHealthTab({
           title={
             selectedCandidate
               ? `Payoff Curve: ${selectedCandidate.legs}`
-              : `Butterfly Expiry Payoff Inspector (${offlineLower} / ${offlineCenter}×2 / ${offlineUpper})`
+              : hasManualPayoff
+                ? `Butterfly Expiry Payoff Inspector (${offlineLower} / ${offlineCenter}×2 / ${offlineUpper})`
+                : 'Butterfly Expiry Payoff Inspector'
           }
-          subtitle={`Lot size ${activeLot} · Max Profit ${formatINR(maxProfit)} · Max Risk ${formatINR(Math.abs(maxLoss))}`}
+          subtitle={
+            selectedCandidate || hasManualPayoff
+              ? `Lot size ${activeLot} · Max Profit ${formatINR(maxProfit)} · Max Risk ${formatINR(Math.abs(maxLoss))}`
+              : 'Run Live Options Health above or enter Spot Price, Wing Width, and Net Debit to model expiry payoffs'
+          }
           action={
             selectedCandidate && (
               <button
                 type="button"
                 onClick={() => setSelectedCandidateIdx(-1)}
-                className="text-xs font-semibold text-[#2F6647] hover:underline"
+                className="text-xs font-semibold text-[#2F6647] dark:text-[#57B67D] hover:underline"
               >
-                Switch to Manual Simulator
+                Switch to Manual Inputs
               </button>
             )
           }
@@ -483,12 +518,14 @@ export function OptionsHealthTab({
         {!selectedCandidate && (
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 mb-5 text-xs">
             <label>
-              <span className="font-semibold text-[#535E70] dark:text-[#A6B3C6] block mb-1">Nifty Spot Estimate</span>
+              <span className="font-semibold text-[#535E70] dark:text-[#A6B3C6] block mb-1">Nifty Spot</span>
               <input
                 type="number"
                 step="50"
-                value={spot}
-                onChange={(e) => setSpot(Number(e.target.value) || 24400)}
+                min="0"
+                value={spot > 0 ? spot : ''}
+                onChange={(e) => setSpot(Math.max(0, Number(e.target.value) || 0))}
+                placeholder="Enter Nifty spot"
                 className="w-full px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num"
               />
             </label>
@@ -499,7 +536,8 @@ export function OptionsHealthTab({
                 step="50"
                 min="50"
                 value={wingWidth}
-                onChange={(e) => setWingWidth(Math.max(50, Number(e.target.value) || 200))}
+                onChange={(e) => setWingWidth(e.target.value)}
+                placeholder="e.g. 200"
                 className="w-full px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num"
               />
             </label>
@@ -508,72 +546,82 @@ export function OptionsHealthTab({
               <input
                 type="number"
                 step="5"
-                min="5"
+                min="0"
                 value={netDebit}
-                onChange={(e) => setNetDebit(Math.max(5, Number(e.target.value) || 55))}
+                onChange={(e) => setNetDebit(e.target.value)}
+                placeholder="e.g. 55"
                 className="w-full px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num"
               />
             </label>
           </div>
         )}
 
-        <div className="flex items-center justify-between text-xs mb-2 font-mono-num">
-          <span>
-            Inspected Level: <strong>{inspectedBar.strike}</strong>
-          </span>
-          <span className={inspectedBar.pnl >= 0 ? 'text-[#2F6647] font-semibold' : 'text-[#B83B3B] font-semibold'}>
-            Modeled Expiry P&L: {formatINR(inspectedBar.pnl)}
-          </span>
-        </div>
+        {curveBars.length === 0 ? (
+          <EmptyState
+            title="No payoff curve yet"
+            description="Connect Upstox and run Live Options Health, or enter Nifty Spot and Wing Width above."
+          />
+        ) : (
+          <>
+            <div className="flex items-center justify-between text-xs mb-2 font-mono-num">
+              <span>
+                Inspected Level: <strong>{inspectedBar.strike}</strong>
+              </span>
+              <span className={inspectedBar.pnl >= 0 ? 'text-[#2F6647] dark:text-[#57B67D] font-semibold' : 'text-[#B83B3B] dark:text-[#EA7373] font-semibold'}>
+                Modeled Expiry P&L: {formatINR(inspectedBar.pnl)}
+              </span>
+            </div>
 
-        <div className="overflow-x-auto pb-1">
-          <div className="min-w-[440px] flex gap-1 items-end h-44 pt-4 border-b border-[#E4DDD0] dark:border-[#27354A]">
-            {curveBars.map((bar, idx) => {
-              const pct = Math.max(
-                8,
-                Math.round((Math.abs(bar.pnl) / Math.max(1, maxProfit, Math.abs(maxLoss))) * 100)
-              );
-              const oiHit = healthData?.chart?.strikes?.find((x) => Math.abs(x.strike - bar.strike) <= 25);
-              return (
-                <button
-                  key={`${bar.strike}-${idx}`}
-                  type="button"
-                  onMouseEnter={() => setHoverStrike(bar.strike)}
-                  onFocus={() => setHoverStrike(bar.strike)}
-                  className="flex-1 flex flex-col items-center gap-1"
-                >
-                  {oiHit && (
-                    <div className="w-full flex gap-0.5 justify-center h-6 items-end opacity-60">
-                      <span
-                        className="w-1 bg-[#B83B3B]"
-                        style={{ height: `${Math.round((oiHit.call_oi / maxOi) * 24)}px` }}
-                        title={`CE OI: ${oiHit.call_oi}`}
+            <div className="overflow-x-auto pb-1">
+              <div className="min-w-[440px] flex gap-1 items-end h-44 pt-4 border-b border-[#E4DDD0] dark:border-[#27354A]">
+                {curveBars.map((bar, idx) => {
+                  const pct = Math.max(
+                    8,
+                    Math.round((Math.abs(bar.pnl) / Math.max(1, maxProfit, Math.abs(maxLoss))) * 100)
+                  );
+                  const oiHit = healthData?.chart?.strikes?.find((x) => Math.abs(x.strike - bar.strike) <= 25);
+                  return (
+                    <button
+                      key={`${bar.strike}-${idx}`}
+                      type="button"
+                      onMouseEnter={() => setHoverStrike(bar.strike)}
+                      onFocus={() => setHoverStrike(bar.strike)}
+                      className="flex-1 flex flex-col items-center gap-1"
+                    >
+                      {oiHit && (
+                        <div className="w-full flex gap-0.5 justify-center h-6 items-end opacity-60">
+                          <span
+                            className="w-1 bg-[#B83B3B]"
+                            style={{ height: `${Math.round((oiHit.call_oi / maxOi) * 24)}px` }}
+                            title={`CE OI: ${oiHit.call_oi}`}
+                          />
+                          <span
+                            className="w-1 bg-[#2F6647]"
+                            style={{ height: `${Math.round((oiHit.put_oi / maxOi) * 24)}px` }}
+                            title={`PE OI: ${oiHit.put_oi}`}
+                          />
+                        </div>
+                      )}
+                      <div
+                        className={`w-full rounded-t-sm ${bar.pnl >= 0 ? 'bg-[#2F6647]' : 'bg-[#B83B3B]'} ${
+                          inspectedBar.strike === bar.strike ? 'opacity-100' : 'opacity-70'
+                        }`}
+                        style={{ height: `${pct}px` }}
+                        title={`${bar.strike}: ${formatINR(bar.pnl)}`}
                       />
-                      <span
-                        className="w-1 bg-[#2F6647]"
-                        style={{ height: `${Math.round((oiHit.put_oi / maxOi) * 24)}px` }}
-                        title={`PE OI: ${oiHit.put_oi}`}
-                      />
-                    </div>
-                  )}
-                  <div
-                    className={`w-full rounded-t-sm ${bar.pnl >= 0 ? 'bg-[#2F6647]' : 'bg-[#B83B3B]'} ${
-                      inspectedBar.strike === bar.strike ? 'opacity-100' : 'opacity-70'
-                    }`}
-                    style={{ height: `${pct}px` }}
-                    title={`${bar.strike}: ${formatINR(bar.pnl)}`}
-                  />
-                  <span className="text-[10px] font-mono-num text-[#535E70] dark:text-[#A6B3C6]">
-                    {String(bar.strike).slice(-3)}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-        </div>
-        <p className="text-[11px] text-[#535E70] dark:text-[#A6B3C6] mt-2">
-          Modeled estimate at expiry excluding brokerage, STT, slippage, and margin. Research only.
-        </p>
+                      <span className="text-[10px] font-mono-num text-[#535E70] dark:text-[#A6B3C6]">
+                        {String(bar.strike).slice(-3)}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+            <p className="text-[11px] text-[#535E70] dark:text-[#A6B3C6] mt-2">
+              Modeled estimate at expiry excluding brokerage, STT, slippage, and margin. Research only.
+            </p>
+          </>
+        )}
       </Panel>
 
       {/* 4-Week Expiry Multi-AI Debate */}
@@ -596,11 +644,11 @@ export function OptionsHealthTab({
         {debateOut ? (
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 text-xs">
             <div className="p-3.5 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538]">
-              <h4 className="font-semibold text-[#2F6647] uppercase mb-1.5">Bull / Pinning Case</h4>
+              <h4 className="font-semibold text-[#2F6647] dark:text-[#57B67D] uppercase mb-1.5">Bull / Pinning Case</h4>
               <div className="whitespace-pre-wrap leading-relaxed">{debateOut.bull}</div>
             </div>
             <div className="p-3.5 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538]">
-              <h4 className="font-semibold text-[#B83B3B] uppercase mb-1.5">Bear / Tail Risk</h4>
+              <h4 className="font-semibold text-[#B83B3B] dark:text-[#EA7373] uppercase mb-1.5">Bear / Tail Risk</h4>
               <div className="whitespace-pre-wrap leading-relaxed">{debateOut.bear}</div>
             </div>
             <div className="p-3.5 rounded-lg border border-[#192231]/20 dark:border-[#27354A] bg-white dark:bg-[#131C2B]">

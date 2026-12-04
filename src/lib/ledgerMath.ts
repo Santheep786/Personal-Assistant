@@ -1,7 +1,11 @@
 import type {
   AnimalEntry,
+  DailyTask,
+  ETFItem,
   LedgerSettings,
   Loan,
+  MFItem,
+  PortfolioItem,
   Reminder,
   Transaction,
   TransactionType,
@@ -11,6 +15,7 @@ import {
   INCOME_CATEGORIES,
   INVESTMENT_TYPES,
   TRANSFER_CATEGORIES,
+  ownerDisplayName,
 } from './defaults';
 
 export function uid(): string {
@@ -56,6 +61,16 @@ export function localDateISO(date: Date): string {
 
 export function monthKey(dateStr: string): string {
   return String(dateStr || '').slice(0, 7);
+}
+
+export function monthLabel(yyyyMm: string): string {
+  const key = String(yyyyMm || '').slice(0, 7);
+  const d = new Date(`${key}-01T00:00:00`);
+  if (Number.isNaN(d.getTime())) return String(yyyyMm || '');
+  return d.toLocaleDateString('en-US', {
+    month: 'short',
+    year: 'numeric',
+  });
 }
 
 export function fyMonthLabel(dateStr: string): string {
@@ -113,12 +128,84 @@ export function categoriesFor(type: TransactionType): string[] {
   }
 }
 
-export function paymentMethodsFor(type: TransactionType, settings: LedgerSettings): string[] {
-  const banks = settings.banks || [];
-  const cards = (settings.cards || []).map((c) => c.name);
+export function paymentMethodsFor(type: TransactionType, settings?: LedgerSettings): string[] {
+  const banks = settings?.banks || [];
+  const cards = (settings?.cards || []).map((c) => c.name);
   if (type === 'Income') return ['Cash', ...banks];
   if (type === 'Transfer') return [...banks, ...cards, 'Cash'];
   return [...banks, ...cards, 'UPI', 'Cash'];
+}
+
+export function isCalcTransaction(t: Pick<Transaction, 'approvalStatus' | 'status'>): boolean {
+  if (t.status === 'deleted') return false;
+  const st = String(t.approvalStatus || '').trim().toLowerCase();
+  return st !== 'pending' && st !== 'rejected';
+}
+
+export function isDailyTaskDoneOn(
+  task: Pick<DailyTask, 'completed' | 'completedOn'>,
+  dateISO: string
+): boolean {
+  if (task.completedOn) return task.completedOn === dateISO;
+  return Boolean(task.completed);
+}
+
+export function calcGroceryLineTotal(
+  priceRaw?: string | number,
+  qtyRaw?: string | number
+): number {
+  const p = parseFloat(String(priceRaw ?? '').replace(/,/g, '').trim());
+  if (!Number.isFinite(p) || p <= 0) return 0;
+  const qStr = String(qtyRaw ?? '').trim();
+  if (!qStr) return p;
+  const match = qStr.replace(/,/g, '').match(/^-?\d+(?:\.\d+)?/);
+  const q = match ? parseFloat(match[0]) : 1;
+  return Number.isFinite(q) && q > 0 ? p * q : 0;
+}
+
+export interface HoldingValuation {
+  invested: number;
+  livePrice: number;
+  marketValue: number;
+  pnl: number;
+  pnlPct: number;
+}
+
+export function stockValuation(p: PortfolioItem): HoldingValuation {
+  const qty = Math.max(0, Number(p.quantity) || 0);
+  const avg = Math.max(0, Number(p.avgCost) || 0);
+  const invested = qty * avg;
+  const livePrice = (Number(p.livePrice) || 0) > 0 ? Number(p.livePrice) : avg;
+  const mvRaw = Number(p.marketValue) || 0;
+  const marketValue = mvRaw > 0 ? mvRaw : qty * livePrice;
+  const pnl = marketValue - invested;
+  const pnlPct = invested > 0 ? (pnl / invested) * 100 : 0;
+  return { invested, livePrice, marketValue, pnl, pnlPct };
+}
+
+export function mfValuation(m: MFItem): HoldingValuation {
+  const units = Math.max(0, Number(m.units) || 0);
+  const avg = Math.max(0, Number(m.avgCost) || 0);
+  const invRaw = Number(m.invested) || 0;
+  const invested = invRaw > 0 ? invRaw : units * avg;
+  const livePrice = (Number(m.livePrice) || 0) > 0 ? Number(m.livePrice) : avg;
+  const mvRaw = Number(m.marketValue) || 0;
+  const marketValue = mvRaw > 0 ? mvRaw : units * livePrice > 0 ? units * livePrice : invested;
+  const pnl = marketValue - invested;
+  const pnlPct = invested > 0 ? (pnl / invested) * 100 : 0;
+  return { invested, livePrice, marketValue, pnl, pnlPct };
+}
+
+export function etfValuation(e: ETFItem): HoldingValuation {
+  const qty = Math.max(0, Number(e.quantity) || 0);
+  const avg = Math.max(0, Number(e.avgCost) || 0);
+  const invested = qty * avg;
+  const livePrice = (Number(e.livePrice) || 0) > 0 ? Number(e.livePrice) : avg;
+  const mvRaw = Number(e.marketValue) || 0;
+  const marketValue = mvRaw > 0 ? mvRaw : qty * livePrice;
+  const pnl = marketValue - invested;
+  const pnlPct = invested > 0 ? (pnl / invested) * 100 : 0;
+  return { invested, livePrice, marketValue, pnl, pnlPct };
 }
 
 export function isFarmTransaction(t: Transaction): boolean {
@@ -134,6 +221,218 @@ export function isFarmTransaction(t: Transaction): boolean {
 
 export function isOwnerPrivate(t: Transaction): boolean {
   return t.visibility === 'Only me';
+}
+
+export function isExpenseOutflow(t: Pick<Transaction, 'type' | 'category'>): boolean {
+  if (t.type === 'Expense' || t.type === 'Loan Payment') return true;
+  const catLower = String(t.category || '').trim().toLowerCase();
+  return (
+    catLower === 'loan emi' ||
+    catLower === 'loan interest' ||
+    catLower === 'loan foreclosure' ||
+    catLower === 'loan payment'
+  );
+}
+
+function collectOwnerAndFamilyIdentifiers(settings?: Partial<LedgerSettings> | null) {
+  const ownerIds = new Set<string>(['me', 'owner', 'self', 'my']);
+  const familyIds = new Set<string>([
+    'household',
+    'household / joint',
+    'joint',
+    'family',
+    'shared',
+  ]);
+
+  const addId = (set: Set<string>, raw?: string | null) => {
+    const clean = String(raw || '').trim().toLowerCase();
+    if (!clean) return;
+    set.add(clean);
+    if (clean.includes('@')) {
+      const local = clean.split('@')[0].trim();
+      if (local) set.add(local);
+    }
+  };
+
+  addId(ownerIds, settings?.ownerProfile?.name);
+  addId(ownerIds, settings?.ownerEmail);
+  addId(ownerIds, settings?.ownerProfile?.email);
+  const ownerDisplay = ownerDisplayName(settings);
+  if (ownerDisplay) addId(ownerIds, ownerDisplay);
+
+  const ownerEmailLower = String(settings?.ownerEmail || '').trim().toLowerCase();
+  for (const m of settings?.familyMembers || []) {
+    const mEmail = String(m.email || '').trim().toLowerCase();
+    if (mEmail && mEmail === ownerEmailLower) continue;
+    addId(familyIds, m.name);
+    addId(familyIds, m.email);
+  }
+  for (const rawEmail of settings?.accessEmails || []) {
+    const clean = String(rawEmail || '').trim().toLowerCase();
+    if (!clean || clean === ownerEmailLower) continue;
+    addId(familyIds, clean);
+  }
+
+  return { ownerIds, familyIds, ownerDisplay };
+}
+
+export function buildPayerOptions(
+  settings?: Partial<LedgerSettings> | null,
+  currentUserEmail?: string
+): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const push = (val?: string | null) => {
+    const trimmed = String(val || '').trim();
+    if (!trimmed) return;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(trimmed);
+  };
+
+  const ownerName = ownerDisplayName(settings);
+  push(ownerName);
+
+  const ownerEmailLower = String(settings?.ownerEmail || '').trim().toLowerCase();
+  const memberByEmail = new Map<string, string>();
+  for (const m of settings?.familyMembers || []) {
+    const emailLower = String(m.email || '').trim().toLowerCase();
+    const label = m.name?.trim() || (emailLower.includes('@') ? emailLower.split('@')[0] : emailLower);
+    if (emailLower) memberByEmail.set(emailLower, label);
+    if (!emailLower || emailLower !== ownerEmailLower) {
+      push(label);
+    }
+  }
+
+  for (const rawEmail of settings?.accessEmails || []) {
+    const emailLower = String(rawEmail || '').trim().toLowerCase();
+    if (!emailLower || emailLower === ownerEmailLower) continue;
+    const mapped = memberByEmail.get(emailLower) || (emailLower.includes('@') ? emailLower.split('@')[0] : emailLower);
+    push(mapped);
+  }
+
+  const curLower = String(currentUserEmail || '').trim().toLowerCase();
+  if (curLower && curLower !== ownerEmailLower) {
+    const mapped = memberByEmail.get(curLower) || (curLower.includes('@') ? curLower.split('@')[0] : curLower);
+    push(mapped);
+  }
+
+  push('Household / Joint');
+  return out;
+}
+
+function resolvePayerDisplayName(
+  raw: string,
+  settings?: Partial<LedgerSettings> | null
+): string {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return '';
+  const lower = trimmed.toLowerCase();
+  const ownerEmailLower = String(settings?.ownerEmail || '').trim().toLowerCase();
+  const ownerProfileEmailLower = String(settings?.ownerProfile?.email || '').trim().toLowerCase();
+  const ownerLabel = ownerDisplayName(settings);
+
+  if (
+    lower === 'me' ||
+    lower === 'owner' ||
+    lower === 'self' ||
+    (ownerEmailLower && (lower === ownerEmailLower || lower === ownerEmailLower.split('@')[0])) ||
+    (ownerProfileEmailLower && (lower === ownerProfileEmailLower || lower === ownerProfileEmailLower.split('@')[0]))
+  ) {
+    return ownerLabel;
+  }
+
+  for (const m of settings?.familyMembers || []) {
+    const mEmail = String(m.email || '').trim().toLowerCase();
+    if (mEmail && (lower === mEmail || lower === mEmail.split('@')[0])) {
+      return m.name?.trim() || (mEmail.includes('@') ? mEmail.split('@')[0] : mEmail);
+    }
+    if (m.name?.trim() && lower === m.name.trim().toLowerCase()) {
+      return m.name.trim();
+    }
+  }
+
+  if (trimmed.includes('@')) {
+    return trimmed.split('@')[0];
+  }
+  return trimmed;
+}
+
+export function getTransactionPayer(
+  tx: Pick<Transaction, 'notes' | 'addedBy' | 'paymentMethod'>,
+  settings?: Partial<LedgerSettings> | null
+): string {
+  const rawNotes = String(tx.notes || '');
+  const match = rawNotes.match(/\[((?:Paid by|From\/To|By):[^\]]+)\]/i);
+  if (match) {
+    const parts = match[1].split('|').map((s) => s.trim());
+    for (const part of parts) {
+      if (part.toLowerCase().startsWith('paid by:')) {
+        const explicit = part.slice(8).trim();
+        if (explicit) {
+          return resolvePayerDisplayName(explicit, settings) || explicit;
+        }
+      }
+    }
+  }
+  if (tx.addedBy?.trim()) {
+    return resolvePayerDisplayName(tx.addedBy, settings) || tx.addedBy.trim();
+  }
+  return 'Household';
+}
+
+export function getTransactionPayerScope(
+  tx: Pick<Transaction, 'notes' | 'addedBy' | 'visibility' | 'type' | 'category'>,
+  settings?: Partial<LedgerSettings> | null
+): 'my' | 'family' {
+  if (tx.visibility === 'Only me') return 'my';
+
+  const { ownerIds, familyIds } = collectOwnerAndFamilyIdentifiers(settings);
+
+  const rawNotes = String(tx.notes || '');
+  const match = rawNotes.match(/\[((?:Paid by|From\/To|By):[^\]]+)\]/i);
+  let explicitPaidBy = '';
+  if (match) {
+    const parts = match[1].split('|').map((s) => s.trim());
+    for (const part of parts) {
+      if (part.toLowerCase().startsWith('paid by:')) {
+        explicitPaidBy = part.slice(8).trim();
+        break;
+      }
+    }
+  }
+
+  if (explicitPaidBy) {
+    const pNorm = explicitPaidBy.toLowerCase();
+    const pLocal = pNorm.includes('@') ? pNorm.split('@')[0].trim() : pNorm;
+    if (familyIds.has(pNorm) || familyIds.has(pLocal)) return 'family';
+    if (ownerIds.has(pNorm) || ownerIds.has(pLocal)) return 'my';
+    if (pNorm.includes('household') || pNorm.includes('family') || pNorm.includes('joint')) {
+      return 'family';
+    }
+    return 'family';
+  }
+
+  const addedNorm = String(tx.addedBy || '').trim().toLowerCase();
+  const addedLocal = addedNorm.includes('@') ? addedNorm.split('@')[0].trim() : addedNorm;
+  if (addedNorm && (familyIds.has(addedNorm) || familyIds.has(addedLocal))) {
+    return 'family';
+  }
+
+  const catLower = String(tx.category || '').trim().toLowerCase();
+  const isLoanTx =
+    tx.type === 'Loan Payment' ||
+    catLower === 'loan emi' ||
+    catLower === 'loan interest' ||
+    catLower === 'loan foreclosure' ||
+    catLower === 'loan payment';
+
+  if (isLoanTx && (!addedNorm || ownerIds.has(addedNorm) || ownerIds.has(addedLocal))) {
+    return 'my';
+  }
+
+  return 'family';
 }
 
 // --- Loan Calculations ---
@@ -152,11 +451,99 @@ export function loanDueDateForMonth(loan: Loan, year: number, monthIndex0: numbe
   return new Date(year, monthIndex0, day);
 }
 
-export function loanNextDueDate(loan: Loan, fromDate = new Date()): Date {
+export function loanNextDueDate(loan: Loan, fromDate = new Date(), paidMonths?: Set<string>): Date {
   const today = new Date(fromDate.getFullYear(), fromDate.getMonth(), fromDate.getDate());
   const thisMonthDue = loanDueDateForMonth(loan, today.getFullYear(), today.getMonth());
-  if (thisMonthDue >= today) return thisMonthDue;
-  return loanDueDateForMonth(loan, today.getFullYear(), today.getMonth() + 1);
+  let year = today.getFullYear();
+  let monthOffset = thisMonthDue >= today ? today.getMonth() : today.getMonth() + 1;
+  let candidate = loanDueDateForMonth(loan, year, monthOffset);
+  if (paidMonths && paidMonths.size > 0) {
+    let guard = 0;
+    while (paidMonths.has(monthKey(localDateISO(candidate))) && guard < 24) {
+      guard += 1;
+      monthOffset += 1;
+      candidate = loanDueDateForMonth(loan, year, monthOffset);
+    }
+  }
+  return candidate;
+}
+
+export function formatPaymentMetaNote(meta: {
+  paidBy?: string;
+  fromWhom?: string;
+  paymentMethod?: string;
+  notes?: string;
+}): string {
+  const tokens = [
+    meta.paidBy?.trim() ? `Paid by: ${meta.paidBy.trim()}` : '',
+    meta.fromWhom?.trim() ? `From/To: ${meta.fromWhom.trim()}` : '',
+    meta.paymentMethod?.trim() ? `By: ${meta.paymentMethod.trim()}` : '',
+  ].filter(Boolean);
+  const tag = tokens.length ? `[${tokens.join(' | ')}]` : '';
+  const extra = String(meta.notes || '')
+    .replace(/\[((?:Paid by|From\/To|By):[^\]]+)\]/gi, '')
+    .trim();
+  return [tag, extra].filter(Boolean).join(' ');
+}
+
+export function parsePaymentMetaNote(
+  tx: Pick<Transaction, 'notes' | 'addedBy' | 'paymentMethod'>
+): {
+  paidBy: string;
+  fromWhom: string;
+  via: string;
+  cleanNotes: string;
+} {
+  const raw = String(tx.notes || '');
+  const match = raw.match(/\[((?:Paid by|From\/To|By):[^\]]+)\]/i);
+  let paidBy = '';
+  let fromWhom = '';
+  let via = '';
+  if (match) {
+    const parts = match[1].split('|').map((s) => s.trim());
+    for (const part of parts) {
+      const lower = part.toLowerCase();
+      if (lower.startsWith('paid by:')) paidBy = part.slice(8).trim();
+      else if (lower.startsWith('from/to:')) fromWhom = part.slice(8).trim();
+      else if (lower.startsWith('by:')) via = part.slice(3).trim();
+    }
+  }
+  const cleanNotes = match ? raw.replace(match[0], '').trim() : raw.trim();
+  return {
+    paidBy: paidBy || tx.addedBy || 'Household',
+    fromWhom: fromWhom || '—',
+    via: via || tx.paymentMethod || 'Cash',
+    cleanNotes,
+  };
+}
+
+export function loanMatchingTransactions(loan: Loan, transactions: Transaction[]): Transaction[] {
+  const loanIdNorm = String(loan.id || '').trim().toLowerCase();
+  const loanNameNorm = String(loan.name || '').trim().toLowerCase();
+
+  return transactions
+    .filter((t) => {
+      if (!isCalcTransaction(t)) return false;
+      const catNorm = String(t.category || '').trim().toLowerCase();
+      const txLoanId = String(t.loanId || '').trim().toLowerCase();
+      const isLoanTx =
+        t.type === 'Loan Payment' ||
+        (Boolean(loanIdNorm) && txLoanId === loanIdNorm) ||
+        catNorm === 'loan emi' ||
+        catNorm === 'loan interest' ||
+        catNorm === 'loan foreclosure' ||
+        catNorm === 'loan payment';
+      if (!isLoanTx) return false;
+      if (txLoanId) return txLoanId === loanIdNorm;
+      if (!loanNameNorm) return false;
+      const subNorm = String(t.subcategory || '').trim().toLowerCase();
+      const notesNorm = String(t.notes || '').trim().toLowerCase();
+      if (subNorm === loanNameNorm) return true;
+      if (notesNorm.includes(`[loan: ${loanNameNorm}]`)) return true;
+      if (!notesNorm.includes('[loan:') && notesNorm.includes(loanNameNorm)) return true;
+      return false;
+    })
+    .sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')));
 }
 
 export interface LoanScheduleSummary {
@@ -179,33 +566,42 @@ export function loanSchedule(loan: Loan, transactions: Transaction[]): LoanSched
   const tenure = Math.max(1, Number(loan.tenureMonths) || 12);
   const computedEmi = loan.manualEMI && loan.manualEMI > 0 ? loan.manualEMI : calcEMI(principal, annualRate, tenure);
 
-  const matchingTx = transactions.filter(
-    (t) =>
-      t.type === 'Loan Payment' &&
-      (t.loanId === loan.id ||
-        t.subcategory.toLowerCase() === loan.name.toLowerCase() ||
-        t.notes.toLowerCase().includes(loan.name.toLowerCase()))
-  );
+  const matchingTx = loanMatchingTransactions(loan, transactions);
 
   const totalPaid = matchingTx.reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
+  const interestOnlyTxPaid = matchingTx
+    .filter((t) => String(t.category || '').trim().toLowerCase() === 'loan interest')
+    .reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
+  const foreclosureTxPaid = matchingTx
+    .filter((t) => String(t.category || '').trim().toLowerCase() === 'loan foreclosure')
+    .reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
+  const regularPaid = Math.max(0, totalPaid - interestOnlyTxPaid - foreclosureTxPaid);
   const monthlyRate = annualRate / 12 / 100;
+
+  const paidMonths = new Set(
+    matchingTx
+      .filter((t) => String(t.category || '').trim().toLowerCase() !== 'loan foreclosure')
+      .map((t) => monthKey(t.loanInstallmentDate || t.date))
+      .filter(Boolean)
+  );
 
   let remaining = principal;
   let principalPaid = 0;
   let interestPaid = 0;
 
   if (loan.loanMode === 'Renewable - interest only') {
-    const monthlyInterest = (principal * annualRate) / 100 / 12;
     const annualInterest = (principal * annualRate) / 100;
-    interestPaid = Math.min(totalPaid, annualInterest);
-    principalPaid = Math.max(0, totalPaid - interestPaid);
+    const nonForeclosurePaid = totalPaid - foreclosureTxPaid;
+    interestPaid = Math.min(nonForeclosurePaid, annualInterest);
+    principalPaid = Math.min(principal, foreclosureTxPaid + Math.max(0, nonForeclosurePaid - interestPaid));
     remaining = loan.loanStatus === 'Foreclosed' ? 0 : Math.max(0, principal - principalPaid);
-    const nextDue = loanNextDueDate(loan);
+    const monthlyInterest = (remaining * annualRate) / 100 / 12;
+    const nextDue = loanNextDueDate(loan, new Date(), paidMonths);
     const today = new Date();
     const dueInDays = Math.ceil((nextDue.getTime() - new Date(today.getFullYear(), today.getMonth(), today.getDate()).getTime()) / 86400000);
     return {
-      payment: monthlyInterest,
-      interestDue: annualInterest,
+      payment: loan.loanStatus === 'Foreclosed' ? 0 : monthlyInterest,
+      interestDue: loan.loanStatus === 'Foreclosed' ? 0 : monthlyInterest,
       annualRate,
       principalPaid,
       interestPaid,
@@ -214,12 +610,12 @@ export function loanSchedule(loan: Loan, transactions: Transaction[]): LoanSched
       nextDue,
       dueInDays,
       installmentsPaidCount: matchingTx.length,
-      progressPct: principal > 0 ? Math.min(100, (principalPaid / principal) * 100) : 0,
+      progressPct: principal > 0 ? Math.min(100, ((principal - remaining) / principal) * 100) : 0,
     };
   }
 
   // Standard amortizing schedule applied against actual payments logged
-  let paymentBudget = totalPaid;
+  let paymentBudget = regularPaid;
   for (let m = 0; m < tenure && paymentBudget > 0 && remaining > 0; m++) {
     const interestForMonth = remaining * monthlyRate;
     const installment = Math.min(paymentBudget, Math.max(computedEmi, 0));
@@ -230,8 +626,10 @@ export function loanSchedule(loan: Loan, transactions: Transaction[]): LoanSched
     remaining = Math.max(0, remaining - principalPortion);
     paymentBudget -= installment;
   }
-  if (paymentBudget > 0 && remaining > 0) {
-    const extra = Math.min(remaining, paymentBudget);
+  interestPaid += interestOnlyTxPaid;
+  const principalSurplus = paymentBudget + foreclosureTxPaid;
+  if (principalSurplus > 0 && remaining > 0) {
+    const extra = Math.min(remaining, principalSurplus);
     principalPaid += extra;
     remaining = Math.max(0, remaining - extra);
   }
@@ -239,7 +637,7 @@ export function loanSchedule(loan: Loan, transactions: Transaction[]): LoanSched
     remaining = 0;
   }
 
-  const nextDue = loanNextDueDate(loan);
+  const nextDue = loanNextDueDate(loan, new Date(), paidMonths);
   const today = new Date();
   const dueInDays = Math.ceil((nextDue.getTime() - new Date(today.getFullYear(), today.getMonth(), today.getDate()).getTime()) / 86400000);
 

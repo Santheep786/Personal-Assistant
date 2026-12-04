@@ -3,19 +3,24 @@ import type {
   BudgetMap,
   DeletedRecord,
   ETFItem,
+  ExtraTabAudit,
   HatchingRecord,
   LedgerSettings,
   LedgerState,
   Loan,
+  MarketDataRow,
   MFItem,
   MilkUser,
   PendingApproval,
   PortfolioItem,
   Reminder,
   StockDataRow,
+  SyncAuditReport,
+  TabSyncAudit,
   Transaction,
+  WeeklyPlanDay,
 } from '../types/ledger';
-import { DEFAULT_SETTINGS, normalizeAccessEmails } from './defaults';
+import { DEFAULT_SETTINGS, mergeLedgerStates, normalizeAccessEmails } from './defaults';
 
 const VERSION_HEADERS = ['status', 'version', 'supersedesId', 'updatedAt', 'expectedVersion'] as const;
 
@@ -58,15 +63,21 @@ export const SHEET_SCHEMAS = {
     'marketValue', 'pnl', 'pnlPct', 'notes', 'updatedAt', 'investmentType', 'startMonth',
     'startDate', 'remindDaysBefore', 'contributions', 'monthlyAmount',
   ],
+  MarketData: [
+    'symbol', 'name', 'assetType', 'exchange', 'livePrice', 'previousClose', 'change', 'changePct', 'updatedAt',
+  ],
   StockData: [
     'symbol', 'name', 'sector', 'price', 'changePct', 'volumeRatio', 'deliveryPct', 'rs',
     'momentum', 'aboveVwap', 'stage2', 'rsi', 'macdBullish', 'atrExpansion', 'oiBullish',
     'smartMoney', 'breakout', 'sectorRank', 'marketCapCr', 'roe', 'roce', 'debtEquity',
-    'fcfPositive', 'updatedAt',
+    'fcfPositive', 'volumeProfile', 'bullishOb', 'bosConfirmed', 'correlation', 'winRate',
+    'risk', 'updatedAt',
   ],
 } as const;
 
 type SheetTabName = keyof typeof SHEET_SCHEMAS;
+
+const FORMULA_BEARING_TABS: ReadonlySet<SheetTabName> = new Set(['Portfolio', 'ETFPortfolio', 'MarketData']);
 
 function columnLetter(colNumber: number): string {
   let result = '';
@@ -79,6 +90,111 @@ function columnLetter(colNumber: number): string {
   return result || 'A';
 }
 
+function quoteSheetTitle(title: string): string {
+  return `'${String(title).replace(/'/g, "''")}'`;
+}
+
+export function extractSpreadsheetId(rawInput: string): string {
+  const trimmed = String(rawInput || '').trim();
+  if (!trimmed) return '';
+  const pathMatch = trimmed.match(/\/d\/([a-zA-Z0-9-_]+)/i);
+  if (pathMatch?.[1]) return pathMatch[1];
+  const queryMatch = trimmed.match(/[?&]id=([a-zA-Z0-9-_]+)/i);
+  if (queryMatch?.[1]) return queryMatch[1];
+  return trimmed;
+}
+
+export interface DriveSpreadsheetInfo {
+  id: string;
+  name: string;
+  modifiedTime?: string;
+}
+
+export class GoogleSheetsError extends Error {
+  status: number;
+  reason: string;
+
+  constructor(message: string, status: number, reason = '') {
+    super(message);
+    this.name = 'GoogleSheetsError';
+    this.status = status;
+    this.reason = reason;
+  }
+}
+
+async function parseGoogleApiError(response: Response, context: string): Promise<GoogleSheetsError> {
+  const errText = await response.text().catch(() => '');
+  let apiMessage = '';
+  let apiReason = '';
+  let apiStatus = '';
+
+  try {
+    const parsed = JSON.parse(errText) as {
+      error?: {
+        message?: string;
+        status?: string;
+        errors?: Array<{ reason?: string; message?: string }>;
+      };
+    };
+    apiMessage = String(parsed?.error?.message || '').trim();
+    apiStatus = String(parsed?.error?.status || '').trim();
+    apiReason = String(parsed?.error?.errors?.[0]?.reason || '').trim();
+  } catch {
+    // raw text fallback below
+  }
+
+  if (response.status === 401 || apiStatus === 'UNAUTHENTICATED') {
+    return new GoogleSheetsError(
+      'Google Sheets session expired. Click Connect Sheets to sign in again.',
+      401,
+      'UNAUTHENTICATED'
+    );
+  }
+
+  if (response.status === 403) {
+    if (
+      apiReason === 'insufficientPermissions' ||
+      /insufficient authentication scopes|ACCESS_TOKEN_SCOPE_INSUFFICIENT/i.test(apiMessage)
+    ) {
+      return new GoogleSheetsError(
+        'Google Sheets permission was not granted. Click Connect Sheets and tick the Google Sheets & Drive checkboxes.',
+        403,
+        'INSUFFICIENT_SCOPE'
+      );
+    }
+    if (
+      apiReason === 'accessNotConfigured' ||
+      (apiStatus === 'PERMISSION_DENIED' && /has not been used in project|is disabled/i.test(apiMessage))
+    ) {
+      return new GoogleSheetsError(
+        apiMessage || 'Google Sheets or Drive API is not enabled on the Google Cloud project.',
+        403,
+        'SERVICE_DISABLED'
+      );
+    }
+    return new GoogleSheetsError(
+      `Access denied to this Google Sheet (403). Make sure you signed in with the Google account that owns or has edit access to it.${apiMessage ? ` (${apiMessage})` : ''}`,
+      403,
+      'FORBIDDEN'
+    );
+  }
+
+  if (response.status === 404) {
+    return new GoogleSheetsError(
+      'Google Spreadsheet not found (404). Verify the Sheet ID/URL or create a new Google Sheet.',
+      404,
+      'NOT_FOUND'
+    );
+  }
+
+  const detail = apiMessage || errText.slice(0, 300);
+  return new GoogleSheetsError(
+    `${context} (HTTP ${response.status})${detail ? `: ${detail}` : ''}`,
+    response.status,
+    apiReason || apiStatus
+  );
+}
+
 async function sheetsFetch<T = unknown>(
   accessToken: string,
   spreadsheetId: string,
@@ -86,7 +202,11 @@ async function sheetsFetch<T = unknown>(
   options: RequestInit = {},
   attempt = 0
 ): Promise<T> {
-  const url = `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}${path}`;
+  const cleanId = extractSpreadsheetId(spreadsheetId);
+  if (!cleanId) {
+    throw new GoogleSheetsError('Missing Google Spreadsheet ID.', 400, 'INVALID_ID');
+  }
+  const url = `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(cleanId)}${path}`;
   const response = await fetch(url, {
     ...options,
     headers: {
@@ -98,57 +218,104 @@ async function sheetsFetch<T = unknown>(
 
   if (response.status === 429 && attempt < 3) {
     await new Promise((r) => setTimeout(r, 600 * Math.pow(2, attempt)));
-    return sheetsFetch<T>(accessToken, spreadsheetId, path, options, attempt + 1);
+    return sheetsFetch<T>(accessToken, cleanId, path, options, attempt + 1);
   }
 
   if (!response.ok) {
-    const errText = await response.text().catch(() => '');
-    throw new Error(`Google Sheets request failed (HTTP ${response.status}): ${errText.slice(0, 180)}`);
+    throw await parseGoogleApiError(response, 'Google Sheets request failed');
   }
 
   return (await response.json()) as T;
 }
 
-function rowsToObjects(headers: readonly string[], rows: string[][]): Array<Record<string, string>> {
-  if (!rows || rows.length <= 1) return [];
-  const headerRow = rows[0].map((h) => String(h || '').trim());
-  return rows.slice(1).map((row) => {
-    const obj: Record<string, string> = {};
-    headers.forEach((key) => {
-      const idx = headerRow.indexOf(key);
-      obj[key] = idx >= 0 && row[idx] !== undefined ? String(row[idx]) : '';
-    });
-    // Also retain any extra columns present in the sheet row
-    headerRow.forEach((key, idx) => {
-      if (key && !(key in obj)) {
-        obj[key] = row[idx] !== undefined ? String(row[idx]) : '';
-      }
-    });
-    return obj;
-  });
-}
-
-function reduceLatestVersions<T extends { id: string; status?: string; version?: number }>(items: T[]): T[] {
-  const byId = new Map<string, T>();
-  for (const item of items) {
-    if (!item.id) continue;
-    const prev = byId.get(item.id);
-    const v = Number(item.version) || 1;
-    const prevV = prev ? Number(prev.version) || 1 : 0;
-    if (!prev || v >= prevV) {
-      byId.set(item.id, item);
-    }
-  }
-  return Array.from(byId.values()).filter((item) => String(item.status || '').toLowerCase() !== 'deleted');
+function isSheetFormulaError(raw: unknown): boolean {
+  const s = String(raw ?? '').trim().toUpperCase();
+  return (
+    s === '#N/A' ||
+    s === '#ERROR!' ||
+    s === '#REF!' ||
+    s === '#VALUE!' ||
+    s === '#NAME?' ||
+    s === '#DIV/0!' ||
+    s === '#NUM!' ||
+    s === 'LOADING...'
+  );
 }
 
 function toBool(v: unknown): boolean {
-  return String(v || '').trim().toLowerCase() === 'true' || v === true;
+  const s = String(v ?? '').trim().toLowerCase();
+  return s === 'true' || s === 'yes' || s === '1' || v === true;
 }
 
 function toNum(v: unknown, fallback = 0): number {
-  const n = Number(v);
+  if (typeof v === 'number') return Number.isFinite(v) ? v : fallback;
+  const raw = String(v ?? '').trim();
+  if (!raw || isSheetFormulaError(raw)) return fallback;
+  // Strip currency symbols/words (Rs., INR, ₹, $...), commas, percentage signs, and spaces safely
+  const cleaned = raw
+    .replace(/^(?:rs\.?|inr)\s*/i, '')
+    .replace(/[₹$€£,\s%]/g, '')
+    .replace(/(?:rs\.?|inr)$/i, '');
+  if (!cleaned) return fallback;
+  const n = Number(cleaned);
   return Number.isFinite(n) ? n : fallback;
+}
+
+function normalizeDateISO(raw: unknown): string {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 25000 && raw < 90000) {
+    const ms = Math.round((raw - 25569) * 86400000);
+    const d = new Date(ms);
+    if (!Number.isNaN(d.getTime())) return d.toISOString().slice(0, 10);
+  }
+  const s = String(raw ?? '').trim();
+  if (!s) return '';
+  if (/^\d{4}-\d{2}-\d{2}/.test(s)) return s.slice(0, 10);
+  if (/^\d{4}\/\d{1,2}\/\d{1,2}$/.test(s)) {
+    const [y, m, d] = s.split('/');
+    return `${y}-${m.padStart(2, '0')}-${d.padStart(2, '0')}`;
+  }
+  const slashMatch = s.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{4})$/);
+  if (slashMatch) {
+    const p1 = Number(slashMatch[1]);
+    const p2 = Number(slashMatch[2]);
+    const year = slashMatch[3];
+    // Prefer Indian DD/MM/YYYY unless second segment > 12 (which indicates MM/DD/YYYY)
+    const day = p2 > 12 && p1 <= 12 ? p2 : p1;
+    const month = p2 > 12 && p1 <= 12 ? p1 : p2;
+    if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+      return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+    }
+  }
+  if (/^\d{5}(\.\d+)?$/.test(s)) {
+    const serial = Number(s);
+    if (serial > 25000 && serial < 90000) {
+      const d = new Date(Math.round((serial - 25569) * 86400000));
+      if (!Number.isNaN(d.getTime())) return d.toISOString().slice(0, 10);
+    }
+  }
+  const parsed = new Date(s);
+  if (!Number.isNaN(parsed.getTime()) && parsed.getFullYear() > 1990) {
+    const y = parsed.getFullYear();
+    const m = String(parsed.getMonth() + 1).padStart(2, '0');
+    const d = String(parsed.getDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+  }
+  return s;
+}
+
+function normalizeVisibility(raw: unknown): 'Household' | 'Only me' {
+  const s = String(raw ?? '').trim().toLowerCase();
+  if (s === 'only me' || s === 'onlyme' || s === 'private' || s === 'owner') return 'Only me';
+  return 'Household';
+}
+
+function normalizeTxType(raw: unknown): Transaction['type'] {
+  const s = String(raw ?? '').trim().toLowerCase();
+  if (s === 'income') return 'Income';
+  if (s === 'investment' || s === 'invest') return 'Investment';
+  if (s === 'loan payment' || s === 'loan' || s === 'emi') return 'Loan Payment';
+  if (s === 'transfer') return 'Transfer';
+  return 'Expense';
 }
 
 function safeJsonParse<T>(raw: unknown, fallback: T): T {
@@ -162,10 +329,173 @@ function safeJsonParse<T>(raw: unknown, fallback: T): T {
   }
 }
 
+interface ParsedRow {
+  rowNumber: number;
+  data: Record<string, string>;
+  extra?: Record<string, string>;
+  formulas?: Record<string, string>;
+  formulaErrorCount: number;
+  hasAnyContent: boolean;
+}
+
+function parseSheetRowsDetailed(
+  expectedHeaders: readonly string[],
+  rows: string[][],
+  formulaRows: string[][] = []
+): {
+  parsedRows: ParsedRow[];
+  extraColumns: string[];
+} {
+  if (!rows || rows.length <= 1) return { parsedRows: [], extraColumns: [] };
+  const rawHeaderRow = rows[0].map((h) => String(h ?? '').trim());
+
+  // Map both exact and lowercase trimmed header names -> column index
+  const exactIndex = new Map<string, number>();
+  const lowerIndex = new Map<string, number>();
+  rawHeaderRow.forEach((h, idx) => {
+    if (!h) return;
+    if (!exactIndex.has(h)) exactIndex.set(h, idx);
+    const low = h.toLowerCase();
+    if (!lowerIndex.has(low)) lowerIndex.set(low, idx);
+  });
+
+  const expectedLowerSet = new Set(expectedHeaders.map((h) => h.toLowerCase()));
+  const extraColEntries: Array<{ header: string; idx: number }> = [];
+  rawHeaderRow.forEach((h, idx) => {
+    if (h && !expectedLowerSet.has(h.toLowerCase())) {
+      extraColEntries.push({ header: h, idx });
+    }
+  });
+
+  const parsedRows: ParsedRow[] = [];
+  for (let i = 1; i < rows.length; i++) {
+    const row = rows[i] || [];
+    const fRow = formulaRows[i] || [];
+    const hasAnyContent = row.some((cell) => String(cell ?? '').trim() !== '');
+    if (!hasAnyContent) continue;
+
+    const data: Record<string, string> = {};
+    const formulas: Record<string, string> = {};
+    let formulaErrorCount = 0;
+
+    const headerAliases: Record<string, string[]> = {
+      amount: ['amount (inr)', 'amount(inr)', 'price', 'amt', 'value', 'total', 'cost'],
+      paymentMethod: ['payment method', 'payment_method', 'method', 'mode', 'account'],
+      date: ['tx date', 'transaction date', 'entry date'],
+      notes: ['description', 'narration', 'particulars', 'remarks'],
+    };
+
+    expectedHeaders.forEach((key) => {
+      let idx = exactIndex.get(key) ?? lowerIndex.get(key.toLowerCase());
+      if (idx === undefined && headerAliases[key]) {
+        for (const alias of headerAliases[key]) {
+          const hit = lowerIndex.get(alias);
+          if (hit !== undefined) {
+            idx = hit;
+            break;
+          }
+        }
+      }
+      const cellVal = idx !== undefined && row[idx] !== undefined ? String(row[idx]) : '';
+      data[key] = cellVal;
+      if (isSheetFormulaError(cellVal)) formulaErrorCount++;
+      const fVal = idx !== undefined && fRow[idx] !== undefined ? String(fRow[idx]) : '';
+      if (fVal.startsWith('=')) {
+        formulas[key] = fVal;
+      }
+    });
+
+    // Legacy alias fallback for HatchingTracker where original sheet used 'status' for 'Incubating'|'Hatched'|'Failed'
+    if (expectedHeaders.includes('hatchingStatus') && !data.hatchingStatus && data.status) {
+      const rawStatus = data.status.trim();
+      if (/^(incubating|hatched|failed)$/i.test(rawStatus)) {
+        data.hatchingStatus = rawStatus;
+      }
+    }
+
+    let extra: Record<string, string> | undefined;
+    if (extraColEntries.length > 0) {
+      for (const col of extraColEntries) {
+        const val = row[col.idx] !== undefined ? String(row[col.idx]) : '';
+        if (val !== '') {
+          if (!extra) extra = {};
+          extra[col.header] = val;
+        }
+      }
+    }
+
+    parsedRows.push({
+      rowNumber: i + 1,
+      data,
+      extra,
+      formulas: Object.keys(formulas).length > 0 ? formulas : undefined,
+      formulaErrorCount,
+      hasAnyContent,
+    });
+  }
+
+  return {
+    parsedRows,
+    extraColumns: extraColEntries.map((c) => c.header),
+  };
+}
+
+function reduceLatestVersionsDetailed<T extends { id: string; status?: string; version?: number }>(
+  items: T[]
+): {
+  active: T[];
+  archivedOrSuperseded: number;
+} {
+  const byId = new Map<string, T>();
+  let superseded = 0;
+  for (const item of items) {
+    if (!item.id) continue;
+    const prev = byId.get(item.id);
+    const v = Number(item.version) || 1;
+    const prevV = prev ? Number(prev.version) || 1 : 0;
+    if (!prev) {
+      byId.set(item.id, item);
+    } else if (v >= prevV) {
+      superseded++;
+      byId.set(item.id, item);
+    } else {
+      superseded++;
+    }
+  }
+  const active: T[] = [];
+  let deletedCount = 0;
+  for (const item of byId.values()) {
+    if (String(item.status || '').trim().toLowerCase() === 'deleted') {
+      deletedCount++;
+    } else {
+      active.push(item);
+    }
+  }
+  return { active, archivedOrSuperseded: superseded + deletedCount };
+}
+
+export async function listAppSpreadsheets(accessToken: string): Promise<DriveSpreadsheetInfo[]> {
+  const q = encodeURIComponent("mimeType='application/vnd.google-apps.spreadsheet' and trashed=false");
+  const response = await fetch(
+    `https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id,name,modifiedTime)&orderBy=modifiedTime%20desc&pageSize=15`,
+    {
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+      },
+    }
+  );
+  if (!response.ok) {
+    throw await parseGoogleApiError(response, 'Could not list Google Drive spreadsheets');
+  }
+  const data = (await response.json()) as { files?: DriveSpreadsheetInfo[] };
+  return Array.isArray(data.files) ? data.files : [];
+}
+
 export async function createHouseholdSpreadsheet(
   accessToken: string,
   title = 'Ledger Household Finance'
 ): Promise<string> {
+  const tabNames = Object.keys(SHEET_SCHEMAS) as SheetTabName[];
   const response = await fetch('https://sheets.googleapis.com/v4/spreadsheets', {
     method: 'POST',
     headers: {
@@ -174,92 +504,282 @@ export async function createHouseholdSpreadsheet(
     },
     body: JSON.stringify({
       properties: { title },
-      sheets: Object.keys(SHEET_SCHEMAS).map((name) => ({
-        properties: { title: name },
+      sheets: tabNames.map((name) => ({
+        properties: {
+          title: name,
+          gridProperties: {
+            rowCount: 1000,
+            columnCount: Math.max(26, SHEET_SCHEMAS[name].length),
+          },
+        },
       })),
     }),
   });
   if (!response.ok) {
-    const errText = await response.text().catch(() => '');
-    throw new Error(`Could not create spreadsheet (HTTP ${response.status}): ${errText.slice(0, 180)}`);
+    throw await parseGoogleApiError(response, 'Could not create Google Spreadsheet');
   }
   const created = (await response.json()) as { spreadsheetId: string };
   await ensureSpreadsheetTabsAndHeaders(accessToken, created.spreadsheetId);
   return created.spreadsheetId;
 }
 
-export async function ensureSpreadsheetTabsAndHeaders(
+interface TabGridSize {
+  sheetId?: number;
+  rowCount: number;
+  columnCount: number;
+}
+
+async function ensureSpreadsheetSchema(
   accessToken: string,
   spreadsheetId: string
-): Promise<Record<SheetTabName, string[]>> {
-  const meta = await sheetsFetch<{ sheets?: Array<{ properties?: { title?: string } }> }>(
-    accessToken,
-    spreadsheetId,
-    '?fields=sheets.properties.title'
-  );
-  const existingTitles = new Set(
-    (meta.sheets || []).map((s) => String(s.properties?.title || '')).filter(Boolean)
-  );
+): Promise<{
+  headersByTab: Record<SheetTabName, string[]>;
+  gridByTab: Record<SheetTabName, TabGridSize>;
+  allSheetTabs: Array<{ title: string; grid: TabGridSize }>;
+}> {
+  const cleanId = extractSpreadsheetId(spreadsheetId);
+  const meta = await sheetsFetch<{
+    sheets?: Array<{
+      properties?: {
+        sheetId?: number;
+        title?: string;
+        sheetType?: string;
+        gridProperties?: { rowCount?: number; columnCount?: number };
+      };
+    }>;
+  }>(accessToken, cleanId, '?fields=sheets.properties(sheetId,title,sheetType,gridProperties(rowCount,columnCount))');
+
+  const sheetInfoByTitle = new Map<string, TabGridSize>();
+  const allSheetTabs: Array<{ title: string; grid: TabGridSize }> = [];
+  for (const s of meta.sheets || []) {
+    const title = String(s.properties?.title || '').trim();
+    const sheetType = String(s.properties?.sheetType || 'GRID').toUpperCase();
+    if (!title || (sheetType !== 'GRID' && sheetType !== '')) continue;
+    const grid: TabGridSize = {
+      sheetId: s.properties?.sheetId,
+      rowCount: Number(s.properties?.gridProperties?.rowCount) || 1000,
+      columnCount: Number(s.properties?.gridProperties?.columnCount) || 26,
+    };
+    sheetInfoByTitle.set(title, grid);
+    allSheetTabs.push({ title, grid });
+  }
 
   const tabNames = Object.keys(SHEET_SCHEMAS) as SheetTabName[];
-  const missingTabs = tabNames.filter((t) => !existingTitles.has(t));
+  const missingTabs = tabNames.filter((t) => !sheetInfoByTitle.has(t));
   if (missingTabs.length > 0) {
-    await sheetsFetch(accessToken, spreadsheetId, ':batchUpdate', {
+    const addedResp = await sheetsFetch<{
+      replies?: Array<{
+        addSheet?: {
+          properties?: {
+            sheetId?: number;
+            title?: string;
+            gridProperties?: { rowCount?: number; columnCount?: number };
+          };
+        };
+      }>;
+    }>(accessToken, cleanId, ':batchUpdate', {
       method: 'POST',
       body: JSON.stringify({
-        requests: missingTabs.map((title) => ({ addSheet: { properties: { title } } })),
+        requests: missingTabs.map((title) => ({
+          addSheet: {
+            properties: {
+              title,
+              gridProperties: {
+                rowCount: 1000,
+                columnCount: Math.max(26, SHEET_SCHEMAS[title].length),
+              },
+            },
+          },
+        })),
       }),
+    });
+    missingTabs.forEach((title, idx) => {
+      const addedProps = addedResp?.replies?.[idx]?.addSheet?.properties;
+      const grid: TabGridSize = {
+        sheetId: addedProps?.sheetId,
+        rowCount: Number(addedProps?.gridProperties?.rowCount) || 1000,
+        columnCount: Number(addedProps?.gridProperties?.columnCount) || Math.max(26, SHEET_SCHEMAS[title].length),
+      };
+      sheetInfoByTitle.set(title, grid);
+      allSheetTabs.push({ title, grid });
     });
   }
 
-  // Read row 1 headers for every tab so existing column positions are preserved and new columns append safely
-  const headerRanges = tabNames.map((t) => `ranges=${encodeURIComponent(`${t}!1:1`)}`).join('&');
+  // Read row 1 headers for every tab so existing column positions are preserved and missing columns append safely
+  const headerRanges = tabNames.map((t) => `ranges=${encodeURIComponent(`${quoteSheetTitle(t)}!1:1`)}`).join('&');
   const headerBatch = await sheetsFetch<{ valueRanges?: Array<{ values?: string[][] }> }>(
     accessToken,
-    spreadsheetId,
+    cleanId,
     `/values:batchGet?${headerRanges}`
   );
 
   const headersByTab = {} as Record<SheetTabName, string[]>;
+  const gridByTab = {} as Record<SheetTabName, TabGridSize>;
   const headerUpdates: Array<{ range: string; values: string[][] }> = [];
+  const columnResizeRequests: Array<Record<string, unknown>> = [];
 
   tabNames.forEach((tab, idx) => {
     const expected = [...SHEET_SCHEMAS[tab]];
-    const existingRow = (headerBatch.valueRanges?.[idx]?.values?.[0] || [])
-      .map((h) => String(h || '').trim())
-      .filter(Boolean);
+    const rawHeaderCells = (headerBatch.valueRanges?.[idx]?.values?.[0] || []).map((h) => String(h || '').trim());
+    let lastColIdx = 0;
+    rawHeaderCells.forEach((h, colIdx) => {
+      if (h) lastColIdx = colIdx + 1;
+    });
+    const existingRow = rawHeaderCells.filter(Boolean);
+
+    const gridInfo = sheetInfoByTitle.get(tab) || { rowCount: 1000, columnCount: Math.max(26, expected.length) };
+    let finalHeaders: string[];
 
     if (existingRow.length === 0) {
-      headersByTab[tab] = expected;
+      finalHeaders = expected;
       headerUpdates.push({
-        range: `${tab}!A1`,
+        range: `${quoteSheetTitle(tab)}!A1`,
         values: [expected],
       });
     } else {
-      const missingCols = expected.filter((col) => !existingRow.includes(col));
+      const existingLower = new Set(existingRow.map((h) => h.toLowerCase()));
+      const missingCols = expected.filter((col) => !existingLower.has(col.toLowerCase()));
       if (missingCols.length > 0) {
-        const startCol = columnLetter(existingRow.length + 1);
+        const startCol = columnLetter(lastColIdx + 1);
         headerUpdates.push({
-          range: `${tab}!${startCol}1`,
+          range: `${quoteSheetTitle(tab)}!${startCol}1`,
           values: [missingCols],
         });
       }
-      headersByTab[tab] = [...existingRow, ...missingCols];
+      finalHeaders = [...existingRow, ...missingCols];
     }
+
+    if (gridInfo.sheetId !== undefined && finalHeaders.length > gridInfo.columnCount) {
+      const newColCount = Math.max(finalHeaders.length, gridInfo.columnCount);
+      columnResizeRequests.push({
+        updateSheetProperties: {
+          properties: {
+            sheetId: gridInfo.sheetId,
+            gridProperties: {
+              columnCount: newColCount,
+            },
+          },
+          fields: 'gridProperties.columnCount',
+        },
+      });
+      gridInfo.columnCount = newColCount;
+    }
+
+    headersByTab[tab] = finalHeaders;
+    gridByTab[tab] = gridInfo;
   });
 
+  if (columnResizeRequests.length > 0) {
+    await sheetsFetch(accessToken, cleanId, ':batchUpdate', {
+      method: 'POST',
+      body: JSON.stringify({ requests: columnResizeRequests }),
+    });
+  }
+
   if (headerUpdates.length > 0) {
-    await sheetsFetch(accessToken, spreadsheetId, '/values:batchUpdate', {
+    await sheetsFetch(accessToken, cleanId, '/values:batchUpdate', {
       method: 'POST',
       body: JSON.stringify({
-        valueInputOption: 'USER_ENTERED',
+        valueInputOption: 'RAW',
         data: headerUpdates,
       }),
     });
   }
 
+  return { headersByTab, gridByTab, allSheetTabs };
+}
+
+export async function ensureSpreadsheetTabsAndHeaders(
+  accessToken: string,
+  spreadsheetId: string
+): Promise<Record<SheetTabName, string[]>> {
+  const { headersByTab } = await ensureSpreadsheetSchema(accessToken, spreadsheetId);
   return headersByTab;
 }
+
+const VALID_WEEKDAYS: WeeklyPlanDay['day'][] = [
+  'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday',
+];
+
+function normalizeWeeklyPlan(raw: unknown, kind: 'diet' | 'work'): WeeklyPlanDay[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .map<WeeklyPlanDay | null>((entry) => {
+      if (!entry || typeof entry !== 'object') return null;
+      const obj = entry as Record<string, unknown>;
+      const dayRaw = String(obj.day || '').trim();
+      const matchedDay = VALID_WEEKDAYS.find((d) => d.toLowerCase() === dayRaw.toLowerCase());
+      if (!matchedDay) return null;
+
+      if (obj.morning !== undefined || obj.midday !== undefined || obj.evening !== undefined) {
+        return {
+          day: matchedDay,
+          morning: String(obj.morning || ''),
+          midday: String(obj.midday || ''),
+          evening: String(obj.evening || ''),
+          prepNote: String(obj.prepNote || ''),
+        };
+      }
+
+      if (kind === 'diet') {
+        return {
+          day: matchedDay,
+          morning: String(obj.menu || ''),
+          midday: String(obj.food || ''),
+          evening: String(obj.ingredients || ''),
+          prepNote: String(obj.prep || ''),
+        };
+      }
+
+      return {
+        day: matchedDay,
+        morning: String(obj.focus || ''),
+        midday: String(obj.workout || ''),
+        evening: '',
+        prepNote: '',
+      };
+    })
+    .filter((item): item is WeeklyPlanDay => item !== null);
+}
+
+function normalizeCards(raw: unknown): LedgerSettings['cards'] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .map((entry, idx) => {
+      if (!entry || typeof entry !== 'object') return null;
+      const obj = entry as Record<string, unknown>;
+      const name = String(obj.name || '').trim();
+      if (!name) return null;
+      return {
+        id: String(obj.id || `card-${idx + 1}-${name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`),
+        name,
+        creditLimit: toNum(obj.creditLimit, 0),
+        billingDay: toNum(obj.billingDay ?? obj.cycleStartDay, 1),
+        dueDay: toNum(obj.dueDay ?? obj.dueDays, 18),
+      };
+    })
+    .filter((c): c is LedgerSettings['cards'][number] => Boolean(c));
+}
+
+const KNOWN_SETTINGS_KEYS = new Set([
+  'fyStartYear',
+  'ownerEmail',
+  'spreadsheetId',
+  'accessEmails',
+  'banks',
+  'cards',
+  'ownerProfile',
+  'familyMembers',
+  'insurancePolicies',
+  'transportBookings',
+  'groceryLists',
+  'weeklyDietPlan',
+  'weeklyWorkPlan',
+  'dailyTasks',
+  'familyBudgets',
+  'settings_json',
+  'dataInitialized',
+]);
 
 function parseSettingsRows(
   rawRows: string[][],
@@ -267,15 +787,32 @@ function parseSettingsRows(
   spreadsheetId: string
 ): LedgerSettings {
   const kv: Record<string, string> = {};
+  const extraKeys: Record<string, string> = {};
   for (const row of rawRows.slice(1)) {
     const k = String(row?.[0] || '').trim();
-    if (k) kv[k] = row?.[1] !== undefined ? String(row[1]) : '';
+    if (!k) continue;
+    const val = row?.[1] !== undefined ? String(row[1]) : '';
+    kv[k] = val;
+    if (!KNOWN_SETTINGS_KEYS.has(k)) {
+      extraKeys[k] = val;
+    }
   }
 
+  // Start with settings_json ONLY as base so explicit row-level edits in Google Sheets always win
   let parsed: Partial<LedgerSettings> = {};
-  if (kv.fyStartYear) {
-    const fy = Number(kv.fyStartYear);
-    if (Number.isFinite(fy) && fy > 2000) parsed.fyStartYear = fy;
+  if (kv.settings_json) {
+    const full = safeJsonParse<Partial<LedgerSettings> | null>(kv.settings_json, null);
+    if (full && typeof full === 'object') {
+      parsed = { ...full };
+      if (full.cards) parsed.cards = normalizeCards(full.cards);
+      if (full.weeklyDietPlan) parsed.weeklyDietPlan = normalizeWeeklyPlan(full.weeklyDietPlan, 'diet');
+      if (full.weeklyWorkPlan) parsed.weeklyWorkPlan = normalizeWeeklyPlan(full.weeklyWorkPlan, 'work');
+    }
+  }
+
+  if (kv.fyStartYear !== undefined && kv.fyStartYear.trim() !== '') {
+    const fy = toNum(kv.fyStartYear, 0);
+    if (fy > 2000) parsed.fyStartYear = fy;
   }
   if (kv.ownerEmail && kv.ownerEmail.includes('@')) {
     parsed.ownerEmail = kv.ownerEmail.trim().toLowerCase();
@@ -286,26 +823,72 @@ function parseSettingsRows(
       ? normalizeAccessEmails(arr)
       : normalizeAccessEmails(kv.accessEmails.split(','));
   }
+
+  const bank1 = String(kv.bank1Name || '').trim();
+  const bank2 = String(kv.bank2Name || '').trim();
+  const legacyBanks = [bank1, bank2].filter(Boolean);
   if (kv.banks !== undefined) {
     const arr = safeJsonParse<string[] | null>(kv.banks, null);
-    if (Array.isArray(arr) && arr.length > 0) parsed.banks = arr.filter(Boolean);
-  } else if (kv.bank1Name || kv.bank2Name) {
-    const legacyBanks = [kv.bank1Name, kv.bank2Name].map((b) => String(b || '').trim()).filter(Boolean);
-    if (legacyBanks.length > 0) parsed.banks = legacyBanks;
+    if (Array.isArray(arr)) {
+      parsed.banks = arr.map((b) => String(b || '').trim()).filter(Boolean);
+    } else if (kv.banks.trim()) {
+      parsed.banks = kv.banks.split(',').map((b) => b.trim()).filter(Boolean);
+    }
   }
+  if ((!parsed.banks || parsed.banks.length === 0) && legacyBanks.length > 0) {
+    parsed.banks = Array.from(new Set(legacyBanks));
+  }
+
   if (kv.cards !== undefined) {
-    const arr = safeJsonParse<LedgerSettings['cards'] | null>(kv.cards, null);
-    if (Array.isArray(arr)) parsed.cards = arr;
+    const arr = safeJsonParse<unknown>(kv.cards, null);
+    if (Array.isArray(arr)) parsed.cards = normalizeCards(arr);
   }
   if (kv.ownerProfile !== undefined) {
-    const obj = safeJsonParse<LedgerSettings['ownerProfile'] | null>(kv.ownerProfile, null);
+    const obj = safeJsonParse<Record<string, unknown> | null>(kv.ownerProfile, null);
     if (obj && typeof obj === 'object') {
-      parsed.ownerProfile = { ...DEFAULT_SETTINGS.ownerProfile, ...obj };
+      const bankAccounts = typeof obj.bankAccounts === 'string'
+        ? safeJsonParse(obj.bankAccounts, [])
+        : Array.isArray(obj.bankAccounts)
+          ? obj.bankAccounts
+          : [];
+      parsed.ownerProfile = {
+        ...DEFAULT_SETTINGS.ownerProfile,
+        ...(obj as Partial<LedgerSettings['ownerProfile']>),
+        mobile: String(obj.mobile || obj.mobile1 || ''),
+        mobile1: String(obj.mobile1 || obj.mobile || ''),
+        mobile2: String(obj.mobile2 || ''),
+        bankAccounts: Array.isArray(bankAccounts) ? bankAccounts : [],
+      };
     }
   }
   if (kv.familyMembers !== undefined) {
-    const arr = safeJsonParse<LedgerSettings['familyMembers'] | null>(kv.familyMembers, null);
-    if (Array.isArray(arr)) parsed.familyMembers = arr;
+    const arr = safeJsonParse<unknown>(kv.familyMembers, null);
+    if (Array.isArray(arr)) {
+      parsed.familyMembers = arr.map((m, idx) => {
+        const rec = (m || {}) as Record<string, unknown>;
+        const rawBanks = typeof rec.bankAccounts === 'string'
+          ? safeJsonParse(rec.bankAccounts, [])
+          : rec.bankAccounts;
+        const bankAccounts = Array.isArray(rawBanks)
+          ? rawBanks
+          : rec.bankName || rec.accountNumber || rec.ifsc
+            ? [{
+                bankName: String(rec.bankName || ''),
+                accountNumber: String(rec.accountNumber || ''),
+                ifsc: String(rec.ifsc || ''),
+                accountType: String(rec.accountType || 'Savings'),
+              }]
+            : [];
+        return {
+          ...(rec as unknown as LedgerSettings['familyMembers'][number]),
+          id: String(rec.id || `member-${idx + 1}`),
+          name: String(rec.name || ''),
+          email: String(rec.email || '').trim().toLowerCase(),
+          relationship: String(rec.relationship || 'Family'),
+          bankAccounts,
+        };
+      });
+    }
   }
   if (kv.insurancePolicies !== undefined) {
     const arr = safeJsonParse<LedgerSettings['insurancePolicies'] | null>(kv.insurancePolicies, null);
@@ -320,12 +903,12 @@ function parseSettingsRows(
     if (obj && typeof obj === 'object') parsed.groceryLists = obj;
   }
   if (kv.weeklyDietPlan !== undefined) {
-    const arr = safeJsonParse<LedgerSettings['weeklyDietPlan'] | null>(kv.weeklyDietPlan, null);
-    if (Array.isArray(arr) && arr.length > 0) parsed.weeklyDietPlan = arr;
+    const arr = safeJsonParse<unknown>(kv.weeklyDietPlan, null);
+    if (Array.isArray(arr)) parsed.weeklyDietPlan = normalizeWeeklyPlan(arr, 'diet');
   }
   if (kv.weeklyWorkPlan !== undefined) {
-    const arr = safeJsonParse<LedgerSettings['weeklyWorkPlan'] | null>(kv.weeklyWorkPlan, null);
-    if (Array.isArray(arr) && arr.length > 0) parsed.weeklyWorkPlan = arr;
+    const arr = safeJsonParse<unknown>(kv.weeklyWorkPlan, null);
+    if (Array.isArray(arr)) parsed.weeklyWorkPlan = normalizeWeeklyPlan(arr, 'work');
   }
   if (kv.dailyTasks !== undefined) {
     const arr = safeJsonParse<LedgerSettings['dailyTasks'] | null>(kv.dailyTasks, null);
@@ -336,19 +919,12 @@ function parseSettingsRows(
     if (obj && typeof obj === 'object') parsed.familyBudgets = obj;
   }
 
-  // Also overlay settings_json if present (for full nested structure compatibility)
-  if (kv.settings_json) {
-    const full = safeJsonParse<Partial<LedgerSettings> | null>(kv.settings_json, null);
-    if (full && typeof full === 'object') {
-      parsed = { ...parsed, ...full };
-    }
-  }
-
   const merged: LedgerSettings = {
     ...DEFAULT_SETTINGS,
     ...currentSettings,
     ...parsed,
     spreadsheetId,
+    extraKeys: Object.keys(extraKeys).length > 0 ? extraKeys : undefined,
   };
   merged.accessEmails = normalizeAccessEmails([
     ...(merged.accessEmails || []),
@@ -357,130 +933,181 @@ function parseSettingsRows(
   return merged;
 }
 
-export async function loadLedgerFromGoogleSheet(
-  accessToken: string,
-  spreadsheetId: string,
-  currentSettings: LedgerSettings
-): Promise<LedgerState> {
-  await ensureSpreadsheetTabsAndHeaders(accessToken, spreadsheetId);
-  const tabNames = Object.keys(SHEET_SCHEMAS) as SheetTabName[];
-  const rangesParam = tabNames.map((t) => `ranges=${encodeURIComponent(`${t}!A:AZ`)}`).join('&');
-  const batch = await sheetsFetch<{ valueRanges?: Array<{ range?: string; values?: string[][] }> }>(
-    accessToken,
-    spreadsheetId,
-    `/values:batchGet?${rangesParam}`
-  );
+interface ParsedSheetBundle {
+  state: LedgerState;
+  tabAudits: TabSyncAudit[];
+  extraTabs: ExtraTabAudit[];
+}
 
-  const valuesByTab = new Map<SheetTabName, string[][]>();
-  (batch.valueRanges || []).forEach((vr, idx) => {
-    const tab = tabNames[idx];
-    if (tab) valuesByTab.set(tab, vr.values || []);
+function parseFetchedValuesToLedger(
+  tabValues: Map<SheetTabName, string[][]>,
+  formulaValues: Map<SheetTabName, string[][]>,
+  presentTabs: Set<string>,
+  extraTabsData: ExtraTabAudit[],
+  currentSettings: LedgerSettings,
+  cleanId: string,
+  appState?: LedgerState
+): ParsedSheetBundle {
+  const tabAudits: TabSyncAudit[] = [];
+
+  // 1. Transactions
+  const txRows = tabValues.get('Transactions') || [];
+  const txParsed = parseSheetRowsDetailed(SHEET_SCHEMAS.Transactions, txRows);
+  const txSkippedSamples: string[] = [];
+  let txFormulaErrors = 0;
+  const txMapped: Transaction[] = [];
+  txParsed.parsedRows.forEach((row) => {
+    txFormulaErrors += row.formulaErrorCount;
+    const r = row.data;
+    const normAmount = toNum(r.amount, 0);
+    const hasCore = Boolean(r.id || r.date || r.category || r.subcategory || normAmount > 0);
+    if (!hasCore) {
+      if (txSkippedSamples.length < 5) txSkippedSamples.push(`Row ${row.rowNumber}: blank key fields`);
+      return;
+    }
+    const rawAppr = String(r.approvalStatus || 'approved').trim().toLowerCase();
+    const approvalStatus: Transaction['approvalStatus'] =
+      rawAppr === 'pending' ? 'pending' : rawAppr === 'rejected' ? 'rejected' : 'approved';
+    txMapped.push({
+      id: r.id || `legacy-tx-${row.rowNumber}`,
+      date: normalizeDateISO(r.date),
+      type: normalizeTxType(r.type),
+      category: r.category || 'Miscellaneous',
+      subcategory: r.subcategory || '',
+      paymentMethod: r.paymentMethod || 'Cash',
+      amount: normAmount,
+      notes: r.notes || '',
+      addedBy: r.addedBy || '',
+      timestamp: r.timestamp || '',
+      approvalStatus,
+      reviewedBy: r.reviewedBy || '',
+      reviewedAt: r.reviewedAt || '',
+      reviewNote: r.reviewNote || '',
+      visibility: normalizeVisibility(r.visibility),
+      pendingAction: r.pendingAction || '',
+      status: (String(r.status || 'active').trim().toLowerCase()) as Transaction['status'],
+      version: toNum(r.version, 1),
+      supersedesId: r.supersedesId || '',
+      updatedAt: r.updatedAt || '',
+      expectedVersion: toNum(r.expectedVersion, 0),
+      loanId: r.loanId || '',
+      loanInstallmentDate: normalizeDateISO(r.loanInstallmentDate),
+      _extra: row.extra,
+    });
   });
+  const txReduced = reduceLatestVersionsDetailed(txMapped);
+  const transactions = txReduced.active;
 
-  const rawTx = rowsToObjects(SHEET_SCHEMAS.Transactions, valuesByTab.get('Transactions') || []);
-  const transactions = reduceLatestVersions<Transaction>(
-    rawTx.map((r) => {
-      const rawAppr = String(r.approvalStatus || 'approved').trim().toLowerCase();
-      const approvalStatus: Transaction['approvalStatus'] =
-        rawAppr === 'pending' ? 'pending' : rawAppr === 'rejected' ? 'rejected' : 'approved';
-      return {
-        id: r.id,
-        date: r.date,
-        type: (r.type || 'Expense') as Transaction['type'],
-        category: r.category || 'Miscellaneous',
-        subcategory: r.subcategory || '',
-        paymentMethod: r.paymentMethod || 'Cash',
-        amount: toNum(r.amount),
-        notes: r.notes || '',
-        addedBy: r.addedBy || '',
-        timestamp: r.timestamp || '',
-        approvalStatus,
-        reviewedBy: r.reviewedBy || '',
-        reviewedAt: r.reviewedAt || '',
-        reviewNote: r.reviewNote || '',
-        visibility: (r.visibility === 'Only me' ? 'Only me' : 'Household') as Transaction['visibility'],
-        pendingAction: r.pendingAction || '',
-        status: (String(r.status || 'active').toLowerCase()) as Transaction['status'],
-        version: toNum(r.version, 1),
-        supersedesId: r.supersedesId || '',
-        updatedAt: r.updatedAt || '',
-        expectedVersion: toNum(r.expectedVersion, 0),
-        loanId: r.loanId || '',
-        loanInstallmentDate: r.loanInstallmentDate || '',
-      };
-    })
-  );
-
-  const rawLoans = rowsToObjects(SHEET_SCHEMAS.Loans, valuesByTab.get('Loans') || []);
-  const loans = reduceLatestVersions<Loan>(
-    rawLoans.map((r) => ({
-      id: r.id,
+  // 2. Loans
+  const loanParsed = parseSheetRowsDetailed(SHEET_SCHEMAS.Loans, tabValues.get('Loans') || []);
+  const loanSkippedSamples: string[] = [];
+  let loanFormulaErrors = 0;
+  const loanMapped: Loan[] = [];
+  loanParsed.parsedRows.forEach((row) => {
+    loanFormulaErrors += row.formulaErrorCount;
+    const r = row.data;
+    const principal = toNum(r.principal, 0);
+    if (!r.id && !r.name && principal <= 0) {
+      if (loanSkippedSamples.length < 5) loanSkippedSamples.push(`Row ${row.rowNumber}: missing loan name/id`);
+      return;
+    }
+    loanMapped.push({
+      id: r.id || `legacy-loan-${row.rowNumber}`,
       name: r.name,
       lender: r.lender,
-      principal: toNum(r.principal),
+      principal,
       rate: toNum(r.rate),
       tenureMonths: toNum(r.tenureMonths, 12),
-      startDate: r.startDate,
+      startDate: normalizeDateISO(r.startDate),
       dueDay: toNum(r.dueDay, 5),
       remindDaysBefore: toNum(r.remindDaysBefore, 5),
-      visibility: (r.visibility === 'Only me' ? 'Only me' : 'Household') as Loan['visibility'],
-      status: (String(r.status || 'active').toLowerCase()) as Loan['status'],
+      visibility: normalizeVisibility(r.visibility),
+      status: (String(r.status || 'active').trim().toLowerCase()) as Loan['status'],
       version: toNum(r.version, 1),
       supersedesId: r.supersedesId || '',
       updatedAt: r.updatedAt || '',
       expectedVersion: toNum(r.expectedVersion, 0),
       manualEMI: r.manualEMI !== '' && toNum(r.manualEMI, 0) > 0 ? toNum(r.manualEMI, 0) : undefined,
-      loanMode: (r.loanMode === 'Renewable - interest only' ? 'Renewable - interest only' : 'EMI') as Loan['loanMode'],
+      loanMode: (String(r.loanMode || '').toLowerCase().includes('renewable')
+        ? 'Renewable - interest only'
+        : 'EMI') as Loan['loanMode'],
       renewalRate: r.renewalRate !== '' && toNum(r.renewalRate, 0) > 0 ? toNum(r.renewalRate, 0) : undefined,
       renewalIncrease: r.renewalIncrease !== '' && toNum(r.renewalIncrease, 0) > 0 ? toNum(r.renewalIncrease, 0) : undefined,
-      loanStatus: (r.loanStatus === 'Foreclosed' ? 'Foreclosed' : 'Active') as Loan['loanStatus'],
-      foreclosureDate: r.foreclosureDate || undefined,
+      loanStatus: (String(r.loanStatus || '').trim().toLowerCase() === 'foreclosed' ? 'Foreclosed' : 'Active') as Loan['loanStatus'],
+      foreclosureDate: normalizeDateISO(r.foreclosureDate) || undefined,
       foreclosureAmount: r.foreclosureAmount !== '' && toNum(r.foreclosureAmount, 0) > 0 ? toNum(r.foreclosureAmount, 0) : undefined,
-      loanOrder: r.loanOrder !== '' && Number.isFinite(Number(r.loanOrder)) ? Number(r.loanOrder) : undefined,
-    }))
-  );
+      loanOrder: r.loanOrder !== '' && Number.isFinite(toNum(r.loanOrder, NaN)) ? toNum(r.loanOrder, 0) : undefined,
+      _extra: row.extra,
+    });
+  });
+  const loanReduced = reduceLatestVersionsDetailed(loanMapped);
+  const loanIndex = new Map(loanReduced.active.map((l, i) => [l.id, i]));
+  const loans = [...loanReduced.active].sort((a, b) => {
+    const ao = a.loanOrder ?? loanIndex.get(a.id) ?? 0;
+    const bo = b.loanOrder ?? loanIndex.get(b.id) ?? 0;
+    return ao - bo;
+  });
 
-  const rawReminders = rowsToObjects(SHEET_SCHEMAS.Reminders, valuesByTab.get('Reminders') || []);
-  const reminders = reduceLatestVersions<Reminder>(
-    rawReminders.map((r) => ({
-      id: r.id,
+  // 3. Reminders
+  const remParsed = parseSheetRowsDetailed(SHEET_SCHEMAS.Reminders, tabValues.get('Reminders') || []);
+  const remSkippedSamples: string[] = [];
+  let remFormulaErrors = 0;
+  const remMapped: Reminder[] = [];
+  remParsed.parsedRows.forEach((row) => {
+    remFormulaErrors += row.formulaErrorCount;
+    const r = row.data;
+    if (!r.id && !r.title && !r.dueDate) {
+      if (remSkippedSamples.length < 5) remSkippedSamples.push(`Row ${row.rowNumber}: missing reminder title/date`);
+      return;
+    }
+    remMapped.push({
+      id: r.id || `legacy-rem-${row.rowNumber}`,
       title: r.title,
       type: (r.type || 'Other') as Reminder['type'],
-      dueDate: r.dueDate,
+      dueDate: normalizeDateISO(r.dueDate),
       frequency: (r.frequency || 'Once') as Reminder['frequency'],
       priority: (r.priority || 'Medium') as Reminder['priority'],
       remindDaysBefore: toNum(r.remindDaysBefore, 3),
       notes: r.notes || '',
       completed: toBool(r.completed),
-      status: (String(r.status || 'active').toLowerCase()) as Reminder['status'],
+      status: (String(r.status || 'active').trim().toLowerCase()) as Reminder['status'],
       version: toNum(r.version, 1),
       supersedesId: r.supersedesId || '',
       updatedAt: r.updatedAt || '',
       expectedVersion: toNum(r.expectedVersion, 0),
-    }))
-  );
+      _extra: row.extra,
+    });
+  });
+  const remReduced = reduceLatestVersionsDetailed(remMapped);
+  const reminders = remReduced.active;
 
-  const rawBudgets = rowsToObjects(SHEET_SCHEMAS.Budgets, valuesByTab.get('Budgets') || []);
+  // 4. Budgets
+  const budgetParsed = parseSheetRowsDetailed(SHEET_SCHEMAS.Budgets, tabValues.get('Budgets') || []);
   const budgets: BudgetMap = {};
   const sheetFamilyBudgets: BudgetMap = {};
-  for (const row of rawBudgets) {
-    const rawCat = String(row.category || '').trim();
-    if (!rawCat) continue;
-    const rawScope = String(row.scope || '').trim().toLowerCase();
-    if (rawScope === 'family' || rawCat.startsWith('Family::')) {
+  const budgetSkippedSamples: string[] = [];
+  let budgetFormulaErrors = 0;
+  for (const row of budgetParsed.parsedRows) {
+    budgetFormulaErrors += row.formulaErrorCount;
+    const r = row.data;
+    const rawCat = String(r.category || '').trim();
+    if (!rawCat) {
+      if (budgetSkippedSamples.length < 5) budgetSkippedSamples.push(`Row ${row.rowNumber}: missing category`);
+      continue;
+    }
+    const rawScope = String(r.scope || '').trim().toLowerCase();
+    if (rawScope === 'family' || rawCat.toLowerCase().startsWith('family::')) {
       const cleanCat = rawCat.replace(/^Family::/i, '').trim();
-      if (cleanCat) sheetFamilyBudgets[cleanCat] = toNum(row.amount);
+      if (cleanCat) sheetFamilyBudgets[cleanCat] = toNum(r.amount);
     } else {
       const cleanCat = rawCat.replace(/^Home::/i, '').trim();
-      if (cleanCat) budgets[cleanCat] = toNum(row.amount);
+      if (cleanCat) budgets[cleanCat] = toNum(r.amount);
     }
   }
 
-  const mergedSettings = parseSettingsRows(
-    valuesByTab.get('Settings') || [],
-    currentSettings,
-    spreadsheetId
-  );
+  // 5. Settings
+  const settingsRows = tabValues.get('Settings') || [];
+  const mergedSettings = parseSettingsRows(settingsRows, currentSettings, cleanId);
   if (Object.keys(sheetFamilyBudgets).length > 0) {
     mergedSettings.familyBudgets = {
       ...(mergedSettings.familyBudgets || {}),
@@ -488,136 +1115,301 @@ export async function loadLedgerFromGoogleSheet(
     };
   }
 
-  const milkUsers = reduceLatestVersions<MilkUser>(
-    rowsToObjects(SHEET_SCHEMAS.MilkUsers, valuesByTab.get('MilkUsers') || []).map((r) => ({
-      id: r.id,
+  // 6. MilkUsers
+  const milkParsed = parseSheetRowsDetailed(SHEET_SCHEMAS.MilkUsers, tabValues.get('MilkUsers') || []);
+  const milkSkippedSamples: string[] = [];
+  let milkFormulaErrors = 0;
+  const milkMapped: MilkUser[] = [];
+  milkParsed.parsedRows.forEach((row) => {
+    milkFormulaErrors += row.formulaErrorCount;
+    const r = row.data;
+    if (!r.id && !r.userName && !r.animalId) {
+      if (milkSkippedSamples.length < 5) milkSkippedSamples.push(`Row ${row.rowNumber}: missing animalId/userName`);
+      return;
+    }
+    milkMapped.push({
+      id: r.id || `legacy-milk-${row.rowNumber}`,
       animalId: r.animalId,
       userName: r.userName,
       milkUsageType: r.milkUsageType,
-      createdDate: r.createdDate,
+      createdDate: normalizeDateISO(r.createdDate),
       notes: r.notes,
-      status: (String(r.status || 'active').toLowerCase()) as MilkUser['status'],
+      status: (String(r.status || 'active').trim().toLowerCase()) as MilkUser['status'],
       version: toNum(r.version, 1),
       supersedesId: r.supersedesId || '',
       updatedAt: r.updatedAt || '',
       expectedVersion: toNum(r.expectedVersion, 0),
-    }))
-  );
+      _extra: row.extra,
+    });
+  });
+  const milkReduced = reduceLatestVersionsDetailed(milkMapped);
+  const milkUsers = milkReduced.active;
 
-  const animalLogs = reduceLatestVersions<AnimalLog>(
-    rowsToObjects(SHEET_SCHEMAS.AnimalLogs, valuesByTab.get('AnimalLogs') || []).map((r) => ({
-      id: r.id,
+  // 7. AnimalLogs
+  const animalParsed = parseSheetRowsDetailed(SHEET_SCHEMAS.AnimalLogs, tabValues.get('AnimalLogs') || []);
+  const animalSkippedSamples: string[] = [];
+  let animalFormulaErrors = 0;
+  const animalMapped: AnimalLog[] = [];
+  animalParsed.parsedRows.forEach((row) => {
+    animalFormulaErrors += row.formulaErrorCount;
+    const r = row.data;
+    if (!r.id && !r.animalId && !r.batchName && !r.logType) {
+      if (animalSkippedSamples.length < 5) animalSkippedSamples.push(`Row ${row.rowNumber}: missing animal/batch info`);
+      return;
+    }
+    animalMapped.push({
+      id: r.id || `legacy-animal-${row.rowNumber}`,
       animalId: r.animalId,
       animalType: r.animalType,
       batchName: r.batchName,
       logType: r.logType,
       stage: r.stage,
-      logDate: r.logDate,
+      logDate: normalizeDateISO(r.logDate),
       notes: r.notes,
-      status: (String(r.status || 'active').toLowerCase()) as AnimalLog['status'],
+      status: (String(r.status || 'active').trim().toLowerCase()) as AnimalLog['status'],
       version: toNum(r.version, 1),
       supersedesId: r.supersedesId || '',
       updatedAt: r.updatedAt || '',
       expectedVersion: toNum(r.expectedVersion, 0),
-    }))
-  );
+      _extra: row.extra,
+    });
+  });
+  const animalReduced = reduceLatestVersionsDetailed(animalMapped);
+  const animalLogs = animalReduced.active;
 
-  const hatchingTracker = reduceLatestVersions<HatchingRecord>(
-    rowsToObjects(SHEET_SCHEMAS.HatchingTracker, valuesByTab.get('HatchingTracker') || []).map((r) => {
-      const legacyHatchStatus = ['Incubating', 'Hatched', 'Failed'].includes(r.status) ? r.status : '';
-      const recordStatus = ['active', 'edited', 'deleted'].includes(String(r.status || '').toLowerCase())
-        ? String(r.status).toLowerCase()
-        : 'active';
-      return {
-        id: r.id,
-        eggId: r.eggId,
-        startDate: r.startDate,
-        expectedHatchDate: r.expectedHatchDate,
-        currentStage: r.currentStage,
-        lastUpdated: r.lastUpdated,
-        hatchingStatus: (r.hatchingStatus || legacyHatchStatus || 'Incubating') as HatchingRecord['hatchingStatus'],
-        notes: r.notes,
-        status: recordStatus as HatchingRecord['status'],
-        version: toNum(r.version, 1),
-        supersedesId: r.supersedesId || '',
-        updatedAt: r.updatedAt || '',
-        expectedVersion: toNum(r.expectedVersion, 0),
-      };
-    })
-  );
+  // 8. HatchingTracker
+  const hatchParsed = parseSheetRowsDetailed(SHEET_SCHEMAS.HatchingTracker, tabValues.get('HatchingTracker') || []);
+  const hatchSkippedSamples: string[] = [];
+  let hatchFormulaErrors = 0;
+  const hatchMapped: HatchingRecord[] = [];
+  hatchParsed.parsedRows.forEach((row) => {
+    hatchFormulaErrors += row.formulaErrorCount;
+    const r = row.data;
+    if (!r.id && !r.eggId && !r.startDate) {
+      if (hatchSkippedSamples.length < 5) hatchSkippedSamples.push(`Row ${row.rowNumber}: missing eggId/startDate`);
+      return;
+    }
+    const legacyHatchStatus = /^(incubating|hatched|failed)$/i.test(r.status || '') ? r.status : '';
+    const recordStatus = /^(active|edited|deleted)$/i.test(r.status || '')
+      ? String(r.status).toLowerCase()
+      : 'active';
+    hatchMapped.push({
+      id: r.id || `legacy-hatch-${row.rowNumber}`,
+      eggId: r.eggId,
+      startDate: normalizeDateISO(r.startDate),
+      expectedHatchDate: normalizeDateISO(r.expectedHatchDate),
+      currentStage: r.currentStage,
+      lastUpdated: normalizeDateISO(r.lastUpdated),
+      hatchingStatus: (r.hatchingStatus || legacyHatchStatus || 'Incubating') as HatchingRecord['hatchingStatus'],
+      notes: r.notes,
+      status: recordStatus as HatchingRecord['status'],
+      version: toNum(r.version, 1),
+      supersedesId: r.supersedesId || '',
+      updatedAt: r.updatedAt || '',
+      expectedVersion: toNum(r.expectedVersion, 0),
+      _extra: row.extra,
+    });
+  });
+  const hatchReduced = reduceLatestVersionsDetailed(hatchMapped);
+  const hatchingTracker = hatchReduced.active;
 
-  const portfolio: PortfolioItem[] = rowsToObjects(SHEET_SCHEMAS.Portfolio, valuesByTab.get('Portfolio') || [])
-    .filter((r) => r.id || r.symbol)
-    .map((r) => ({
-      id: r.id,
+  // 9. Portfolio (with formula preservation + fallback calculation when GOOGLEFINANCE is blank/#N/A)
+  const portParsed = parseSheetRowsDetailed(
+    SHEET_SCHEMAS.Portfolio,
+    tabValues.get('Portfolio') || [],
+    formulaValues.get('Portfolio') || []
+  );
+  const portSkippedSamples: string[] = [];
+  let portFormulaErrors = 0;
+  const portfolio: PortfolioItem[] = [];
+  portParsed.parsedRows.forEach((row) => {
+    portFormulaErrors += row.formulaErrorCount;
+    const r = row.data;
+    if (!r.id && !r.symbol && !r.name) {
+      if (portSkippedSamples.length < 5) portSkippedSamples.push(`Row ${row.rowNumber}: missing symbol/name`);
+      return;
+    }
+    const quantity = toNum(r.quantity);
+    const avgCost = toNum(r.avgCost);
+    const rawLive = toNum(r.livePrice);
+    const livePrice = rawLive > 0 ? rawLive : avgCost;
+    const rawMv = toNum(r.marketValue);
+    const marketValue = rawMv > 0 ? rawMv : quantity * livePrice;
+    const invested = quantity * avgCost;
+    const rawPnl = r.pnl !== '' && !isSheetFormulaError(r.pnl) ? toNum(r.pnl) : marketValue - invested;
+    const rawPnlPct =
+      r.pnlPct !== '' && !isSheetFormulaError(r.pnlPct)
+        ? toNum(r.pnlPct)
+        : invested > 0
+          ? (rawPnl / invested) * 100
+          : 0;
+    portfolio.push({
+      id: r.id || `legacy-port-${row.rowNumber}`,
       symbol: r.symbol,
-      name: r.name,
+      name: r.name || r.symbol,
       assetType: r.assetType || 'Stock',
-      quantity: toNum(r.quantity),
-      avgCost: toNum(r.avgCost),
+      quantity,
+      avgCost,
       exchange: r.exchange || 'NSE',
-      livePrice: toNum(r.livePrice),
-      marketValue: toNum(r.marketValue),
-      pnl: toNum(r.pnl),
-      pnlPct: toNum(r.pnlPct),
+      livePrice,
+      marketValue,
+      pnl: rawPnl,
+      pnlPct: rawPnlPct,
       targetWeight: toNum(r.targetWeight),
       notes: r.notes || '',
       updatedAt: r.updatedAt || '',
-    }));
+      _formulas: row.formulas,
+      _extra: row.extra,
+    });
+  });
 
-  const mfPortfolio: MFItem[] = rowsToObjects(SHEET_SCHEMAS.MFPortfolio, valuesByTab.get('MFPortfolio') || [])
-    .filter((r) => r.id || r.name)
-    .map((r) => ({
-      id: r.id,
+  // 10. MFPortfolio
+  const mfParsed = parseSheetRowsDetailed(SHEET_SCHEMAS.MFPortfolio, tabValues.get('MFPortfolio') || []);
+  const mfSkippedSamples: string[] = [];
+  let mfFormulaErrors = 0;
+  const mfPortfolio: MFItem[] = [];
+  mfParsed.parsedRows.forEach((row) => {
+    mfFormulaErrors += row.formulaErrorCount;
+    const r = row.data;
+    if (!r.id && !r.name && !r.schemeCode) {
+      if (mfSkippedSamples.length < 5) mfSkippedSamples.push(`Row ${row.rowNumber}: missing fund name`);
+      return;
+    }
+    const units = toNum(r.units);
+    const avgCost = toNum(r.avgCost);
+    const livePrice = toNum(r.livePrice) || avgCost;
+    const invested = toNum(r.invested) || units * avgCost;
+    const marketValue = toNum(r.marketValue) || units * livePrice;
+    const pnl = r.pnl !== '' && !isSheetFormulaError(r.pnl) ? toNum(r.pnl) : marketValue - invested;
+    const pnlPct =
+      r.pnlPct !== '' && !isSheetFormulaError(r.pnlPct)
+        ? toNum(r.pnlPct)
+        : invested > 0
+          ? (pnl / invested) * 100
+          : 0;
+    mfPortfolio.push({
+      id: r.id || `legacy-mf-${row.rowNumber}`,
       name: r.name,
-      category: r.category,
-      units: toNum(r.units),
-      avgCost: toNum(r.avgCost),
-      livePrice: toNum(r.livePrice),
-      invested: toNum(r.invested),
-      marketValue: toNum(r.marketValue),
-      pnl: toNum(r.pnl),
-      pnlPct: toNum(r.pnlPct),
+      category: r.category || 'Mutual Fund',
+      units,
+      avgCost,
+      livePrice,
+      invested,
+      marketValue,
+      pnl,
+      pnlPct,
       notes: r.notes || '',
       updatedAt: r.updatedAt || '',
       investmentType: (r.investmentType === 'SIP' ? 'SIP' : r.investmentType === 'SWP' ? 'SWP' : 'Lumpsum') as MFItem['investmentType'],
       startMonth: r.startMonth || '',
-      startDate: r.startDate || '',
+      startDate: normalizeDateISO(r.startDate),
       remindDaysBefore: toNum(r.remindDaysBefore, 3),
       contributions: r.contributions || '',
       monthlyAmount: toNum(r.monthlyAmount),
       schemeCode: r.schemeCode || '',
       valuationMode: (r.valuationMode === 'manual' ? 'manual' : r.valuationMode === 'actual' ? 'actual' : 'live') as MFItem['valuationMode'],
-      valuationDate: r.valuationDate || '',
-    }));
+      valuationDate: normalizeDateISO(r.valuationDate),
+      _extra: row.extra,
+    });
+  });
 
-  const etfPortfolio: ETFItem[] = rowsToObjects(SHEET_SCHEMAS.ETFPortfolio, valuesByTab.get('ETFPortfolio') || [])
-    .filter((r) => r.id || r.symbol)
-    .map((r) => ({
-      id: r.id,
+  // 11. ETFPortfolio
+  const etfParsed = parseSheetRowsDetailed(
+    SHEET_SCHEMAS.ETFPortfolio,
+    tabValues.get('ETFPortfolio') || [],
+    formulaValues.get('ETFPortfolio') || []
+  );
+  const etfSkippedSamples: string[] = [];
+  let etfFormulaErrors = 0;
+  const etfPortfolio: ETFItem[] = [];
+  etfParsed.parsedRows.forEach((row) => {
+    etfFormulaErrors += row.formulaErrorCount;
+    const r = row.data;
+    if (!r.id && !r.symbol && !r.name) {
+      if (etfSkippedSamples.length < 5) etfSkippedSamples.push(`Row ${row.rowNumber}: missing ETF symbol/name`);
+      return;
+    }
+    const quantity = toNum(r.quantity);
+    const avgCost = toNum(r.avgCost);
+    const livePrice = toNum(r.livePrice) || avgCost;
+    const marketValue = toNum(r.marketValue) || quantity * livePrice;
+    const invested = quantity * avgCost;
+    const pnl = r.pnl !== '' && !isSheetFormulaError(r.pnl) ? toNum(r.pnl) : marketValue - invested;
+    const pnlPct =
+      r.pnlPct !== '' && !isSheetFormulaError(r.pnlPct)
+        ? toNum(r.pnlPct)
+        : invested > 0
+          ? (pnl / invested) * 100
+          : 0;
+    etfPortfolio.push({
+      id: r.id || `legacy-etf-${row.rowNumber}`,
       symbol: r.symbol,
-      name: r.name,
-      category: r.category,
-      quantity: toNum(r.quantity),
-      avgCost: toNum(r.avgCost),
+      name: r.name || r.symbol,
+      category: r.category || 'ETF',
+      quantity,
+      avgCost,
       exchange: r.exchange || 'NSE',
-      livePrice: toNum(r.livePrice),
-      marketValue: toNum(r.marketValue),
-      pnl: toNum(r.pnl),
-      pnlPct: toNum(r.pnlPct),
+      livePrice,
+      marketValue,
+      pnl,
+      pnlPct,
       notes: r.notes || '',
       updatedAt: r.updatedAt || '',
       investmentType: (r.investmentType === 'SIP' ? 'SIP' : r.investmentType === 'SWP' ? 'SWP' : 'Lumpsum') as ETFItem['investmentType'],
       startMonth: r.startMonth || '',
-      startDate: r.startDate || '',
+      startDate: normalizeDateISO(r.startDate),
       remindDaysBefore: toNum(r.remindDaysBefore, 3),
       monthlyAmount: toNum(r.monthlyAmount),
       contributions: r.contributions || '',
-    }));
+      _formulas: row.formulas,
+      _extra: row.extra,
+    });
+  });
 
-  const stockData: StockDataRow[] = rowsToObjects(SHEET_SCHEMAS.StockData, valuesByTab.get('StockData') || [])
-    .filter((r) => r.symbol)
-    .map((r) => ({
+  // 12. MarketData (15th tab from legacy workbook)
+  const mktParsed = parseSheetRowsDetailed(
+    SHEET_SCHEMAS.MarketData,
+    tabValues.get('MarketData') || [],
+    formulaValues.get('MarketData') || []
+  );
+  const mktSkippedSamples: string[] = [];
+  let mktFormulaErrors = 0;
+  const marketData: MarketDataRow[] = [];
+  mktParsed.parsedRows.forEach((row) => {
+    mktFormulaErrors += row.formulaErrorCount;
+    const r = row.data;
+    if (!r.symbol && !r.name) {
+      if (mktSkippedSamples.length < 5) mktSkippedSamples.push(`Row ${row.rowNumber}: missing symbol`);
+      return;
+    }
+    marketData.push({
+      symbol: r.symbol || r.name,
+      name: r.name || r.symbol,
+      assetType: r.assetType || 'Index',
+      exchange: r.exchange || '',
+      livePrice: toNum(r.livePrice),
+      previousClose: toNum(r.previousClose),
+      change: toNum(r.change),
+      changePct: toNum(r.changePct),
+      updatedAt: r.updatedAt || '',
+      _formulas: row.formulas,
+      _extra: row.extra,
+    });
+  });
+
+  // 13. StockData (full 30 columns)
+  const stockParsed = parseSheetRowsDetailed(SHEET_SCHEMAS.StockData, tabValues.get('StockData') || []);
+  const stockSkippedSamples: string[] = [];
+  let stockFormulaErrors = 0;
+  const stockData: StockDataRow[] = [];
+  stockParsed.parsedRows.forEach((row) => {
+    stockFormulaErrors += row.formulaErrorCount;
+    const r = row.data;
+    if (!r.symbol) {
+      if (stockSkippedSamples.length < 5) stockSkippedSamples.push(`Row ${row.rowNumber}: missing symbol`);
+      return;
+    }
+    stockData.push({
       symbol: r.symbol,
       name: r.name,
       sector: r.sector,
@@ -641,39 +1433,62 @@ export async function loadLedgerFromGoogleSheet(
       roce: r.roce !== '' ? toNum(r.roce, 0) : undefined,
       debtEquity: toNum(r.debtEquity),
       fcfPositive: toBool(r.fcfPositive),
+      volumeProfile: r.volumeProfile !== '' ? toNum(r.volumeProfile, 0) : undefined,
+      bullishOb: r.bullishOb !== '' ? toBool(r.bullishOb) : undefined,
+      bosConfirmed: r.bosConfirmed !== '' ? toBool(r.bosConfirmed) : undefined,
+      correlation: r.correlation !== '' ? toNum(r.correlation, 0) : undefined,
+      winRate: r.winRate !== '' ? toNum(r.winRate, 0) : undefined,
+      risk: r.risk !== '' ? toNum(r.risk, 0) : undefined,
       updatedAt: r.updatedAt || '',
-    }));
+      _extra: row.extra,
+    });
+  });
 
-  const deletedRecords: DeletedRecord[] = rowsToObjects(
-    SHEET_SCHEMAS.DeletedRecords,
-    valuesByTab.get('DeletedRecords') || []
-  )
-    .filter((r) => r.id)
-    .map((r) => ({
-      id: r.id,
-      entityType: r.entityType,
-      deletedAt: r.deletedAt,
-      deletedBy: r.deletedBy,
-      recordSnapshot: r.recordSnapshot,
-    }));
+  // 14. DeletedRecords
+  const delParsed = parseSheetRowsDetailed(SHEET_SCHEMAS.DeletedRecords, tabValues.get('DeletedRecords') || []);
+  const delSkippedSamples: string[] = [];
+  const deletedRecords: DeletedRecord[] = [];
+  delParsed.parsedRows.forEach((row) => {
+    const r = row.data;
+    if (!r.id && !r.recordSnapshot) {
+      if (delSkippedSamples.length < 5) delSkippedSamples.push(`Row ${row.rowNumber}: missing recordSnapshot`);
+      return;
+    }
+    deletedRecords.push({
+      id: r.id || `legacy-del-${row.rowNumber}`,
+      entityType: r.entityType || 'Record',
+      deletedAt: normalizeDateISO(r.deletedAt) || r.deletedAt,
+      deletedBy: r.deletedBy || '',
+      recordSnapshot: r.recordSnapshot || '{}',
+    });
+  });
 
-  const pendingApprovals: PendingApproval[] = rowsToObjects(
-    SHEET_SCHEMAS.PendingApproval,
-    valuesByTab.get('PendingApproval') || []
-  )
-    .filter((r) => r.id)
-    .map((r) => ({
-      id: r.id,
-      submitted_by: r.submitted_by,
-      submitted_at: r.submitted_at,
-      target_id: r.target_id,
-      payload: r.payload,
-      status: (String(r.status || 'pending').toLowerCase()) as PendingApproval['status'],
+  // 15. PendingApproval
+  const paParsed = parseSheetRowsDetailed(SHEET_SCHEMAS.PendingApproval, tabValues.get('PendingApproval') || []);
+  const paSkippedSamples: string[] = [];
+  const pendingApprovals: PendingApproval[] = [];
+  paParsed.parsedRows.forEach((row) => {
+    const r = row.data;
+    if (!r.id && !r.payload) {
+      if (paSkippedSamples.length < 5) paSkippedSamples.push(`Row ${row.rowNumber}: missing payload`);
+      return;
+    }
+    const rawSt = String(r.status || 'pending').trim().toLowerCase();
+    const status: PendingApproval['status'] =
+      rawSt === 'approved' ? 'approved' : rawSt === 'rejected' ? 'rejected' : 'pending';
+    pendingApprovals.push({
+      id: r.id || `legacy-pa-${row.rowNumber}`,
+      submitted_by: r.submitted_by || '',
+      submitted_at: r.submitted_at || '',
+      target_id: r.target_id || '',
+      payload: r.payload || '{}',
+      status,
       reviewed_by: r.reviewed_by || '',
       reviewed_at: r.reviewed_at || '',
-    }));
+    });
+  });
 
-  return {
+  const remoteState: LedgerState = {
     transactions,
     loans,
     reminders,
@@ -685,34 +1500,650 @@ export async function loadLedgerFromGoogleSheet(
     portfolio,
     mfPortfolio,
     etfPortfolio,
+    marketData,
     stockData,
     deletedRecords,
     pendingApprovals,
   };
+
+  // Helper to compare sheet items vs in-app items cleanly
+  const diffIdTab = <T extends { id: string }>(
+    tabName: SheetTabName,
+    sheetItems: T[],
+    appItems: T[],
+    sheetRowsCount: number,
+    skippedSamples: string[],
+    archivedOrSuperseded: number,
+    formulaErrors: number,
+    extraColumns: string[],
+    signature: (x: T) => string
+  ) => {
+    const appMap = new Map(appItems.map((x) => [x.id, x]));
+    const sheetMap = new Map(sheetItems.map((x) => [x.id, x]));
+    let onlyInSheet = 0;
+    let onlyInApp = 0;
+    let modifiedDiffs = 0;
+    for (const s of sheetItems) {
+      const a = appMap.get(s.id);
+      if (!a) onlyInSheet++;
+      else if (signature(s) !== signature(a)) modifiedDiffs++;
+    }
+    for (const a of appItems) {
+      if (!sheetMap.has(a.id)) onlyInApp++;
+    }
+    const notes: string[] = [];
+    if (!presentTabs.has(tabName)) notes.push('Tab does not exist in sheet yet');
+    if (archivedOrSuperseded > 0) notes.push(`${archivedOrSuperseded} historical/deleted version row(s) in sheet`);
+    if (formulaErrors > 0) notes.push(`${formulaErrors} formula error cell(s) (#N/A or Loading)`);
+    tabAudits.push({
+      tab: tabName,
+      sheetRows: sheetRowsCount,
+      activeSheetRecords: sheetItems.length,
+      appRecords: appItems.length,
+      onlyInSheet,
+      onlyInApp,
+      modifiedDiffs,
+      skippedRows: skippedSamples.length,
+      skippedSamples,
+      archivedOrSuperseded,
+      formulaErrors,
+      extraColumns,
+      notes,
+    });
+  };
+
+  const diffSymbolTab = <T extends { symbol: string }>(
+    tabName: SheetTabName,
+    sheetItems: T[],
+    appItems: T[],
+    sheetRowsCount: number,
+    skippedSamples: string[],
+    formulaErrors: number,
+    extraColumns: string[],
+    signature: (x: T) => string
+  ) => {
+    const appMap = new Map(appItems.map((x) => [x.symbol.trim().toUpperCase(), x]));
+    const sheetMap = new Map(sheetItems.map((x) => [x.symbol.trim().toUpperCase(), x]));
+    let onlyInSheet = 0;
+    let onlyInApp = 0;
+    let modifiedDiffs = 0;
+    for (const s of sheetItems) {
+      const k = s.symbol.trim().toUpperCase();
+      const a = appMap.get(k);
+      if (!a) onlyInSheet++;
+      else if (signature(s) !== signature(a)) modifiedDiffs++;
+    }
+    for (const a of appItems) {
+      const k = a.symbol.trim().toUpperCase();
+      if (!sheetMap.has(k)) onlyInApp++;
+    }
+    const notes: string[] = [];
+    if (!presentTabs.has(tabName)) notes.push('Tab does not exist in sheet yet');
+    if (formulaErrors > 0) notes.push(`${formulaErrors} formula error cell(s)`);
+    tabAudits.push({
+      tab: tabName,
+      sheetRows: sheetRowsCount,
+      activeSheetRecords: sheetItems.length,
+      appRecords: appItems.length,
+      onlyInSheet,
+      onlyInApp,
+      modifiedDiffs,
+      skippedRows: skippedSamples.length,
+      skippedSamples,
+      archivedOrSuperseded: 0,
+      formulaErrors,
+      extraColumns,
+      notes,
+    });
+  };
+
+  const refState = appState || remoteState;
+
+  diffIdTab(
+    'Transactions',
+    transactions,
+    refState.transactions,
+    txParsed.parsedRows.length,
+    txSkippedSamples,
+    txReduced.archivedOrSuperseded,
+    txFormulaErrors,
+    txParsed.extraColumns,
+    (t) => `${t.date}|${t.type}|${t.category}|${t.amount}|${t.approvalStatus}|${t.visibility}`
+  );
+  diffIdTab(
+    'Loans',
+    loans,
+    refState.loans,
+    loanParsed.parsedRows.length,
+    loanSkippedSamples,
+    loanReduced.archivedOrSuperseded,
+    loanFormulaErrors,
+    loanParsed.extraColumns,
+    (l) => `${l.name}|${l.principal}|${l.rate}|${l.tenureMonths}|${l.loanStatus}|${l.loanOrder}`
+  );
+  diffIdTab(
+    'Reminders',
+    reminders,
+    refState.reminders,
+    remParsed.parsedRows.length,
+    remSkippedSamples,
+    remReduced.archivedOrSuperseded,
+    remFormulaErrors,
+    remParsed.extraColumns,
+    (r) => `${r.title}|${r.dueDate}|${r.completed}|${r.priority}`
+  );
+
+  // Budgets audit
+  const sheetHomeCount = Object.keys(budgets).length;
+  const sheetFamCount = Object.keys(sheetFamilyBudgets).length;
+  const appHomeMap = refState.budgets || {};
+  const appFamMap = refState.settings.familyBudgets || {};
+  let bOnlySheet = 0;
+  let bOnlyApp = 0;
+  let bModified = 0;
+  for (const [k, v] of Object.entries(budgets)) {
+    if (appHomeMap[k] === undefined) bOnlySheet++;
+    else if (Number(appHomeMap[k]) !== Number(v)) bModified++;
+  }
+  for (const k of Object.keys(appHomeMap)) {
+    if (budgets[k] === undefined) bOnlyApp++;
+  }
+  for (const [k, v] of Object.entries(sheetFamilyBudgets)) {
+    if (appFamMap[k] === undefined) bOnlySheet++;
+    else if (Number(appFamMap[k]) !== Number(v)) bModified++;
+  }
+  for (const k of Object.keys(appFamMap)) {
+    if (sheetFamilyBudgets[k] === undefined) bOnlyApp++;
+  }
+  tabAudits.push({
+    tab: 'Budgets',
+    sheetRows: budgetParsed.parsedRows.length,
+    activeSheetRecords: sheetHomeCount + sheetFamCount,
+    appRecords: Object.keys(appHomeMap).length + Object.keys(appFamMap).length,
+    onlyInSheet: bOnlySheet,
+    onlyInApp: bOnlyApp,
+    modifiedDiffs: bModified,
+    skippedRows: budgetSkippedSamples.length,
+    skippedSamples: budgetSkippedSamples,
+    archivedOrSuperseded: 0,
+    formulaErrors: budgetFormulaErrors,
+    extraColumns: budgetParsed.extraColumns,
+    notes: presentTabs.has('Budgets') ? [] : ['Tab does not exist in sheet yet'],
+  });
+
+  // Settings audit
+  const settingsKvCount = settingsRows.slice(1).filter((r) => String(r?.[0] || '').trim()).length;
+  const settingsDiffs =
+    appState &&
+    (mergedSettings.fyStartYear !== appState.settings.fyStartYear ||
+      mergedSettings.banks.join('|') !== appState.settings.banks.join('|') ||
+      mergedSettings.cards.length !== appState.settings.cards.length ||
+      mergedSettings.familyMembers.length !== appState.settings.familyMembers.length ||
+      mergedSettings.insurancePolicies.length !== appState.settings.insurancePolicies.length ||
+      mergedSettings.transportBookings.length !== appState.settings.transportBookings.length ||
+      (mergedSettings.dailyTasks || []).length !== (appState.settings.dailyTasks || []).length)
+      ? 1
+      : 0;
+  tabAudits.push({
+    tab: 'Settings',
+    sheetRows: settingsKvCount,
+    activeSheetRecords: settingsKvCount,
+    appRecords: settingsKvCount,
+    onlyInSheet: 0,
+    onlyInApp: 0,
+    modifiedDiffs: settingsDiffs,
+    skippedRows: 0,
+    skippedSamples: [],
+    archivedOrSuperseded: 0,
+    formulaErrors: 0,
+    extraColumns: [],
+    notes: presentTabs.has('Settings')
+      ? Object.keys(mergedSettings.extraKeys || {}).length > 0
+        ? [`Preserving ${Object.keys(mergedSettings.extraKeys || {}).length} custom Settings key(s)`]
+        : []
+      : ['Tab does not exist in sheet yet'],
+  });
+
+  diffIdTab(
+    'MilkUsers',
+    milkUsers,
+    refState.milkUsers,
+    milkParsed.parsedRows.length,
+    milkSkippedSamples,
+    milkReduced.archivedOrSuperseded,
+    milkFormulaErrors,
+    milkParsed.extraColumns,
+    (m) => `${m.animalId}|${m.userName}|${m.milkUsageType}`
+  );
+  diffIdTab(
+    'AnimalLogs',
+    animalLogs,
+    refState.animalLogs,
+    animalParsed.parsedRows.length,
+    animalSkippedSamples,
+    animalReduced.archivedOrSuperseded,
+    animalFormulaErrors,
+    animalParsed.extraColumns,
+    (a) => `${a.animalId}|${a.stage}|${a.logDate}|${a.notes}`
+  );
+  diffIdTab(
+    'HatchingTracker',
+    hatchingTracker,
+    refState.hatchingTracker,
+    hatchParsed.parsedRows.length,
+    hatchSkippedSamples,
+    hatchReduced.archivedOrSuperseded,
+    hatchFormulaErrors,
+    hatchParsed.extraColumns,
+    (h) => `${h.eggId}|${h.currentStage}|${h.hatchingStatus}|${h.expectedHatchDate}`
+  );
+  diffIdTab(
+    'Portfolio',
+    portfolio,
+    refState.portfolio,
+    portParsed.parsedRows.length,
+    portSkippedSamples,
+    0,
+    portFormulaErrors,
+    portParsed.extraColumns,
+    (p) => `${p.symbol}|${p.quantity}|${p.avgCost}|${p.exchange}`
+  );
+  diffIdTab(
+    'MFPortfolio',
+    mfPortfolio,
+    refState.mfPortfolio,
+    mfParsed.parsedRows.length,
+    mfSkippedSamples,
+    0,
+    mfFormulaErrors,
+    mfParsed.extraColumns,
+    (m) => `${m.name}|${m.units}|${m.invested}|${m.schemeCode}`
+  );
+  diffIdTab(
+    'ETFPortfolio',
+    etfPortfolio,
+    refState.etfPortfolio,
+    etfParsed.parsedRows.length,
+    etfSkippedSamples,
+    0,
+    etfFormulaErrors,
+    etfParsed.extraColumns,
+    (e) => `${e.symbol}|${e.quantity}|${e.avgCost}|${e.investmentType}`
+  );
+  diffSymbolTab(
+    'MarketData',
+    marketData,
+    refState.marketData || [],
+    mktParsed.parsedRows.length,
+    mktSkippedSamples,
+    mktFormulaErrors,
+    mktParsed.extraColumns,
+    (m) => `${m.symbol}|${m.livePrice}|${m.previousClose}`
+  );
+  diffSymbolTab(
+    'StockData',
+    stockData,
+    refState.stockData,
+    stockParsed.parsedRows.length,
+    stockSkippedSamples,
+    stockFormulaErrors,
+    stockParsed.extraColumns,
+    (s) => `${s.symbol}|${s.price}|${s.rs}|${s.breakout}|${s.stage2}`
+  );
+  diffIdTab(
+    'DeletedRecords',
+    deletedRecords,
+    refState.deletedRecords,
+    delParsed.parsedRows.length,
+    delSkippedSamples,
+    0,
+    0,
+    delParsed.extraColumns,
+    (d) => `${d.entityType}|${d.deletedAt}`
+  );
+  diffIdTab(
+    'PendingApproval',
+    pendingApprovals,
+    refState.pendingApprovals,
+    paParsed.parsedRows.length,
+    paSkippedSamples,
+    0,
+    0,
+    paParsed.extraColumns,
+    (p) => `${p.target_id}|${p.status}|${p.payload}`
+  );
+
+  // Build extraTabs list referencing extraTabsData passed in
+  return {
+    state: remoteState,
+    tabAudits,
+    extraTabs: extraTabsData,
+  };
+}
+
+function buildAuditReport(cleanId: string, bundle: ParsedSheetBundle): SyncAuditReport {
+  const totalIssues =
+    bundle.tabAudits.reduce(
+      (sum, t) => sum + t.onlyInSheet + t.onlyInApp + t.modifiedDiffs + t.skippedRows + t.formulaErrors,
+      0
+    ) + bundle.extraTabs.filter((e) => e.nonEmptyRows > 0).length;
+
+  return {
+    checkedAt: new Date().toISOString(),
+    spreadsheetId: cleanId,
+    inSync: totalIssues === 0,
+    totalIssues,
+    tabs: bundle.tabAudits,
+    extraTabs: bundle.extraTabs,
+  };
+}
+
+async function fetchSheetValuesReadOnly(
+  accessToken: string,
+  spreadsheetId: string,
+  createMissingSchema: boolean
+): Promise<{
+  cleanId: string;
+  tabValues: Map<SheetTabName, string[][]>;
+  formulaValues: Map<SheetTabName, string[][]>;
+  presentTabs: Set<string>;
+  extraTabsData: ExtraTabAudit[];
+}> {
+  const cleanId = extractSpreadsheetId(spreadsheetId);
+  let allTabs: Array<{ title: string; grid: TabGridSize }> = [];
+
+  if (createMissingSchema) {
+    try {
+      const schema = await ensureSpreadsheetSchema(accessToken, cleanId);
+      allTabs = schema.allSheetTabs;
+    } catch (err) {
+      // If spreadsheet is shared read-only (403 FORBIDDEN), fall back to read-only loading instead of failing connect
+      if (err instanceof GoogleSheetsError && err.status === 403 && err.reason === 'FORBIDDEN') {
+        const meta = await sheetsFetch<{
+          sheets?: Array<{
+            properties?: {
+              sheetId?: number;
+              title?: string;
+              sheetType?: string;
+              gridProperties?: { rowCount?: number; columnCount?: number };
+            };
+          }>;
+        }>(accessToken, cleanId, '?fields=sheets.properties(sheetId,title,sheetType,gridProperties(rowCount,columnCount))');
+        for (const s of meta.sheets || []) {
+          const title = String(s.properties?.title || '').trim();
+          const sheetType = String(s.properties?.sheetType || 'GRID').toUpperCase();
+          if (!title || (sheetType !== 'GRID' && sheetType !== '')) continue;
+          allTabs.push({
+            title,
+            grid: {
+              sheetId: s.properties?.sheetId,
+              rowCount: Number(s.properties?.gridProperties?.rowCount) || 1000,
+              columnCount: Number(s.properties?.gridProperties?.columnCount) || 26,
+            },
+          });
+        }
+      } else {
+        throw err;
+      }
+    }
+  } else {
+    const meta = await sheetsFetch<{
+      sheets?: Array<{
+        properties?: {
+          sheetId?: number;
+          title?: string;
+          sheetType?: string;
+          gridProperties?: { rowCount?: number; columnCount?: number };
+        };
+      }>;
+    }>(accessToken, cleanId, '?fields=sheets.properties(sheetId,title,sheetType,gridProperties(rowCount,columnCount))');
+    for (const s of meta.sheets || []) {
+      const title = String(s.properties?.title || '').trim();
+      const sheetType = String(s.properties?.sheetType || 'GRID').toUpperCase();
+      if (!title || (sheetType !== 'GRID' && sheetType !== '')) continue;
+      allTabs.push({
+        title,
+        grid: {
+          sheetId: s.properties?.sheetId,
+          rowCount: Number(s.properties?.gridProperties?.rowCount) || 1000,
+          columnCount: Number(s.properties?.gridProperties?.columnCount) || 26,
+        },
+      });
+    }
+  }
+
+  const schemaTabSet = new Set<string>(Object.keys(SHEET_SCHEMAS));
+  const presentTabs = new Set<string>(allTabs.map((t) => t.title));
+  const knownTabsToFetch = allTabs.filter((t) => schemaTabSet.has(t.title));
+  const extraTabsToFetch = allTabs.filter((t) => !schemaTabSet.has(t.title));
+
+  const tabValues = new Map<SheetTabName, string[][]>();
+  const formulaValues = new Map<SheetTabName, string[][]>();
+  const extraTabsData: ExtraTabAudit[] = [];
+
+  if (knownTabsToFetch.length > 0) {
+    const rangesParam = knownTabsToFetch
+      .map((t) => {
+        const maxCol = Math.min(200, Math.max(1, t.grid.columnCount || 26));
+        return `ranges=${encodeURIComponent(`${quoteSheetTitle(t.title)}!A:${columnLetter(maxCol)}`)}`;
+      })
+      .join('&');
+
+    const formulaTabsToFetch = knownTabsToFetch.filter((t) => FORMULA_BEARING_TABS.has(t.title as SheetTabName));
+    const formulaRangesParam = formulaTabsToFetch
+      .map((t) => {
+        const maxCol = Math.min(200, Math.max(1, t.grid.columnCount || 26));
+        return `ranges=${encodeURIComponent(`${quoteSheetTitle(t.title)}!A:${columnLetter(maxCol)}`)}`;
+      })
+      .join('&');
+
+    const [displayBatch, formulaBatch] = await Promise.all([
+      sheetsFetch<{ valueRanges?: Array<{ range?: string; values?: string[][] }> }>(
+        accessToken,
+        cleanId,
+        `/values:batchGet?${rangesParam}`
+      ),
+      formulaTabsToFetch.length > 0
+        ? sheetsFetch<{ valueRanges?: Array<{ range?: string; values?: string[][] }> }>(
+            accessToken,
+            cleanId,
+            `/values:batchGet?valueRenderOption=FORMULA&${formulaRangesParam}`
+          ).catch(() => ({ valueRanges: [] }))
+        : Promise.resolve({ valueRanges: [] }),
+    ]);
+
+    knownTabsToFetch.forEach((entry, idx) => {
+      const vals = displayBatch.valueRanges?.[idx]?.values || [];
+      tabValues.set(entry.title as SheetTabName, vals);
+    });
+
+    formulaTabsToFetch.forEach((entry, idx) => {
+      const fVals = formulaBatch.valueRanges?.[idx]?.values || [];
+      formulaValues.set(entry.title as SheetTabName, fVals);
+    });
+  }
+
+  // Fetch extra custom tabs separately so any malformed/non-standard tab never breaks Ledger connect
+  if (extraTabsToFetch.length > 0) {
+    try {
+      const extraRangesParam = extraTabsToFetch
+        .slice(0, 20)
+        .map((t) => {
+          const maxCol = Math.min(100, Math.max(1, t.grid.columnCount || 26));
+          return `ranges=${encodeURIComponent(`${quoteSheetTitle(t.title)}!A:${columnLetter(maxCol)}`)}`;
+        })
+        .join('&');
+      const extraBatch = await sheetsFetch<{ valueRanges?: Array<{ values?: string[][] }> }>(
+        accessToken,
+        cleanId,
+        `/values:batchGet?${extraRangesParam}`
+      );
+      extraTabsToFetch.slice(0, 20).forEach((entry, idx) => {
+        const vals = extraBatch.valueRanges?.[idx]?.values || [];
+        const nonEmptyRows = vals.slice(1).filter((r) => r.some((c) => String(c ?? '').trim() !== '')).length;
+        const headers = (vals[0] || []).map((h) => String(h || '').trim()).filter(Boolean);
+        extraTabsData.push({
+          title: entry.title,
+          nonEmptyRows,
+          headers,
+        });
+      });
+    } catch {
+      // Non-fatal: still record tab titles from metadata if batchGet on extra tabs fails
+      extraTabsToFetch.forEach((entry) => {
+        extraTabsData.push({ title: entry.title, nonEmptyRows: 0, headers: [] });
+      });
+    }
+  }
+
+  return { cleanId, tabValues, formulaValues, presentTabs, extraTabsData };
+}
+
+export async function loadLedgerFromGoogleSheetWithAudit(
+  accessToken: string,
+  spreadsheetId: string,
+  currentSettings: LedgerSettings
+): Promise<{ state: LedgerState; audit: SyncAuditReport }> {
+  const { cleanId, tabValues, formulaValues, presentTabs, extraTabsData } =
+    await fetchSheetValuesReadOnly(accessToken, spreadsheetId, true);
+  const bundle = parseFetchedValuesToLedger(
+    tabValues,
+    formulaValues,
+    presentTabs,
+    extraTabsData,
+    currentSettings,
+    cleanId
+  );
+  return {
+    state: bundle.state,
+    audit: buildAuditReport(cleanId, bundle),
+  };
+}
+
+export async function loadLedgerFromGoogleSheet(
+  accessToken: string,
+  spreadsheetId: string,
+  currentSettings: LedgerSettings
+): Promise<LedgerState> {
+  const { state } = await loadLedgerFromGoogleSheetWithAudit(accessToken, spreadsheetId, currentSettings);
+  return state;
+}
+
+export async function auditGoogleSheetSync(
+  accessToken: string,
+  spreadsheetId: string,
+  appState: LedgerState
+): Promise<{ audit: SyncAuditReport; remoteState: LedgerState }> {
+  const { cleanId, tabValues, formulaValues, presentTabs, extraTabsData } =
+    await fetchSheetValuesReadOnly(accessToken, spreadsheetId, false);
+  const bundle = parseFetchedValuesToLedger(
+    tabValues,
+    formulaValues,
+    presentTabs,
+    extraTabsData,
+    appState.settings,
+    cleanId,
+    appState
+  );
+  return {
+    audit: buildAuditReport(cleanId, bundle),
+    remoteState: bundle.state,
+  };
+}
+
+export async function reconcileGoogleSheetSync(
+  accessToken: string,
+  spreadsheetId: string,
+  appState: LedgerState
+): Promise<{
+  state: LedgerState;
+  audit: SyncAuditReport;
+  pulledMissing: number;
+  pushedMissing: number;
+}> {
+  const cleanId = extractSpreadsheetId(spreadsheetId);
+  const before = await auditGoogleSheetSync(accessToken, cleanId, appState);
+  const pulledMissing = before.audit.tabs.reduce((s, t) => s + t.onlyInSheet, 0);
+  const pushedMissing = before.audit.tabs.reduce((s, t) => s + t.onlyInApp + t.modifiedDiffs, 0);
+
+  const hasAppOnlyOrDiffs = pushedMissing > 0;
+  const merged = mergeLedgerStates(before.remoteState, appState, hasAppOnlyOrDiffs);
+  merged.settings = {
+    ...merged.settings,
+    spreadsheetId: cleanId,
+  };
+
+  if (hasAppOnlyOrDiffs) {
+    await syncLedgerToGoogleSheet(accessToken, cleanId, merged);
+  }
+
+  const after = await auditGoogleSheetSync(accessToken, cleanId, merged);
+  return {
+    state: merged,
+    audit: after.audit,
+    pulledMissing,
+    pushedMissing,
+  };
 }
 
 function serializeSettingsRows(settings: LedgerSettings): string[][] {
-  const entries: Array<[string, string]> = Object.entries(settings).map(([k, v]) => [
-    k,
-    typeof v === 'object' ? JSON.stringify(v) : String(v ?? ''),
-  ]);
-  entries.push(['dataInitialized', 'true']);
-  entries.push(['settings_json', JSON.stringify(settings)]);
-  return entries;
+  const rows: Array<[string, string]> = [];
+  const cleanSettings: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(settings)) {
+    if (k === 'extraKeys') continue;
+    cleanSettings[k] = v;
+    rows.push([k, typeof v === 'object' ? JSON.stringify(v) : String(v ?? '')]);
+  }
+  if (settings.extraKeys) {
+    for (const [k, v] of Object.entries(settings.extraKeys)) {
+      if (k && !(k in cleanSettings) && k !== 'dataInitialized' && k !== 'settings_json') {
+        rows.push([k, String(v ?? '')]);
+      }
+    }
+  }
+  rows.push(['dataInitialized', 'true']);
+  rows.push(['settings_json', JSON.stringify(cleanSettings)]);
+  return rows;
 }
+
+type CellValue = string | number | boolean;
 
 function serializeTabRows(
   tab: SheetTabName,
   headers: readonly string[],
   state: LedgerState
-): string[][] {
-  const toRow = (obj: Record<string, unknown>) =>
-    headers.map((h) => {
-      const val = obj[h];
-      return val === undefined || val === null ? '' : String(val);
+): CellValue[][] {
+  const toRow = (obj: Record<string, unknown>, preserveFormulas = false): CellValue[] => {
+    const extra = obj._extra as Record<string, string> | undefined;
+    const formulas = preserveFormulas ? (obj._formulas as Record<string, string> | undefined) : undefined;
+    const lowerMap = new Map<string, string>();
+    Object.keys(obj).forEach((k) => {
+      if (k !== '_extra' && k !== '_formulas') lowerMap.set(k.toLowerCase(), k);
     });
+    const extraLowerMap = new Map<string, string>();
+    if (extra) {
+      Object.keys(extra).forEach((k) => extraLowerMap.set(k.toLowerCase(), k));
+    }
 
-  let rows: string[][] = [];
+    return headers.map((h) => {
+      const formulaKey = formulas && (formulas[h] ? h : Object.keys(formulas).find((fk) => fk.toLowerCase() === h.toLowerCase()));
+      if (formulaKey && formulas?.[formulaKey]) {
+        return formulas[formulaKey];
+      }
+      const key = h in obj ? h : lowerMap.get(h.toLowerCase());
+      let val = key ? obj[key] : undefined;
+      if (val === undefined && extra) {
+        const ek = h in extra ? h : extraLowerMap.get(h.toLowerCase());
+        if (ek) val = extra[ek];
+      }
+      if (val === undefined || val === null) return '';
+      if (typeof val === 'number') return Number.isFinite(val) ? val : '';
+      if (typeof val === 'boolean') return val;
+      return String(val);
+    });
+  };
+
+  let rows: CellValue[][] = [];
   switch (tab) {
     case 'Transactions':
       rows = state.transactions.map((t) => toRow(t as unknown as Record<string, unknown>));
@@ -749,22 +2180,25 @@ function serializeTabRows(
       break;
     case 'Budgets': {
       const homeRows = Object.entries(state.budgets).map(([category, amt]) =>
-        toRow({ category, amount: String(amt), scope: 'Home' })
+        toRow({ category, amount: amt, scope: 'Home' })
       );
       const familyRows = Object.entries(state.settings.familyBudgets || {}).map(([category, amt]) =>
-        toRow({ category, amount: String(amt), scope: 'Family' })
+        toRow({ category, amount: amt, scope: 'Family' })
       );
       rows = [...homeRows, ...familyRows];
       break;
     }
     case 'Portfolio':
-      rows = state.portfolio.map((p) => toRow(p as unknown as Record<string, unknown>));
+      rows = state.portfolio.map((p) => toRow(p as unknown as Record<string, unknown>, true));
       break;
     case 'MFPortfolio':
       rows = state.mfPortfolio.map((m) => toRow(m as unknown as Record<string, unknown>));
       break;
     case 'ETFPortfolio':
-      rows = state.etfPortfolio.map((e) => toRow(e as unknown as Record<string, unknown>));
+      rows = state.etfPortfolio.map((e) => toRow(e as unknown as Record<string, unknown>, true));
+      break;
+    case 'MarketData':
+      rows = (state.marketData || []).map((m) => toRow(m as unknown as Record<string, unknown>, true));
       break;
     case 'StockData':
       rows = state.stockData.map((s) => toRow(s as unknown as Record<string, unknown>));
@@ -778,14 +2212,15 @@ export async function syncLedgerToGoogleSheet(
   spreadsheetId: string,
   state: LedgerState
 ): Promise<void> {
-  const headersByTab = await ensureSpreadsheetTabsAndHeaders(accessToken, spreadsheetId);
+  const cleanId = extractSpreadsheetId(spreadsheetId);
+  const { headersByTab, gridByTab } = await ensureSpreadsheetSchema(accessToken, cleanId);
   const tabs = Object.keys(SHEET_SCHEMAS) as SheetTabName[];
 
   // Measure existing row counts BEFORE writing so we only trim leftover trailing rows AFTER batchUpdate succeeds
-  const countRanges = tabs.map((t) => `ranges=${encodeURIComponent(`${t}!A:A`)}`).join('&');
+  const countRanges = tabs.map((t) => `ranges=${encodeURIComponent(`${quoteSheetTitle(t)}!A:A`)}`).join('&');
   const existingCountsBatch = await sheetsFetch<{ valueRanges?: Array<{ values?: string[][] }> }>(
     accessToken,
-    spreadsheetId,
+    cleanId,
     `/values:batchGet?${countRanges}`
   );
   const previousRowCountByTab = new Map<SheetTabName, number>();
@@ -798,29 +2233,76 @@ export async function syncLedgerToGoogleSheet(
     values: serializeTabRows(tab, headersByTab[tab] || SHEET_SCHEMAS[tab], state),
   }));
 
-  // Safe write-first update: overwrite from A1 upward before clearing any stale trailing rows
-  await sheetsFetch(accessToken, spreadsheetId, '/values:batchUpdate', {
-    method: 'POST',
-    body: JSON.stringify({
-      valueInputOption: 'USER_ENTERED',
-      data: serializedByTab.map(({ tab, values }) => ({
-        range: `${tab}!A1`,
-        values,
-      })),
-    }),
-  });
+  // Resize rowCount automatically if any tab has grown beyond current grid rowCount
+  const rowResizeRequests: Array<Record<string, unknown>> = [];
+  for (const { tab, values } of serializedByTab) {
+    const grid = gridByTab[tab];
+    if (grid?.sheetId !== undefined && values.length > grid.rowCount) {
+      const nextRows = Math.max(values.length + 100, grid.rowCount);
+      rowResizeRequests.push({
+        updateSheetProperties: {
+          properties: {
+            sheetId: grid.sheetId,
+            gridProperties: { rowCount: nextRows },
+          },
+          fields: 'gridProperties.rowCount',
+        },
+      });
+      grid.rowCount = nextRows;
+    }
+  }
+  if (rowResizeRequests.length > 0) {
+    await sheetsFetch(accessToken, cleanId, ':batchUpdate', {
+      method: 'POST',
+      body: JSON.stringify({ requests: rowResizeRequests }),
+    });
+  }
 
-  // Trim only excess trailing rows left behind by deletions/shrinks
+  // Split RAW data tabs vs USER_ENTERED formula-bearing tabs so GOOGLEFINANCE formulas stay intact
+  const rawTabs = serializedByTab.filter((t) => !FORMULA_BEARING_TABS.has(t.tab));
+  const formulaTabs = serializedByTab.filter((t) => FORMULA_BEARING_TABS.has(t.tab));
+
+  if (rawTabs.length > 0) {
+    await sheetsFetch(accessToken, cleanId, '/values:batchUpdate', {
+      method: 'POST',
+      body: JSON.stringify({
+        valueInputOption: 'RAW',
+        data: rawTabs.map(({ tab, values }) => ({
+          range: `${quoteSheetTitle(tab)}!A1`,
+          values,
+        })),
+      }),
+    });
+  }
+
+  if (formulaTabs.length > 0) {
+    await sheetsFetch(accessToken, cleanId, '/values:batchUpdate', {
+      method: 'POST',
+      body: JSON.stringify({
+        valueInputOption: 'USER_ENTERED',
+        data: formulaTabs.map(({ tab, values }) => ({
+          range: `${quoteSheetTitle(tab)}!A1`,
+          values,
+        })),
+      }),
+    });
+  }
+
+  // Trim excess trailing rows left behind by deletions/shrinks, bounded strictly inside each tab's grid
   const trailingClearRanges: string[] = [];
   for (const { tab, values } of serializedByTab) {
     const prevCount = previousRowCountByTab.get(tab) || 0;
     const nextCount = values.length;
-    if (prevCount > nextCount) {
-      trailingClearRanges.push(`${tab}!A${nextCount + 1}:AZ${prevCount + 5}`);
+    const maxGridRows = gridByTab[tab]?.rowCount || prevCount;
+    const maxGridCols = gridByTab[tab]?.columnCount || headersByTab[tab]?.length || 26;
+    if (prevCount > nextCount && nextCount < maxGridRows) {
+      const endRow = Math.min(prevCount, maxGridRows);
+      const endCol = columnLetter(Math.max(1, maxGridCols));
+      trailingClearRanges.push(`${quoteSheetTitle(tab)}!A${nextCount + 1}:${endCol}${endRow}`);
     }
   }
   if (trailingClearRanges.length > 0) {
-    await sheetsFetch(accessToken, spreadsheetId, '/values:batchClear', {
+    await sheetsFetch(accessToken, cleanId, '/values:batchClear', {
       method: 'POST',
       body: JSON.stringify({ ranges: trailingClearRanges }),
     });
@@ -853,8 +2335,7 @@ export async function uploadBackupToGoogleDrive(
     }
   );
   if (!response.ok) {
-    const errText = await response.text().catch(() => '');
-    throw new Error(`Google Drive backup failed (HTTP ${response.status}): ${errText.slice(0, 160)}`);
+    throw await parseGoogleApiError(response, 'Google Drive backup failed');
   }
   return (await response.json()) as { id: string; name: string };
 }

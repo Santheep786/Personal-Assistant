@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { CheckCircle2 } from 'lucide-react';
 import type {
   LedgerSettings,
@@ -8,9 +8,12 @@ import type {
   TransactionType,
   UserRole,
 } from '../types/ledger';
+import { ownerDisplayName } from '../lib/defaults';
 import {
+  buildPayerOptions,
   categoriesFor,
   formatINR,
+  formatPaymentMetaNote,
   loanSchedule,
   paymentMethodsFor,
   todayISO,
@@ -24,7 +27,7 @@ interface AddTransactionProps {
   transactions: Transaction[];
   userEmail: string;
   userRole: UserRole;
-  onAddTransaction: (tx: Transaction) => void;
+  onAddTransaction: (tx: Transaction) => Promise<void> | void;
 }
 
 const TX_TYPES: TransactionType[] = ['Expense', 'Income', 'Investment', 'Loan Payment', 'Transfer'];
@@ -48,8 +51,27 @@ export function AddTransactionView({
   const [notes, setNotes] = useState<string>('');
   const [visibility, setVisibility] = useState<RecordVisibility>('Household');
   const [selectedLoanId, setSelectedLoanId] = useState<string>(loans[0]?.id || '');
+  const payerOptions = useMemo(() => buildPayerOptions(settings, userEmail), [settings, userEmail]);
+  const defaultPaidBy = useMemo(() => {
+    if (userRole !== 'owner' && userEmail) {
+      const clean = userEmail.trim().toLowerCase();
+      const member = (settings.familyMembers || []).find(
+        (m) => m.email?.trim().toLowerCase() === clean
+      );
+      return member?.name?.trim() || (userEmail.includes('@') ? userEmail.split('@')[0] : userEmail);
+    }
+    return payerOptions[0] || ownerDisplayName(settings);
+  }, [payerOptions, settings, userEmail, userRole]);
+
+  const [paidByChoice, setPaidByChoice] = useState<string>(defaultPaidBy);
+  const [customPaidBy, setCustomPaidBy] = useState<string>('');
+  const [fromWhom, setFromWhom] = useState<string>('Self / Primary Account');
   const [savedNotice, setSavedNotice] = useState<string>('');
   const [errorMsg, setErrorMsg] = useState<string>('');
+  const [saving, setSaving] = useState(false);
+
+  const resolvedPaidBy =
+    paidByChoice === '__custom__' ? customPaidBy.trim() : paidByChoice.trim() || defaultPaidBy;
 
   const handleTypeChange = (nextType: TransactionType) => {
     setType(nextType);
@@ -68,9 +90,10 @@ export function AddTransactionView({
     }
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg('');
+    setSavedNotice('');
     const numAmount = Number(amount);
     if (!Number.isFinite(numAmount) || numAmount <= 0) {
       setErrorMsg('Enter a valid amount greater than ₹0.');
@@ -78,6 +101,13 @@ export function AddTransactionView({
     }
 
     const activeLoan = type === 'Loan Payment' ? loans.find((l) => l.id === selectedLoanId) : undefined;
+    const finalPaidBy = resolvedPaidBy || defaultPaidBy;
+    const formattedNotes = formatPaymentMetaNote({
+      paidBy: finalPaidBy,
+      fromWhom: type === 'Loan Payment' ? fromWhom : undefined,
+      paymentMethod,
+      notes,
+    });
     const entry: Transaction = {
       id: uid(),
       date,
@@ -86,27 +116,35 @@ export function AddTransactionView({
       subcategory: activeLoan ? activeLoan.name : subcategory.trim(),
       paymentMethod,
       amount: numAmount,
-      notes: notes.trim(),
+      notes: formattedNotes,
       addedBy: userEmail || settings.ownerEmail,
       timestamp: new Date().toISOString(),
       approvalStatus: userRole === 'owner' ? 'approved' : 'pending',
       visibility: userRole === 'owner' ? visibility : 'Household',
       loanId: activeLoan?.id || '',
+      loanInstallmentDate: activeLoan ? date : undefined,
       status: 'active',
       version: 1,
       updatedAt: new Date().toISOString(),
     };
 
-    onAddTransaction(entry);
-    setAmount('');
-    setSubcategory('');
-    setNotes('');
-    setSavedNotice(
-      userRole === 'owner'
-        ? `Saved ${type} · ${category} (${formatINR(numAmount)})`
-        : `Submitted ${type} (${formatINR(numAmount)}) for owner approval`
-    );
-    window.setTimeout(() => setSavedNotice(''), 3500);
+    setSaving(true);
+    try {
+      await onAddTransaction(entry);
+      setAmount('');
+      setSubcategory('');
+      setNotes('');
+      setSavedNotice(
+        userRole === 'owner'
+          ? `Saved ${type} · ${category} (${formatINR(numAmount)}) to Google Sheets`
+          : `Submitted ${type} (${formatINR(numAmount)}) to Google Sheets for owner approval`
+      );
+      window.setTimeout(() => setSavedNotice(''), 3500);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to save transaction to Google Sheets.');
+    } finally {
+      setSaving(false);
+    }
   };
 
   return (
@@ -202,34 +240,86 @@ export function AddTransactionView({
             </label>
           </div>
 
-          {type === 'Loan Payment' && loans.length > 0 ? (
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div className="space-y-1.5">
+              <label className="block">
+                <span className="block text-xs font-semibold text-[#535E70] dark:text-[#A6B3C6] mb-1.5">
+                  {type === 'Income' ? 'By Whom (Received By)' : 'By Whom (Paid By)'}
+                </span>
+                <select
+                  value={paidByChoice}
+                  onChange={(e) => setPaidByChoice(e.target.value)}
+                  className="w-full px-3.5 py-2.5 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-sm text-[#192231] dark:text-[#EEF2F7] focus:outline-none focus:border-[#2F6647]"
+                >
+                  {payerOptions.map((p) => (
+                    <option key={p} value={p}>
+                      {p}
+                    </option>
+                  ))}
+                  <option value="__custom__">Other (Custom name)...</option>
+                </select>
+              </label>
+              {paidByChoice === '__custom__' && (
+                <input
+                  type="text"
+                  value={customPaidBy}
+                  onChange={(e) => setCustomPaidBy(e.target.value)}
+                  placeholder="Enter person name"
+                  className="w-full px-3.5 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-sm text-[#192231] dark:text-[#EEF2F7] focus:outline-none focus:border-[#2F6647]"
+                />
+              )}
+            </div>
+
+            {type === 'Loan Payment' && loans.length > 0 ? (
+              <label className="block">
+                <span className="block text-xs font-semibold text-[#535E70] dark:text-[#A6B3C6] mb-1.5">Loan Account</span>
+                <select
+                  value={selectedLoanId}
+                  onChange={(e) => {
+                    const id = e.target.value;
+                    setSelectedLoanId(id);
+                    const found = loans.find((l) => l.id === id);
+                    if (found) setSubcategory(found.name);
+                  }}
+                  className="w-full px-3.5 py-2.5 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-sm text-[#192231] dark:text-[#EEF2F7] focus:outline-none focus:border-[#2F6647]"
+                >
+                  {loans.map((l) => (
+                    <option key={l.id} value={l.id}>
+                      {l.name} ({l.lender})
+                    </option>
+                  ))}
+                </select>
+              </label>
+            ) : (
+              <label className="block">
+                <span className="block text-xs font-semibold text-[#535E70] dark:text-[#A6B3C6] mb-1.5">
+                  {type === 'Loan Payment' ? 'Loan / Lender Name' : 'Subcategory / Item'}
+                </span>
+                <input
+                  type="text"
+                  value={subcategory}
+                  onChange={(e) => setSubcategory(e.target.value)}
+                  placeholder={
+                    type === 'Loan Payment'
+                      ? 'e.g. Car Loan, Personal Loan'
+                      : 'e.g. Monthly groceries, Electricity bill'
+                  }
+                  className="w-full px-3.5 py-2.5 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-sm text-[#192231] dark:text-[#EEF2F7] focus:outline-none focus:border-[#2F6647]"
+                />
+              </label>
+            )}
+          </div>
+
+          {type === 'Loan Payment' && (
             <label className="block">
-              <span className="block text-xs font-semibold text-[#535E70] dark:text-[#A6B3C6] mb-1.5">Loan Account</span>
-              <select
-                value={selectedLoanId}
-                onChange={(e) => {
-                  const id = e.target.value;
-                  setSelectedLoanId(id);
-                  const found = loans.find((l) => l.id === id);
-                  if (found) setSubcategory(found.name);
-                }}
-                className="w-full px-3.5 py-2.5 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-sm text-[#192231] dark:text-[#EEF2F7] focus:outline-none focus:border-[#2F6647]"
-              >
-                {loans.map((l) => (
-                  <option key={l.id} value={l.id}>
-                    {l.name} ({l.lender})
-                  </option>
-                ))}
-              </select>
-            </label>
-          ) : (
-            <label className="block">
-              <span className="block text-xs font-semibold text-[#535E70] dark:text-[#A6B3C6] mb-1.5">Subcategory / Item</span>
+              <span className="block text-xs font-semibold text-[#535E70] dark:text-[#A6B3C6] mb-1.5">
+                From Whom (Source / Counterparty)
+              </span>
               <input
                 type="text"
-                value={subcategory}
-                onChange={(e) => setSubcategory(e.target.value)}
-                placeholder="e.g. Monthly groceries, Electricity bill"
+                value={fromWhom}
+                onChange={(e) => setFromWhom(e.target.value)}
+                placeholder="Source account or person"
                 className="w-full px-3.5 py-2.5 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-sm text-[#192231] dark:text-[#EEF2F7] focus:outline-none focus:border-[#2F6647]"
               />
             </label>
@@ -269,11 +359,11 @@ export function AddTransactionView({
           )}
 
           {errorMsg && (
-            <p className="text-xs font-medium text-[#B83B3B]">{errorMsg}</p>
+            <p className="text-xs font-medium text-[#B83B3B] dark:text-[#EA7373]">{errorMsg}</p>
           )}
 
           {savedNotice && (
-            <div className="flex items-center gap-2 text-xs font-semibold text-[#2F6647] bg-[#2F6647]/10 px-3.5 py-2.5 rounded-lg">
+            <div className="flex items-center gap-2 text-xs font-semibold text-[#2F6647] dark:text-[#57B67D] bg-[#2F6647]/10 dark:bg-[#142A21] px-3.5 py-2.5 rounded-lg">
               <CheckCircle2 className="w-4 h-4 shrink-0" />
               <span>{savedNotice}</span>
             </div>
@@ -282,9 +372,10 @@ export function AddTransactionView({
           <div className="pt-2">
             <button
               type="submit"
-              className="w-full sm:w-auto px-6 py-2.5 rounded-lg bg-[#2F6647] text-white text-sm font-semibold hover:bg-[#255239] transition-colors"
+              disabled={saving}
+              className="w-full sm:w-auto px-6 py-2.5 rounded-lg bg-[#2F6647] text-white text-sm font-semibold hover:bg-[#255239] transition-colors disabled:opacity-60"
             >
-              Save Transaction
+              {saving ? 'Saving to Google Sheets...' : 'Save Transaction'}
             </button>
           </div>
         </form>

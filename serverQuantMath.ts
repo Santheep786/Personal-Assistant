@@ -239,7 +239,7 @@ export function computeExpiryLevels(spot: number, iv: number, dte: number, suppo
     throw new Error('Positive spot, volatility, support, and resistance are required.');
   }
   const cdf = (level: number) => {
-    const z = (Math.log(level / spot) - 0.5 * sigma * sigma) / sigma;
+    const z = (Math.log(level / spot) + 0.5 * sigma * sigma) / sigma;
     return normalCdf(z);
   };
   return {
@@ -494,7 +494,7 @@ export function screenButterflies(
           if (structure === 'iron_fly' && (lower < anchorSupport || upper > anchorResistance)) continue;
 
           const sigma = iv * Math.sqrt(dte / 365);
-          const cdf = (lvl: number) => normalCdf((Math.log(lvl / spot) - 0.5 * sigma * sigma) / sigma);
+          const cdf = (lvl: number) => normalCdf((Math.log(lvl / spot) + 0.5 * sigma * sigma) / sigma);
           const probability = clamp(cdf(upper) - cdf(lower), 0, 1);
 
           const target =
@@ -721,13 +721,13 @@ export function runDeterministicBacktest(
     const allocatedRisk = (equity * riskPct) / 100;
     const qty = Math.max(1, Math.floor(allocatedRisk / riskPerShare));
 
+    const endLimit = Math.min(bars.length, startIndex + maxSessions);
     let entered = false;
     let entryDate = bars[startIndex]?.date || sig.date || '';
-    let exitPrice = bars[bars.length - 1].close;
-    let exitDate = bars[bars.length - 1].date;
-    let exitReason = 'END_OF_SERIES';
+    let exitPrice = bars[Math.max(0, endLimit - 1)].close;
+    let exitDate = bars[Math.max(0, endLimit - 1)].date;
+    let exitReason = endLimit < bars.length ? 'TIME_STOP' : 'END_OF_SERIES';
 
-    const endLimit = Math.min(bars.length, startIndex + maxSessions);
     for (let i = startIndex; i < endLimit; i++) {
       const bar = bars[i];
       if (!entered) {
@@ -746,6 +746,9 @@ export function runDeterministicBacktest(
             exitReason = 'TARGET_HIT';
             break;
           }
+          exitPrice = bar.close;
+          exitDate = bar.date;
+          exitReason = 'TIME_STOP';
         }
         continue;
       }

@@ -28,72 +28,38 @@ function openDatabase(): Promise<IDBDatabase> {
   });
 }
 
+// Offline snapshot fallback is intentionally disabled: all entries read from and write directly to Google Sheets.
 export async function loadCachedLedgerState(): Promise<LedgerState | null> {
-  try {
-    const db = await openDatabase();
-    return await new Promise((resolve, reject) => {
-      const tx = db.transaction(STATE_STORE, 'readonly');
-      const req = tx.objectStore(STATE_STORE).get('snapshot');
-      req.onsuccess = () => resolve((req.result as LedgerState | undefined) ?? null);
-      req.onerror = () => reject(req.error);
-    });
-  } catch {
-    return null;
-  }
+  return null;
 }
 
-export async function saveCachedLedgerState(state: LedgerState): Promise<void> {
+export async function saveCachedLedgerState(_state: LedgerState): Promise<void> {
+  // No-op: Google Sheets is the sole source of truth.
+}
+
+export async function clearOfflineCache(): Promise<void> {
   try {
     const db = await openDatabase();
     await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STATE_STORE, 'readwrite');
-      tx.objectStore(STATE_STORE).put(state, 'snapshot');
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-    });
-  } catch {
-    // Graceful no-op if storage quota or private mode blocks IndexedDB
-  }
-}
-
-export async function enqueueOfflineMutation(mutation: OfflineSyncMutation): Promise<void> {
-  try {
-    const db = await openDatabase();
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(QUEUE_STORE, 'readwrite');
-      tx.objectStore(QUEUE_STORE).put(mutation);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-    });
-  } catch {
-    // Graceful no-op
-  }
-}
-
-export async function getOfflineMutationCount(): Promise<number> {
-  try {
-    const db = await openDatabase();
-    return await new Promise((resolve, reject) => {
-      const tx = db.transaction(QUEUE_STORE, 'readonly');
-      const req = tx.objectStore(QUEUE_STORE).count();
-      req.onsuccess = () => resolve(Number(req.result) || 0);
-      req.onerror = () => reject(req.error);
-    });
-  } catch {
-    return 0;
-  }
-}
-
-export async function clearOfflineMutationQueue(): Promise<void> {
-  try {
-    const db = await openDatabase();
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(QUEUE_STORE, 'readwrite');
+      const tx = db.transaction([STATE_STORE, QUEUE_STORE], 'readwrite');
+      tx.objectStore(STATE_STORE).clear();
       tx.objectStore(QUEUE_STORE).clear();
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
   } catch {
-    // Graceful no-op
+    // Graceful no-op if IndexedDB is blocked
   }
+}
+
+export async function enqueueOfflineMutation(_mutation: OfflineSyncMutation): Promise<void> {
+  // No-op: writes are never queued locally; direct Google Sheets persistence is required.
+}
+
+export async function getOfflineMutationCount(): Promise<number> {
+  return 0;
+}
+
+export async function clearOfflineMutationQueue(): Promise<void> {
+  await clearOfflineCache();
 }

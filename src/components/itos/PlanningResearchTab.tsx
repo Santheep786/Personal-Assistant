@@ -17,72 +17,76 @@ const REFERENCE_ETFS = [
 
 export function PlanningResearchTab({ stockData }: { stockData: StockDataRow[] }) {
   // 1. Portfolio Allocation Engine
-  const [allocCapital, setAllocCapital] = useState('1000000');
+  const [allocCapital, setAllocCapital] = useState('');
   const [allocRisk, setAllocRisk] = useState('Moderate');
   const [allocHorizon, setAllocHorizon] = useState('5+ Years');
-  const [allocGoal, setAllocGoal] = useState('Wealth Compounding');
+  const [allocGoal, setAllocGoal] = useState('');
   const [allocOut, setAllocOut] = useState('');
   const [allocLoading, setAllocLoading] = useState(false);
 
   // 2. SIP Optimizer & Goal Planner
-  const [sipMonthly, setSipMonthly] = useState('15000');
-  const [sipReturn, setSipReturn] = useState('12');
-  const [sipStepUp, setSipStepUp] = useState('10');
-  const [sipYears, setSipYears] = useState('12');
-  const [sipTarget, setSipTarget] = useState('7500000');
+  const [sipMonthly, setSipMonthly] = useState('');
+  const [sipReturn, setSipReturn] = useState('');
+  const [sipStepUp, setSipStepUp] = useState('');
+  const [sipYears, setSipYears] = useState('');
+  const [sipTarget, setSipTarget] = useState('');
 
   // 3. Risk & Position Sizing Calculator
-  const [acctCapital, setAcctCapital] = useState('500000');
-  const [riskPct, setRiskPct] = useState('1');
-  const [entryPrice, setEntryPrice] = useState('1890');
-  const [stopPrice, setStopPrice] = useState('1810');
-  const [winRate, setWinRate] = useState('50');
+  const [acctCapital, setAcctCapital] = useState('');
+  const [riskPct, setRiskPct] = useState('');
+  const [entryPrice, setEntryPrice] = useState('');
+  const [stopPrice, setStopPrice] = useState('');
+  const [winRate, setWinRate] = useState('');
 
   // 4. SMC Structure Analysis
-  const [smcSymbol, setSmcSymbol] = useState(stockData[0]?.symbol || 'INFY');
+  const [smcSymbol, setSmcSymbol] = useState(stockData[0]?.symbol || '');
   const [smcOut, setSmcOut] = useState('');
   const [smcLoading, setSmcLoading] = useState(false);
 
-  // Compute deterministic SIP table year-by-year
-  const yearsCount = Math.max(1, Math.min(40, Number(sipYears) || 10));
-  const annualR = (Number(sipReturn) || 12) / 100;
+  // Compute deterministic SIP table year-by-year only when user enters values
+  const yearsCount = Math.max(0, Math.min(40, Number(sipYears) || 0));
+  const annualR = Math.max(-0.99, (Number(sipReturn) || 0) / 100);
   const monthlyR = annualR / 12;
-  const stepUpRate = (Number(sipStepUp) || 0) / 100;
+  const stepUpRate = Math.max(-0.99, (Number(sipStepUp) || 0) / 100);
   let sipInvested = 0;
   let sipCorpus = 0;
   let currMonthly = Math.max(0, Number(sipMonthly) || 0);
   const sipYearlyRows: Array<{ year: number; monthly: number; invested: number; corpus: number; gain: number }> = [];
-  for (let yr = 1; yr <= yearsCount; yr++) {
-    for (let m = 0; m < 12; m++) {
-      sipInvested += currMonthly;
-      sipCorpus = (sipCorpus + currMonthly) * (1 + monthlyR);
+  if (currMonthly > 0 && yearsCount > 0) {
+    for (let yr = 1; yr <= yearsCount; yr++) {
+      for (let m = 0; m < 12; m++) {
+        sipInvested += currMonthly;
+        sipCorpus = (sipCorpus + currMonthly) * (1 + monthlyR);
+      }
+      sipYearlyRows.push({
+        year: yr,
+        monthly: Math.round(currMonthly),
+        invested: Math.round(sipInvested),
+        corpus: Math.round(sipCorpus),
+        gain: Math.round(sipCorpus - sipInvested),
+      });
+      currMonthly = currMonthly * (1 + stepUpRate);
     }
-    sipYearlyRows.push({
-      year: yr,
-      monthly: Math.round(currMonthly),
-      invested: Math.round(sipInvested),
-      corpus: Math.round(sipCorpus),
-      gain: Math.round(sipCorpus - sipInvested),
-    });
-    currMonthly = currMonthly * (1 + stepUpRate);
   }
   const targetNum = Number(sipTarget) || 0;
   const goalDiff = sipCorpus - targetNum;
 
   // Compute deterministic Position Sizing
   const capNum = Math.max(0, Number(acctCapital) || 0);
-  const rPct = Math.max(0.1, Number(riskPct) || 1);
+  const rPct = Math.max(0, Number(riskPct) || 0);
   const riskAmt = capNum * (rPct / 100);
   const ent = Number(entryPrice) || 0;
   const stp = Number(stopPrice) || 0;
-  const riskPerShare = Math.abs(ent - stp);
+  const riskPerShare = ent > 0 && stp > 0 ? Math.abs(ent - stp) : 0;
   const posShares = riskPerShare > 0 ? Math.floor(riskAmt / riskPerShare) : 0;
   const posValue = posShares * ent;
+  const hasTargets = ent > 0 && stp > 0 && ent !== stp;
   const target1R = ent > stp ? ent + riskPerShare : ent - riskPerShare;
   const target2R = ent > stp ? ent + 2 * riskPerShare : ent - 2 * riskPerShare;
   const target3R = ent > stp ? ent + 3 * riskPerShare : ent - 3 * riskPerShare;
-  const wr = Math.max(0.05, Math.min(0.95, (Number(winRate) || 50) / 100));
-  const kellyPct = Math.max(0, (wr - (1 - wr) / 2) * 100);
+  const wrRaw = Number(winRate) || 0;
+  const wr = wrRaw > 0 ? Math.max(0.05, Math.min(0.95, wrRaw / 100)) : 0;
+  const kellyPct = wr > 0 ? Math.max(0, (wr - (1 - wr) / 2) * 100) : 0;
 
   return (
     <div className="space-y-6">
@@ -92,12 +96,12 @@ export function PlanningResearchTab({ stockData }: { stockData: StockDataRow[] }
           <SectionHeading
             title="Portfolio Allocation Engine"
             subtitle="Suggests strategic Equity / Index / Debt / Gold split via Gemini AI"
-            action={<Compass className="w-4 h-4 text-[#2F6647]" />}
+            action={<Compass className="w-4 h-4 text-[#2F6647] dark:text-[#57B67D]" />}
           />
           <div className="grid grid-cols-2 gap-3 text-xs mb-3">
             <label>
               <span className="font-semibold text-[#535E70] dark:text-[#A6B3C6] block mb-1">Capital (INR)</span>
-              <input type="number" value={allocCapital} onChange={(e) => setAllocCapital(e.target.value)} className="w-full px-3 py-1.5 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num" />
+              <input type="number" value={allocCapital} onChange={(e) => setAllocCapital(e.target.value)} placeholder="e.g. 1000000" className="w-full px-3 py-1.5 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num" />
             </label>
             <label>
               <span className="font-semibold text-[#535E70] dark:text-[#A6B3C6] block mb-1">Risk Appetite</span>
@@ -119,12 +123,12 @@ export function PlanningResearchTab({ stockData }: { stockData: StockDataRow[] }
             </label>
             <label>
               <span className="font-semibold text-[#535E70] dark:text-[#A6B3C6] block mb-1">Primary Goal</span>
-              <input value={allocGoal} onChange={(e) => setAllocGoal(e.target.value)} className="w-full px-3 py-1.5 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538]" />
+              <input value={allocGoal} onChange={(e) => setAllocGoal(e.target.value)} placeholder="e.g. Wealth Compounding" className="w-full px-3 py-1.5 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538]" />
             </label>
           </div>
           <button
             type="button"
-            disabled={allocLoading}
+            disabled={allocLoading || !Number(allocCapital)}
             onClick={async () => {
               setAllocLoading(true);
               try {
@@ -133,7 +137,7 @@ export function PlanningResearchTab({ stockData }: { stockData: StockDataRow[] }
                   headers: { 'Content-Type': 'application/json' },
                   body: JSON.stringify({
                     system: 'You are an Indian asset allocation planner. Provide clear INR allocations across Large-Cap Index ETFs, Mid/Flexi Equity, Gold Hedge, and Debt/Liquid buffers. Educational research only.',
-                    prompt: `Capital: ₹${allocCapital}, Risk: ${allocRisk}, Horizon: ${allocHorizon}, Goal: ${allocGoal}. Produce a concise % + INR table and rebalancing rule.`,
+                    prompt: `Capital: ₹${allocCapital}, Risk: ${allocRisk}, Horizon: ${allocHorizon}, Goal: ${allocGoal || 'Long-term wealth compounding'}. Produce a concise % + INR table and rebalancing rule.`,
                   }),
                 });
                 const json = (await res.json()) as { text?: string; error?: string };
@@ -158,39 +162,39 @@ export function PlanningResearchTab({ stockData }: { stockData: StockDataRow[] }
           <SectionHeading
             title="Risk Dashboard & Position Sizing Calculator"
             subtitle="Deterministic R-multiple sizing (Shares = Risk Amount / |Entry - Stop|)"
-            action={<ShieldCheck className="w-4 h-4 text-[#2F6647]" />}
+            action={<ShieldCheck className="w-4 h-4 text-[#2F6647] dark:text-[#57B67D]" />}
           />
           <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 text-xs mb-4">
             <label>
               <span className="font-semibold text-[#535E70] dark:text-[#A6B3C6] block mb-1">Account Capital</span>
-              <input type="number" value={acctCapital} onChange={(e) => setAcctCapital(e.target.value)} className="w-full px-3 py-1.5 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num" />
+              <input type="number" value={acctCapital} onChange={(e) => setAcctCapital(e.target.value)} placeholder="e.g. 500000" className="w-full px-3 py-1.5 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num" />
             </label>
             <label>
               <span className="font-semibold text-[#535E70] dark:text-[#A6B3C6] block mb-1">Risk / Trade (%)</span>
-              <input type="number" step="0.25" value={riskPct} onChange={(e) => setRiskPct(e.target.value)} className="w-full px-3 py-1.5 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num" />
+              <input type="number" step="0.25" value={riskPct} onChange={(e) => setRiskPct(e.target.value)} placeholder="e.g. 1" className="w-full px-3 py-1.5 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num" />
             </label>
             <label>
               <span className="font-semibold text-[#535E70] dark:text-[#A6B3C6] block mb-1">Hist. Win Rate %</span>
-              <input type="number" min="10" max="90" value={winRate} onChange={(e) => setWinRate(e.target.value)} className="w-full px-3 py-1.5 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num" />
+              <input type="number" min="10" max="90" value={winRate} onChange={(e) => setWinRate(e.target.value)} placeholder="e.g. 50" className="w-full px-3 py-1.5 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num" />
             </label>
             <label>
               <span className="font-semibold text-[#535E70] dark:text-[#A6B3C6] block mb-1">Entry Price</span>
-              <input type="number" step="0.5" value={entryPrice} onChange={(e) => setEntryPrice(e.target.value)} className="w-full px-3 py-1.5 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num" />
+              <input type="number" step="0.5" value={entryPrice} onChange={(e) => setEntryPrice(e.target.value)} placeholder="Entry" className="w-full px-3 py-1.5 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num" />
             </label>
             <label>
               <span className="font-semibold text-[#535E70] dark:text-[#A6B3C6] block mb-1">Stop Loss</span>
-              <input type="number" step="0.5" value={stopPrice} onChange={(e) => setStopPrice(e.target.value)} className="w-full px-3 py-1.5 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num" />
+              <input type="number" step="0.5" value={stopPrice} onChange={(e) => setStopPrice(e.target.value)} placeholder="Stop" className="w-full px-3 py-1.5 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num" />
             </label>
             <div className="p-2 rounded-lg bg-[#FAF8F3] dark:bg-[#1A2538] border border-[#E4DDD0] dark:border-[#27354A]">
-              <span className="text-[#535E70] dark:text-[#A6B3C6] block">Half-Kelly Max</span>
-              <strong className="font-mono-num text-[#2F6647]">{(kellyPct / 2).toFixed(1)}% cap</strong>
+              <span className="text-[#535E70] dark:text-[#A6B3C6] block">Half-Kelly (2R)</span>
+              <strong className="font-mono-num text-[#2F6647] dark:text-[#57B67D]">{wr > 0 ? `${(kellyPct / 2).toFixed(1)}% cap` : '—'}</strong>
             </div>
           </div>
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 p-3 rounded-lg bg-[#FAF8F3] dark:bg-[#1A2538] border border-[#E4DDD0] dark:border-[#27354A] text-xs font-mono-num">
-            <div><span className="text-[#535E70] block font-sans">Max Risk</span><strong>{formatINR(riskAmt)}</strong></div>
-            <div><span className="text-[#535E70] block font-sans">Shares to Size</span><strong className="text-[#2F6647]">{posShares} qty</strong></div>
-            <div><span className="text-[#535E70] block font-sans">Position Value</span><strong>{formatINRShort(posValue)}</strong></div>
-            <div><span className="text-[#535E70] block font-sans">1R / 2R / 3R</span><strong>{target1R.toFixed(0)} / {target2R.toFixed(0)} / {target3R.toFixed(0)}</strong></div>
+            <div><span className="text-[#535E70] dark:text-[#A6B3C6] block font-sans">Max Risk</span><strong>{formatINR(riskAmt)}</strong></div>
+            <div><span className="text-[#535E70] dark:text-[#A6B3C6] block font-sans">Shares to Size</span><strong className="text-[#2F6647] dark:text-[#57B67D]">{posShares} qty</strong></div>
+            <div><span className="text-[#535E70] dark:text-[#A6B3C6] block font-sans">Position Value</span><strong>{formatINRShort(posValue)}</strong></div>
+            <div><span className="text-[#535E70] dark:text-[#A6B3C6] block font-sans">1R / 2R / 3R</span><strong>{hasTargets ? `${target1R.toFixed(0)} / ${target2R.toFixed(0)} / ${target3R.toFixed(0)}` : '—'}</strong></div>
           </div>
         </Panel>
       </div>
@@ -199,56 +203,66 @@ export function PlanningResearchTab({ stockData }: { stockData: StockDataRow[] }
       <Panel>
         <SectionHeading
           title="SIP Optimizer & Goal Step-Up Planner"
-          subtitle={`Projected Final Corpus: ${formatINRShort(sipCorpus)} (${goalDiff >= 0 ? `Surplus +${formatINRShort(goalDiff)}` : `Shortfall ${formatINRShort(Math.abs(goalDiff))}`})`}
-          action={<Calculator className="w-4 h-4 text-[#2F6647]" />}
+          subtitle={
+            sipYearlyRows.length > 0
+              ? `Projected Final Corpus: ${formatINRShort(sipCorpus)}${targetNum > 0 ? ` (${goalDiff >= 0 ? `Surplus +${formatINRShort(goalDiff)}` : `Shortfall ${formatINRShort(Math.abs(goalDiff))}`})` : ''}`
+              : 'Enter monthly SIP amount, expected return %, and tenure to project your corpus'
+          }
+          action={<Calculator className="w-4 h-4 text-[#2F6647] dark:text-[#57B67D]" />}
         />
         <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 text-xs mb-4">
           <label>
             <span className="font-semibold text-[#535E70] dark:text-[#A6B3C6] block mb-1">Monthly SIP (INR)</span>
-            <input type="number" step="500" value={sipMonthly} onChange={(e) => setSipMonthly(e.target.value)} className="w-full px-3 py-1.5 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num" />
+            <input type="number" step="500" value={sipMonthly} onChange={(e) => setSipMonthly(e.target.value)} placeholder="e.g. 15000" className="w-full px-3 py-1.5 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num" />
           </label>
           <label>
             <span className="font-semibold text-[#535E70] dark:text-[#A6B3C6] block mb-1">Exp. Return % p.a.</span>
-            <input type="number" step="0.5" value={sipReturn} onChange={(e) => setSipReturn(e.target.value)} className="w-full px-3 py-1.5 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num" />
+            <input type="number" step="0.5" value={sipReturn} onChange={(e) => setSipReturn(e.target.value)} placeholder="e.g. 12" className="w-full px-3 py-1.5 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num" />
           </label>
           <label>
             <span className="font-semibold text-[#535E70] dark:text-[#A6B3C6] block mb-1">Annual Step-Up %</span>
-            <input type="number" step="1" value={sipStepUp} onChange={(e) => setSipStepUp(e.target.value)} className="w-full px-3 py-1.5 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num" />
+            <input type="number" step="1" value={sipStepUp} onChange={(e) => setSipStepUp(e.target.value)} placeholder="0" className="w-full px-3 py-1.5 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num" />
           </label>
           <label>
             <span className="font-semibold text-[#535E70] dark:text-[#A6B3C6] block mb-1">Tenure (Years)</span>
-            <input type="number" min="1" max="40" value={sipYears} onChange={(e) => setSipYears(e.target.value)} className="w-full px-3 py-1.5 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num" />
+            <input type="number" min="1" max="40" value={sipYears} onChange={(e) => setSipYears(e.target.value)} placeholder="e.g. 12" className="w-full px-3 py-1.5 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num" />
           </label>
           <label>
             <span className="font-semibold text-[#535E70] dark:text-[#A6B3C6] block mb-1">Target Goal (INR)</span>
-            <input type="number" step="50000" value={sipTarget} onChange={(e) => setSipTarget(e.target.value)} className="w-full px-3 py-1.5 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num" />
+            <input type="number" step="50000" value={sipTarget} onChange={(e) => setSipTarget(e.target.value)} placeholder="Optional" className="w-full px-3 py-1.5 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num" />
           </label>
         </div>
 
-        <div className="overflow-x-auto max-h-64">
-          <table className="w-full text-left border-collapse text-xs">
-            <thead>
-              <tr className="border-b border-[#E4DDD0] dark:border-[#27354A] text-[#535E70] dark:text-[#A6B3C6]">
-                <th className="py-1.5 pr-3">Year</th>
-                <th className="py-1.5 pr-3 text-right">Monthly SIP</th>
-                <th className="py-1.5 pr-3 text-right">Total Invested</th>
-                <th className="py-1.5 pr-3 text-right">Est. Wealth Gain</th>
-                <th className="py-1.5 text-right">Projected Corpus</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[#EFE9DC] dark:divide-[#27354A] font-mono-num">
-              {sipYearlyRows.map((row) => (
-                <tr key={row.year}>
-                  <td className="py-1.5 pr-3 font-semibold">Yr {row.year}</td>
-                  <td className="py-1.5 pr-3 text-right">{formatINR(row.monthly)}</td>
-                  <td className="py-1.5 pr-3 text-right">{formatINR(row.invested)}</td>
-                  <td className="py-1.5 pr-3 text-right text-[#2F6647]">{formatINR(row.gain)}</td>
-                  <td className="py-1.5 text-right font-semibold">{formatINR(row.corpus)}</td>
+        {sipYearlyRows.length === 0 ? (
+          <p className="text-xs text-[#535E70] dark:text-[#A6B3C6] py-3">
+            Enter a monthly SIP amount and tenure above to generate the projection table.
+          </p>
+        ) : (
+          <div className="overflow-x-auto max-h-64">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr className="border-b border-[#E4DDD0] dark:border-[#27354A] text-[#535E70] dark:text-[#A6B3C6]">
+                  <th className="py-1.5 pr-3">Year</th>
+                  <th className="py-1.5 pr-3 text-right">Monthly SIP</th>
+                  <th className="py-1.5 pr-3 text-right">Total Invested</th>
+                  <th className="py-1.5 pr-3 text-right">Est. Wealth Gain</th>
+                  <th className="py-1.5 text-right">Projected Corpus</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+              </thead>
+              <tbody className="divide-y divide-[#EFE9DC] dark:divide-[#27354A] font-mono-num">
+                {sipYearlyRows.map((row) => (
+                  <tr key={row.year}>
+                    <td className="py-1.5 pr-3 font-semibold">Yr {row.year}</td>
+                    <td className="py-1.5 pr-3 text-right">{formatINR(row.monthly)}</td>
+                    <td className="py-1.5 pr-3 text-right">{formatINR(row.invested)}</td>
+                    <td className="py-1.5 pr-3 text-right text-[#2F6647] dark:text-[#57B67D]">{formatINR(row.gain)}</td>
+                    <td className="py-1.5 text-right font-semibold">{formatINR(row.corpus)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
       </Panel>
 
       {/* ETF Research Matrix & SMC Analysis */}
@@ -285,18 +299,18 @@ export function PlanningResearchTab({ stockData }: { stockData: StockDataRow[] }
           <SectionHeading
             title="SMC Structure Analysis"
             subtitle="Order blocks, BOS/CHOCH & liquidity sweep checklist"
-            action={<Layers className="w-4 h-4 text-[#2F6647]" />}
+            action={<Layers className="w-4 h-4 text-[#2F6647] dark:text-[#57B67D]" />}
           />
           <div className="flex gap-2 mb-3">
             <input
               value={smcSymbol}
               onChange={(e) => setSmcSymbol(e.target.value.toUpperCase())}
-              placeholder="Symbol (e.g. INFY)"
+              placeholder="Enter symbol"
               className="flex-1 px-3 py-1.5 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num text-xs uppercase"
             />
             <button
               type="button"
-              disabled={smcLoading}
+              disabled={smcLoading || !smcSymbol.trim()}
               onClick={async () => {
                 setSmcLoading(true);
                 const snap = stockData.find((s) => s.symbol.toUpperCase() === smcSymbol.trim().toUpperCase()) || null;

@@ -156,7 +156,7 @@ export function ConfirmModal({
       <div className="w-full max-w-md bg-white dark:bg-[#131C2B] border border-[#E4DDD0] dark:border-[#27354A] rounded-xl p-5 shadow-lg">
         <div className="flex items-start justify-between gap-3">
           <div className="flex items-center gap-2.5">
-            {destructive && <AlertTriangle className="w-5 h-5 text-[#B83B3B] shrink-0" />}
+            {destructive && <AlertTriangle className="w-5 h-5 text-[#B83B3B] dark:text-[#EA7373] shrink-0" />}
             <h3 id="confirm-modal-title" className="font-display text-lg font-semibold text-[#192231] dark:text-[#EEF2F7]">
               {title}
             </h3>

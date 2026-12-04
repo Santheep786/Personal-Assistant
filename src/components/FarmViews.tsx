@@ -13,7 +13,9 @@ import {
   extractAnimalRegister,
   fmtDateHuman,
   formatINR,
+  isCalcTransaction,
   isFarmTransaction,
+  localDateISO,
   todayISO,
   uid,
 } from '../lib/ledgerMath';
@@ -33,9 +35,9 @@ export function FarmView({
   milkUsers: MilkUser[];
   userEmail: string;
   userRole?: UserRole;
-  onAddTransaction: (tx: Transaction) => void;
-  onSaveMilkUsers: (next: MilkUser[]) => void;
-  onQueueApproval?: (action: string, targetId: string, payload: unknown) => void;
+  onAddTransaction: (tx: Transaction) => Promise<void> | void;
+  onSaveMilkUsers: (next: MilkUser[]) => Promise<void> | void;
+  onQueueApproval?: (action: string, targetId: string, payload: unknown) => Promise<void> | void;
 }) {
   const [entryMode, setEntryMode] = useState<'milk' | 'income' | 'expense' | 'animal'>('milk');
   const [amount, setAmount] = useState('');
@@ -43,85 +45,99 @@ export function FarmView({
   const [notes, setNotes] = useState('');
   const [animalType, setAnimalType] = useState<'Cow' | 'Goat' | 'Hen'>('Cow');
   const [animalId, setAnimalId] = useState('');
-  const [batchName, setBatchName] = useState('Shed A');
+  const [batchName, setBatchName] = useState('');
   const [breed, setBreed] = useState('');
+  const [farmErr, setFarmErr] = useState('');
 
   const [muName, setMuName] = useState('');
-  const [muAnimalId, setMuAnimalId] = useState('COW-01');
-  const [muUsage, setMuUsage] = useState('Daily Home Use (2L)');
+  const [muAnimalId, setMuAnimalId] = useState('');
+  const [muUsage, setMuUsage] = useState('');
+  const [milkErr, setMilkErr] = useState('');
   const [deleteMilkTarget, setDeleteMilkTarget] = useState<MilkUser | null>(null);
 
   const farmTx = transactions.filter(isFarmTransaction).sort((a, b) => b.date.localeCompare(a.date));
-  const totalIn = farmTx.filter((t) => t.type === 'Income').reduce((s, t) => s + t.amount, 0);
-  const totalOut = farmTx.filter((t) => t.type === 'Expense').reduce((s, t) => s + t.amount, 0);
+  const calcFarmTx = farmTx.filter(isCalcTransaction);
+  const totalIn = calcFarmTx.filter((t) => t.type === 'Income').reduce((s, t) => s + (Number(t.amount) || 0), 0);
+  const totalOut = calcFarmTx.filter((t) => t.type === 'Expense').reduce((s, t) => s + (Number(t.amount) || 0), 0);
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    setFarmErr('');
     const num = Number(amount);
-    if (!Number.isFinite(num) || num <= 0) return;
-
-    if (entryMode === 'animal') {
-      const code = animalId.trim() || `${animalType.toUpperCase()}-${String(Date.now()).slice(-3)}`;
-      onAddTransaction({
-        id: uid(),
-        date,
-        type: 'Investment',
-        category: `Livestock - ${animalType}`,
-        subcategory: `Animal Register | Breed: ${breed.trim() || 'Local'} | Gender: Female | Purpose: ${
-          animalType === 'Cow' ? 'Milk' : animalType === 'Hen' ? 'Eggs' : 'Breeding'
-        } | Status: Active`,
-        paymentMethod: 'Cash',
-        amount: num,
-        notes: `[Farm Entry: ${animalType} | Batch: ${batchName.trim() || 'Main'} | Animal ID: ${code}] ${notes.trim()}`.trim(),
-        addedBy: userEmail,
-        timestamp: new Date().toISOString(),
-        approvalStatus: 'approved',
-        visibility: 'Household',
-        status: 'active',
-        version: 1,
-        updatedAt: new Date().toISOString(),
-      });
-    } else {
-      onAddTransaction({
-        id: uid(),
-        date,
-        type: entryMode === 'expense' ? 'Expense' : 'Income',
-        category: entryMode === 'milk' ? 'Cow Milk Sale' : entryMode === 'income' ? 'Farm Income' : 'Farm Expense',
-        subcategory: entryMode === 'milk' ? 'Dairy yield settlement' : 'Farm operation',
-        paymentMethod: 'Cash',
-        amount: num,
-        notes: notes.trim(),
-        addedBy: userEmail,
-        timestamp: new Date().toISOString(),
-        approvalStatus: 'approved',
-        visibility: 'Household',
-        status: 'active',
-        version: 1,
-        updatedAt: new Date().toISOString(),
-      });
+    if (!Number.isFinite(num) || num <= 0) {
+      setFarmErr('Enter a valid amount greater than ₹0.');
+      return;
     }
-    setAmount('');
-    setNotes('');
-    setAnimalId('');
+
+    const approvalStatus = userRole === 'owner' ? 'approved' : 'pending';
+    try {
+      if (entryMode === 'animal') {
+        const code = animalId.trim() || `${animalType.toUpperCase()}-${String(Date.now()).slice(-3)}`;
+        await onAddTransaction({
+          id: uid(),
+          date,
+          type: 'Investment',
+          category: `Livestock - ${animalType}`,
+          subcategory: `Animal Register | Breed: ${breed.trim() || 'Local'} | Gender: Female | Purpose: ${
+            animalType === 'Cow' ? 'Milk' : animalType === 'Hen' ? 'Eggs' : 'Breeding'
+          } | Status: Active`,
+          paymentMethod: 'Cash',
+          amount: num,
+          notes: `[Farm Entry: ${animalType} | Batch: ${batchName.trim() || 'Main'} | Animal ID: ${code}] ${notes.trim()}`.trim(),
+          addedBy: userEmail,
+          timestamp: new Date().toISOString(),
+          approvalStatus,
+          visibility: 'Household',
+          status: 'active',
+          version: 1,
+          updatedAt: new Date().toISOString(),
+        });
+      } else {
+        await onAddTransaction({
+          id: uid(),
+          date,
+          type: entryMode === 'expense' ? 'Expense' : 'Income',
+          category: entryMode === 'milk' ? 'Cow Milk Sale' : entryMode === 'income' ? 'Farm Income' : 'Farm Expense',
+          subcategory: entryMode === 'milk' ? 'Dairy yield settlement' : 'Farm operation',
+          paymentMethod: 'Cash',
+          amount: num,
+          notes: notes.trim(),
+          addedBy: userEmail,
+          timestamp: new Date().toISOString(),
+          approvalStatus,
+          visibility: 'Household',
+          status: 'active',
+          version: 1,
+          updatedAt: new Date().toISOString(),
+        });
+      }
+      setAmount('');
+      setNotes('');
+      setAnimalId('');
+      setBatchName('');
+      setBreed('');
+    } catch (err) {
+      setFarmErr(err instanceof Error ? err.message : 'Failed to save farm entry to Google Sheets.');
+    }
   };
 
   return (
     <div className="space-y-6">
       <header>
-        <p className="text-xs font-medium text-[#535E70]">Dairy, Feed, Livestock & Operations</p>
-        <h1 className="font-display text-3xl font-semibold text-[#192231] mt-1">Farm Operations</h1>
+        <p className="text-xs font-medium text-[#535E70] dark:text-[#A6B3C6]">Dairy, Feed, Livestock &amp; Operations</p>
+        <h1 className="font-display text-3xl font-semibold text-[#192231] dark:text-[#EEF2F7] mt-1">Farm Operations</h1>
       </header>
 
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-        <MetricTile label="Farm Income" value={formatINR(totalIn)} tone="positive" />
-        <MetricTile label="Farm Expense" value={formatINR(totalOut)} tone="negative" />
-        <MetricTile label="Farm Net Cash" value={formatINR(totalIn - totalOut)} tone={totalIn >= totalOut ? 'positive' : 'negative'} />
+        <MetricTile label="Farm Income (All-time)" value={formatINR(totalIn)} tone="positive" />
+        <MetricTile label="Farm Expense (All-time)" value={formatINR(totalOut)} tone="negative" />
+        <MetricTile label="Farm Net Cash (All-time)" value={formatINR(totalIn - totalOut)} tone={totalIn >= totalOut ? 'positive' : 'negative'} />
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         <Panel className="lg:col-span-2">
-          <SectionHeading title="Log Farm Activity" action={<Sprout className="w-4 h-4 text-[#2F6647]" />} />
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 p-1 bg-[#F3EEE3] rounded-lg mb-4">
+          <SectionHeading title="Log Farm Activity" action={<Sprout className="w-4 h-4 text-[#2F6647] dark:text-[#57B67D]" />} />
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 p-1 bg-[#F3EEE3] dark:bg-[#1A2538] rounded-lg mb-4">
             {[
               ['milk', 'Milk Sale'],
               ['income', 'Farm Income'],
@@ -133,7 +149,9 @@ export function FarmView({
                 type="button"
                 onClick={() => setEntryMode(k as typeof entryMode)}
                 className={`py-2 px-3 rounded-md text-xs font-semibold transition-colors ${
-                  entryMode === k ? 'bg-white text-[#192231] shadow-xs' : 'text-[#535E70]'
+                  entryMode === k
+                    ? 'bg-white dark:bg-[#131C2B] text-[#192231] dark:text-[#EEF2F7] shadow-xs'
+                    : 'text-[#535E70] dark:text-[#A6B3C6] hover:text-[#192231] dark:hover:text-[#EEF2F7]'
                 }`}
               >
                 {label}
@@ -150,13 +168,13 @@ export function FarmView({
                 value={amount}
                 onChange={(e) => setAmount(e.target.value)}
                 placeholder="Amount (INR)"
-                className="px-3.5 py-2.5 rounded-lg border border-[#E4DDD0] bg-[#FAF8F3] font-mono-num text-sm"
+                className="px-3.5 py-2.5 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-[#192231] dark:text-[#EEF2F7] placeholder:text-[#535E70]/70 dark:placeholder:text-[#A6B3C6]/70 font-mono-num text-sm"
               />
               <input
                 type="date"
                 value={date}
                 onChange={(e) => setDate(e.target.value)}
-                className="px-3.5 py-2.5 rounded-lg border border-[#E4DDD0] bg-[#FAF8F3] font-mono-num text-sm"
+                className="px-3.5 py-2.5 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-[#192231] dark:text-[#EEF2F7] font-mono-num text-sm"
               />
             </div>
 
@@ -165,15 +183,15 @@ export function FarmView({
                 <select
                   value={animalType}
                   onChange={(e) => setAnimalType(e.target.value as 'Cow' | 'Goat' | 'Hen')}
-                  className="px-3 py-2 rounded-lg border border-[#E4DDD0] bg-[#FAF8F3] text-xs"
+                  className="px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-[#192231] dark:text-[#EEF2F7] text-xs"
                 >
                   <option value="Cow">Cow</option>
                   <option value="Goat">Goat</option>
                   <option value="Hen">Hen</option>
                 </select>
-                <input value={animalId} onChange={(e) => setAnimalId(e.target.value)} placeholder="Animal ID (e.g. COW-02)" className="px-3 py-2 rounded-lg border border-[#E4DDD0] bg-[#FAF8F3] text-xs" />
-                <input value={batchName} onChange={(e) => setBatchName(e.target.value)} placeholder="Batch / Shed" className="px-3 py-2 rounded-lg border border-[#E4DDD0] bg-[#FAF8F3] text-xs" />
-                <input value={breed} onChange={(e) => setBreed(e.target.value)} placeholder="Breed" className="px-3 py-2 rounded-lg border border-[#E4DDD0] bg-[#FAF8F3] text-xs" />
+                <input value={animalId} onChange={(e) => setAnimalId(e.target.value)} placeholder="Animal ID (e.g. COW-02)" className="px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-[#192231] dark:text-[#EEF2F7] text-xs" />
+                <input value={batchName} onChange={(e) => setBatchName(e.target.value)} placeholder="Batch / Shed" className="px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-[#192231] dark:text-[#EEF2F7] text-xs" />
+                <input value={breed} onChange={(e) => setBreed(e.target.value)} placeholder="Breed" className="px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-[#192231] dark:text-[#EEF2F7] text-xs" />
               </div>
             )}
 
@@ -182,8 +200,9 @@ export function FarmView({
               value={notes}
               onChange={(e) => setNotes(e.target.value)}
               placeholder="Notes (e.g. 120L @ ₹45/L, cattle feed bags)"
-              className="w-full px-3.5 py-2.5 rounded-lg border border-[#E4DDD0] bg-[#FAF8F3] text-sm"
+              className="w-full px-3.5 py-2.5 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-[#192231] dark:text-[#EEF2F7] placeholder:text-[#535E70]/70 dark:placeholder:text-[#A6B3C6]/70 text-sm"
             />
+            {farmErr && <p className="text-xs font-medium text-[#B83B3B] dark:text-[#EA7373]">{farmErr}</p>}
             <button
               type="submit"
               className="px-5 py-2.5 rounded-lg bg-[#2F6647] text-white text-xs font-semibold hover:bg-[#255239]"
@@ -192,21 +211,21 @@ export function FarmView({
             </button>
           </form>
 
-          <div className="mt-6 pt-5 border-t border-[#EFE9DC]">
-            <h3 className="text-xs font-semibold text-[#535E70] uppercase tracking-wider mb-3">
+          <div className="mt-6 pt-5 border-t border-[#EFE9DC] dark:border-[#27354A]">
+            <h3 className="text-xs font-semibold text-[#535E70] dark:text-[#A6B3C6] uppercase tracking-wider mb-3">
               Recent Farm Ledger
             </h3>
             {farmTx.length === 0 ? (
               <EmptyState title="No farm transactions yet" description="Use the form above to log milk sales, feed purchases, or livestock acquisitions." />
             ) : (
-              <div className="divide-y divide-[#EFE9DC]">
+              <div className="divide-y divide-[#EFE9DC] dark:divide-[#27354A]">
                 {farmTx.slice(0, 8).map((t) => (
                   <div key={t.id} className="py-2.5 flex items-center justify-between gap-3 text-sm">
                     <div>
-                      <div className="font-medium text-[#192231]">{t.category}</div>
-                      <div className="text-xs text-[#535E70]">{fmtDateHuman(t.date)} · {t.notes || t.subcategory}</div>
+                      <div className="font-medium text-[#192231] dark:text-[#EEF2F7]">{t.category}</div>
+                      <div className="text-xs text-[#535E70] dark:text-[#A6B3C6]">{fmtDateHuman(t.date)} · {t.notes || t.subcategory}</div>
                     </div>
-                    <span className={`font-mono-num font-semibold ${t.type === 'Income' ? 'text-[#2F6647]' : 'text-[#B83B3B]'}`}>
+                    <span className={`font-mono-num font-semibold ${t.type === 'Income' ? 'text-[#2F6647] dark:text-[#57B67D]' : 'text-[#B83B3B] dark:text-[#EA7373]'}`}>
                       {t.type === 'Income' ? '+' : '-'}{formatINR(t.amount)}
                     </span>
                   </div>
@@ -220,18 +239,18 @@ export function FarmView({
           <SectionHeading title="Milk Distribution" subtitle="Track daily home & customer allocations" />
           <div className="space-y-3 mb-4">
             {milkUsers.length === 0 ? (
-              <p className="text-xs text-[#535E70]">No milk allocations added yet.</p>
+              <p className="text-xs text-[#535E70] dark:text-[#A6B3C6]">No milk allocations added yet.</p>
             ) : (
               milkUsers.map((mu) => (
-                <div key={mu.id} className="flex items-center justify-between gap-2 pb-2.5 border-b border-[#EFE9DC] last:border-b-0">
+                <div key={mu.id} className="flex items-center justify-between gap-2 pb-2.5 border-b border-[#EFE9DC] dark:border-[#27354A] last:border-b-0">
                   <div>
-                    <div className="text-sm font-semibold text-[#192231]">{mu.userName}</div>
-                    <div className="text-xs text-[#535E70]">{mu.animalId} · {mu.milkUsageType}</div>
+                    <div className="text-sm font-semibold text-[#192231] dark:text-[#EEF2F7]">{mu.userName}</div>
+                    <div className="text-xs text-[#535E70] dark:text-[#A6B3C6]">{mu.animalId} · {mu.milkUsageType}</div>
                   </div>
                   <button
                     type="button"
                     onClick={() => setDeleteMilkTarget(mu)}
-                    className="p-1 text-[#535E70] hover:text-[#B83B3B]"
+                    className="p-1 text-[#535E70] dark:text-[#A6B3C6] hover:text-[#B83B3B] dark:hover:text-[#EA7373]"
                     aria-label="Delete milk user"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
@@ -242,30 +261,41 @@ export function FarmView({
           </div>
 
           <form
-            onSubmit={(e) => {
+            onSubmit={async (e) => {
               e.preventDefault();
-              if (!muName.trim()) return;
-              onSaveMilkUsers([
-                ...milkUsers,
-                {
-                  id: uid(),
-                  animalId: muAnimalId.trim() || 'COW-01',
-                  userName: muName.trim(),
-                  milkUsageType: muUsage.trim(),
-                  createdDate: todayISO(),
-                  notes: '',
-                  status: 'active',
-                  version: 1,
-                },
-              ]);
-              setMuName('');
+              setMilkErr('');
+              if (!muName.trim()) {
+                setMilkErr('Enter recipient or customer name.');
+                return;
+              }
+              try {
+                await onSaveMilkUsers([
+                  ...milkUsers,
+                  {
+                    id: uid(),
+                    animalId: muAnimalId.trim(),
+                    userName: muName.trim(),
+                    milkUsageType: muUsage.trim(),
+                    createdDate: todayISO(),
+                    notes: '',
+                    status: 'active',
+                    version: 1,
+                  },
+                ]);
+                setMuName('');
+                setMuAnimalId('');
+                setMuUsage('');
+              } catch (err) {
+                setMilkErr(err instanceof Error ? err.message : 'Failed to save milk allocation to Google Sheets.');
+              }
             }}
-            className="space-y-2.5 pt-3 border-t border-[#EFE9DC]"
+            className="space-y-2.5 pt-3 border-t border-[#EFE9DC] dark:border-[#27354A]"
           >
-            <input required value={muName} onChange={(e) => setMuName(e.target.value)} placeholder="Recipient / Customer" className="w-full px-3 py-2 rounded-lg border border-[#E4DDD0] bg-[#FAF8F3] text-xs" />
-            <input value={muAnimalId} onChange={(e) => setMuAnimalId(e.target.value)} placeholder="Animal ID" className="w-full px-3 py-2 rounded-lg border border-[#E4DDD0] bg-[#FAF8F3] text-xs" />
-            <input value={muUsage} onChange={(e) => setMuUsage(e.target.value)} placeholder="Quantity / Type" className="w-full px-3 py-2 rounded-lg border border-[#E4DDD0] bg-[#FAF8F3] text-xs" />
-            <button type="submit" className="w-full py-2 rounded-lg bg-[#192231] text-white text-xs font-semibold hover:bg-[#273347]">
+            <input required value={muName} onChange={(e) => setMuName(e.target.value)} placeholder="Recipient / Customer" className="w-full px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-[#192231] dark:text-[#EEF2F7] text-xs" />
+            <input value={muAnimalId} onChange={(e) => setMuAnimalId(e.target.value)} placeholder="Animal ID (e.g. COW-01)" className="w-full px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-[#192231] dark:text-[#EEF2F7] text-xs" />
+            <input required value={muUsage} onChange={(e) => setMuUsage(e.target.value)} placeholder="Quantity / Usage (e.g. 2L Daily)" className="w-full px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-[#192231] dark:text-[#EEF2F7] text-xs" />
+            {milkErr && <p className="text-xs font-medium text-[#B83B3B] dark:text-[#EA7373]">{milkErr}</p>}
+            <button type="submit" className="w-full py-2 rounded-lg bg-[#192231] dark:bg-[#2F6647] text-white text-xs font-semibold hover:bg-[#273347] dark:hover:bg-[#255239]">
               Add Milk Allocation
             </button>
           </form>
@@ -284,15 +314,20 @@ export function FarmView({
         }
         confirmLabel={userRole === 'owner' ? 'Remove Allocation' : 'Send Delete Request'}
         destructive
-        onConfirm={() => {
+        onConfirm={async () => {
           if (deleteMilkTarget) {
-            if (userRole !== 'owner' && onQueueApproval) {
-              onQueueApproval('delete_milk_user', deleteMilkTarget.id, {
-                milkUserId: deleteMilkTarget.id,
-                name: `${deleteMilkTarget.userName} (${deleteMilkTarget.animalId})`,
-              });
-            } else {
-              onSaveMilkUsers(milkUsers.filter((x) => x.id !== deleteMilkTarget.id));
+            setMilkErr('');
+            try {
+              if (userRole !== 'owner' && onQueueApproval) {
+                await onQueueApproval('delete_milk_user', deleteMilkTarget.id, {
+                  milkUserId: deleteMilkTarget.id,
+                  name: `${deleteMilkTarget.userName} (${deleteMilkTarget.animalId})`,
+                });
+              } else {
+                await onSaveMilkUsers(milkUsers.filter((x) => x.id !== deleteMilkTarget.id));
+              }
+            } catch (err) {
+              setMilkErr(err instanceof Error ? err.message : 'Failed to update Google Sheets.');
             }
           }
           setDeleteMilkTarget(null);
@@ -314,22 +349,24 @@ export function AnimalRegisterView({
   transactions: Transaction[];
   animalLogs: AnimalLog[];
   userRole: UserRole;
-  onUpdateAnimalTransaction: (txId: string, updates: Partial<Transaction>) => void;
-  onSaveAnimalLogs: (next: AnimalLog[]) => void;
+  onUpdateAnimalTransaction: (txId: string, updates: Partial<Transaction>) => Promise<void> | void;
+  onSaveAnimalLogs: (next: AnimalLog[]) => Promise<void> | void;
 }) {
   const [selectedType, setSelectedType] = useState<string>('All');
   const [editDraft, setEditDraft] = useState<AnimalEntry | null>(null);
   const [pendingSave, setPendingSave] = useState<AnimalEntry | null>(null);
+  const [animalErr, setAnimalErr] = useState('');
 
   const [logAnimalId, setLogAnimalId] = useState('');
   const [logAnimalType, setLogAnimalType] = useState<'Cow' | 'Goat' | 'Hen'>('Cow');
   const [logStage, setLogStage] = useState(FARM_STAGES.Cow[0]);
   const [logNotes, setLogNotes] = useState('');
 
-  const animals = extractAnimalRegister(transactions);
+  const animals = extractAnimalRegister(transactions.filter(isCalcTransaction));
   const filtered = selectedType === 'All' ? animals : animals.filter((a) => a.animalType === selectedType);
 
-  const applyAnimalEdit = (draft: AnimalEntry) => {
+  const applyAnimalEdit = async (draft: AnimalEntry) => {
+    setAnimalErr('');
     const metadata = [draft.animalType, draft.batchName ? `Batch: ${draft.batchName}` : '', `Animal ID: ${draft.animalId}`]
       .filter(Boolean)
       .join(' | ');
@@ -344,31 +381,38 @@ export function AnimalRegisterView({
       `Status: ${draft.status}`,
     ].join(' | ');
 
-    onUpdateAnimalTransaction(draft.sourceTransactionId, {
-      amount: draft.amount,
-      notes: baseNotes,
-      subcategory: nextSubcategory,
-      updatedAt: new Date().toISOString(),
-    });
-    setEditDraft(null);
-    setPendingSave(null);
+    try {
+      await onUpdateAnimalTransaction(draft.sourceTransactionId, {
+        amount: draft.amount,
+        notes: baseNotes,
+        subcategory: nextSubcategory,
+        updatedAt: new Date().toISOString(),
+      });
+      setEditDraft(null);
+      setPendingSave(null);
+    } catch (err) {
+      setAnimalErr(err instanceof Error ? err.message : 'Failed to update animal record in Google Sheets.');
+      setPendingSave(null);
+    }
   };
 
   return (
     <div className="space-y-6">
       <header className="flex flex-wrap items-end justify-between gap-4">
         <div>
-          <p className="text-xs font-medium text-[#535E70]">Herd Inventory & Stage Logs</p>
-          <h1 className="font-display text-3xl font-semibold text-[#192231] mt-1">Animal Register</h1>
+          <p className="text-xs font-medium text-[#535E70] dark:text-[#A6B3C6]">Herd Inventory &amp; Stage Logs</p>
+          <h1 className="font-display text-3xl font-semibold text-[#192231] dark:text-[#EEF2F7] mt-1">Animal Register</h1>
         </div>
-        <div className="flex items-center gap-1 p-1 bg-[#F3EEE3] rounded-lg">
+        <div className="flex items-center gap-1 p-1 bg-[#F3EEE3] dark:bg-[#1A2538] rounded-lg">
           {['All', 'Cow', 'Goat', 'Hen'].map((t) => (
             <button
               key={t}
               type="button"
               onClick={() => setSelectedType(t)}
               className={`px-3 py-1.5 rounded-md text-xs font-semibold transition-colors ${
-                selectedType === t ? 'bg-white text-[#192231] shadow-xs' : 'text-[#535E70]'
+                selectedType === t
+                  ? 'bg-white dark:bg-[#131C2B] text-[#192231] dark:text-[#EEF2F7] shadow-xs'
+                  : 'text-[#535E70] dark:text-[#A6B3C6] hover:text-[#192231] dark:hover:text-[#EEF2F7]'
               }`}
             >
               {t}
@@ -377,32 +421,38 @@ export function AnimalRegisterView({
         </div>
       </header>
 
+      {animalErr && (
+        <div className="px-4 py-2.5 rounded-lg border border-[#B83B3B]/30 bg-[#FCEAEA] dark:bg-[#2B171B] text-xs font-semibold text-[#B83B3B] dark:text-[#EA7373]">
+          {animalErr}
+        </div>
+      )}
+
       {editDraft && (
         <Panel>
           <SectionHeading title={`Edit ${editDraft.animalId}`} subtitle="Updates the underlying livestock acquisition record cleanly without page reloads" />
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
             <label className="block">
-              <span className="block text-xs font-semibold text-[#535E70] mb-1">Animal ID</span>
-              <input value={editDraft.animalId} onChange={(e) => setEditDraft({ ...editDraft, animalId: e.target.value })} className="w-full px-3 py-2 rounded-lg border border-[#E4DDD0] bg-[#FAF8F3] text-sm" />
+              <span className="block text-xs font-semibold text-[#535E70] dark:text-[#A6B3C6] mb-1">Animal ID</span>
+              <input value={editDraft.animalId} onChange={(e) => setEditDraft({ ...editDraft, animalId: e.target.value })} className="w-full px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-[#192231] dark:text-[#EEF2F7] text-sm" />
             </label>
             <label className="block">
-              <span className="block text-xs font-semibold text-[#535E70] mb-1">Batch / Shed</span>
-              <input value={editDraft.batchName} onChange={(e) => setEditDraft({ ...editDraft, batchName: e.target.value })} className="w-full px-3 py-2 rounded-lg border border-[#E4DDD0] bg-[#FAF8F3] text-sm" />
+              <span className="block text-xs font-semibold text-[#535E70] dark:text-[#A6B3C6] mb-1">Batch / Shed</span>
+              <input value={editDraft.batchName} onChange={(e) => setEditDraft({ ...editDraft, batchName: e.target.value })} className="w-full px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-[#192231] dark:text-[#EEF2F7] text-sm" />
             </label>
             <label className="block">
-              <span className="block text-xs font-semibold text-[#535E70] mb-1">Breed</span>
-              <input value={editDraft.breed} onChange={(e) => setEditDraft({ ...editDraft, breed: e.target.value })} className="w-full px-3 py-2 rounded-lg border border-[#E4DDD0] bg-[#FAF8F3] text-sm" />
+              <span className="block text-xs font-semibold text-[#535E70] dark:text-[#A6B3C6] mb-1">Breed</span>
+              <input value={editDraft.breed} onChange={(e) => setEditDraft({ ...editDraft, breed: e.target.value })} className="w-full px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-[#192231] dark:text-[#EEF2F7] text-sm" />
             </label>
             <label className="block">
-              <span className="block text-xs font-semibold text-[#535E70] mb-1">Gender</span>
-              <select value={editDraft.gender} onChange={(e) => setEditDraft({ ...editDraft, gender: e.target.value })} className="w-full px-3 py-2 rounded-lg border border-[#E4DDD0] bg-[#FAF8F3] text-sm">
+              <span className="block text-xs font-semibold text-[#535E70] dark:text-[#A6B3C6] mb-1">Gender</span>
+              <select value={editDraft.gender} onChange={(e) => setEditDraft({ ...editDraft, gender: e.target.value })} className="w-full px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-[#192231] dark:text-[#EEF2F7] text-sm">
                 <option value="Female">Female</option>
                 <option value="Male">Male</option>
               </select>
             </label>
             <label className="block">
-              <span className="block text-xs font-semibold text-[#535E70] mb-1">Status</span>
-              <select value={editDraft.status} onChange={(e) => setEditDraft({ ...editDraft, status: e.target.value as AnimalEntry['status'] })} className="w-full px-3 py-2 rounded-lg border border-[#E4DDD0] bg-[#FAF8F3] text-sm">
+              <span className="block text-xs font-semibold text-[#535E70] dark:text-[#A6B3C6] mb-1">Status</span>
+              <select value={editDraft.status} onChange={(e) => setEditDraft({ ...editDraft, status: e.target.value as AnimalEntry['status'] })} className="w-full px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-[#192231] dark:text-[#EEF2F7] text-sm">
                 <option value="Active">Active</option>
                 <option value="Sold">Sold</option>
                 <option value="Deceased">Deceased</option>
@@ -410,12 +460,12 @@ export function AnimalRegisterView({
               </select>
             </label>
             <label className="block">
-              <span className="block text-xs font-semibold text-[#535E70] mb-1">Acquisition Cost (INR)</span>
-              <input type="number" min="1" value={editDraft.amount} onChange={(e) => setEditDraft({ ...editDraft, amount: Number(e.target.value) })} className="w-full px-3 py-2 rounded-lg border border-[#E4DDD0] bg-[#FAF8F3] font-mono-num text-sm" />
+              <span className="block text-xs font-semibold text-[#535E70] dark:text-[#A6B3C6] mb-1">Acquisition Cost (INR)</span>
+              <input type="number" min="1" value={editDraft.amount} onChange={(e) => setEditDraft({ ...editDraft, amount: Number(e.target.value) })} className="w-full px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-[#192231] dark:text-[#EEF2F7] font-mono-num text-sm" />
             </label>
           </div>
           <div className="flex justify-end gap-2 mt-4">
-            <button type="button" onClick={() => setEditDraft(null)} className="px-4 py-2 rounded-lg border border-[#E4DDD0] text-xs font-semibold">
+            <button type="button" onClick={() => setEditDraft(null)} className="px-4 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] text-xs font-semibold text-[#192231] dark:text-[#EEF2F7]">
               Cancel
             </button>
             <button type="button" onClick={() => setPendingSave(editDraft)} className="px-4 py-2 rounded-lg bg-[#2F6647] text-white text-xs font-semibold hover:bg-[#255239]">
@@ -434,7 +484,7 @@ export function AnimalRegisterView({
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse">
                 <thead>
-                  <tr className="border-b border-[#E4DDD0] text-xs font-semibold text-[#535E70]">
+                  <tr className="border-b border-[#E4DDD0] dark:border-[#27354A] text-xs font-semibold text-[#535E70] dark:text-[#A6B3C6]">
                     <th className="py-2 pr-3">ID & Type</th>
                     <th className="py-2 pr-3">Batch / Breed</th>
                     <th className="py-2 pr-3">Status</th>
@@ -442,22 +492,22 @@ export function AnimalRegisterView({
                     {userRole === 'owner' && <th className="py-2 text-right">Edit</th>}
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-[#EFE9DC] text-sm">
+                <tbody className="divide-y divide-[#EFE9DC] dark:divide-[#27354A] text-sm">
                   {filtered.map((a) => (
                     <tr key={a.sourceTransactionId}>
                       <td className="py-2.5 pr-3">
-                        <div className="font-semibold text-[#192231]">{a.animalId}</div>
-                        <div className="text-xs text-[#535E70]">{a.animalType} · {a.gender} · {a.purpose}</div>
+                        <div className="font-semibold text-[#192231] dark:text-[#EEF2F7]">{a.animalId}</div>
+                        <div className="text-xs text-[#535E70] dark:text-[#A6B3C6]">{a.animalType} · {a.gender} · {a.purpose}</div>
                       </td>
-                      <td className="py-2.5 pr-3 text-xs text-[#535E70]">
+                      <td className="py-2.5 pr-3 text-xs text-[#535E70] dark:text-[#A6B3C6]">
                         {a.batchName} · {a.breed}
                       </td>
                       <td className="py-2.5 pr-3 text-xs font-semibold">
-                        <span className={a.status === 'Active' ? 'text-[#2F6647]' : 'text-[#B83B3B]'}>
+                        <span className={a.status === 'Active' ? 'text-[#2F6647] dark:text-[#57B67D]' : 'text-[#B83B3B] dark:text-[#EA7373]'}>
                           {a.status}
                         </span>
                       </td>
-                      <td className="py-2.5 pr-3 text-right font-mono-num font-semibold text-[#192231]">
+                      <td className="py-2.5 pr-3 text-right font-mono-num font-semibold text-[#192231] dark:text-[#EEF2F7]">
                         {formatINR(a.amount)}
                       </td>
                       {userRole === 'owner' && (
@@ -466,7 +516,7 @@ export function AnimalRegisterView({
                             type="button"
                             onClick={() => setEditDraft(a)}
                             aria-label={`Edit ${a.animalId}`}
-                            className="p-1.5 rounded-lg text-[#535E70] hover:text-[#192231] hover:bg-[#F3EEE3]"
+                            className="p-1.5 rounded-lg text-[#535E70] dark:text-[#A6B3C6] hover:text-[#192231] dark:hover:text-[#EEF2F7] hover:bg-[#F3EEE3] dark:hover:bg-[#1A2538]"
                           >
                             <Edit3 className="w-4 h-4" />
                           </button>
@@ -483,29 +533,35 @@ export function AnimalRegisterView({
         <Panel className="h-fit">
           <SectionHeading title="Animal Stage Logs" subtitle="Track health, breeding & lactation stages" />
           <form
-            onSubmit={(e) => {
+            onSubmit={async (e) => {
               e.preventDefault();
               if (!logAnimalId.trim()) return;
-              onSaveAnimalLogs([
-                {
-                  id: uid(),
-                  animalId: logAnimalId.trim(),
-                  animalType: logAnimalType,
-                  batchName: 'Main',
-                  logType: 'Stage Update',
-                  stage: logStage,
-                  logDate: todayISO(),
-                  notes: logNotes.trim(),
-                  status: 'active',
-                  version: 1,
-                },
-                ...animalLogs,
-              ]);
-              setLogNotes('');
+              setAnimalErr('');
+              try {
+                await onSaveAnimalLogs([
+                  {
+                    id: uid(),
+                    animalId: logAnimalId.trim(),
+                    animalType: logAnimalType,
+                    batchName: 'Main',
+                    logType: 'Stage Update',
+                    stage: logStage,
+                    logDate: todayISO(),
+                    notes: logNotes.trim(),
+                    status: 'active',
+                    version: 1,
+                  },
+                  ...animalLogs,
+                ]);
+                setLogAnimalId('');
+                setLogNotes('');
+              } catch (err) {
+                setAnimalErr(err instanceof Error ? err.message : 'Failed to save animal stage log to Google Sheets.');
+              }
             }}
             className="space-y-2.5 mb-4"
           >
-            <input required value={logAnimalId} onChange={(e) => setLogAnimalId(e.target.value)} placeholder="Animal ID (e.g. COW-01)" className="w-full px-3 py-2 rounded-lg border border-[#E4DDD0] bg-[#FAF8F3] text-xs" />
+            <input required value={logAnimalId} onChange={(e) => setLogAnimalId(e.target.value)} placeholder="Animal ID (e.g. COW-01)" className="w-full px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-[#192231] dark:text-[#EEF2F7] text-xs" />
             <div className="grid grid-cols-2 gap-2">
               <select
                 value={logAnimalType}
@@ -514,25 +570,25 @@ export function AnimalRegisterView({
                   setLogAnimalType(t);
                   setLogStage(FARM_STAGES[t][0]);
                 }}
-                className="px-3 py-2 rounded-lg border border-[#E4DDD0] bg-[#FAF8F3] text-xs"
+                className="px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-[#192231] dark:text-[#EEF2F7] text-xs"
               >
                 <option value="Cow">Cow</option>
                 <option value="Goat">Goat</option>
                 <option value="Hen">Hen</option>
               </select>
-              <select value={logStage} onChange={(e) => setLogStage(e.target.value)} className="px-3 py-2 rounded-lg border border-[#E4DDD0] bg-[#FAF8F3] text-xs">
+              <select value={logStage} onChange={(e) => setLogStage(e.target.value)} className="px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-[#192231] dark:text-[#EEF2F7] text-xs">
                 {(FARM_STAGES[logAnimalType] || []).map((st) => <option key={st} value={st}>{st}</option>)}
               </select>
             </div>
-            <input value={logNotes} onChange={(e) => setLogNotes(e.target.value)} placeholder="Log notes" className="w-full px-3 py-2 rounded-lg border border-[#E4DDD0] bg-[#FAF8F3] text-xs" />
-            <button type="submit" className="w-full py-2 rounded-lg bg-[#192231] text-white text-xs font-semibold">Add Stage Log</button>
+            <input value={logNotes} onChange={(e) => setLogNotes(e.target.value)} placeholder="Log notes" className="w-full px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-[#192231] dark:text-[#EEF2F7] text-xs" />
+            <button type="submit" className="w-full py-2 rounded-lg bg-[#192231] dark:bg-[#2F6647] text-white text-xs font-semibold hover:bg-[#273347] dark:hover:bg-[#255239]">Add Stage Log</button>
           </form>
 
-          <div className="divide-y divide-[#EFE9DC] max-h-64 overflow-y-auto">
+          <div className="divide-y divide-[#EFE9DC] dark:divide-[#27354A] max-h-64 overflow-y-auto">
             {animalLogs.map((l) => (
               <div key={l.id} className="py-2 text-xs">
-                <div className="font-semibold text-[#192231]">{l.animalId} · {l.stage}</div>
-                <div className="text-[#535E70]">{fmtDateHuman(l.logDate)} {l.notes ? `· ${l.notes}` : ''}</div>
+                <div className="font-semibold text-[#192231] dark:text-[#EEF2F7]">{l.animalId} · {l.stage}</div>
+                <div className="text-[#535E70] dark:text-[#A6B3C6]">{fmtDateHuman(l.logDate)} {l.notes ? `· ${l.notes}` : ''}</div>
               </div>
             ))}
           </div>
@@ -560,80 +616,97 @@ export function HatchingView({
 }: {
   records: HatchingRecord[];
   userRole?: UserRole;
-  onSaveRecords: (next: HatchingRecord[]) => void;
-  onQueueApproval?: (action: string, targetId: string, payload: unknown) => void;
+  onSaveRecords: (next: HatchingRecord[]) => Promise<void> | void;
+  onQueueApproval?: (action: string, targetId: string, payload: unknown) => Promise<void> | void;
 }) {
   const [eggId, setEggId] = useState('');
   const [startDate, setStartDate] = useState(todayISO());
   const [notes, setNotes] = useState('');
+  const [hatchErr, setHatchErr] = useState('');
   const [deleteBatchTarget, setDeleteBatchTarget] = useState<HatchingRecord | null>(null);
 
-  const addBatch = (e: React.FormEvent) => {
+  const addBatch = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!eggId.trim()) return;
+    setHatchErr('');
     const expected = new Date(`${startDate}T00:00:00`);
     expected.setDate(expected.getDate() + 21);
-    onSaveRecords([
-      {
-        id: uid(),
-        eggId: eggId.trim(),
-        startDate,
-        expectedHatchDate: expected.toISOString().slice(0, 10),
-        currentStage: 'Setting',
-        lastUpdated: todayISO(),
-        hatchingStatus: 'Incubating',
-        notes: notes.trim(),
-        status: 'active',
-        version: 1,
-      },
-      ...records,
-    ]);
-    setEggId('');
-    setNotes('');
+    try {
+      await onSaveRecords([
+        {
+          id: uid(),
+          eggId: eggId.trim(),
+          startDate,
+          expectedHatchDate: localDateISO(expected),
+          currentStage: 'Setting',
+          lastUpdated: todayISO(),
+          hatchingStatus: 'Incubating',
+          notes: notes.trim(),
+          status: 'active',
+          version: 1,
+        },
+        ...records,
+      ]);
+      setEggId('');
+      setNotes('');
+    } catch (err) {
+      setHatchErr(err instanceof Error ? err.message : 'Failed to save egg batch to Google Sheets.');
+    }
   };
 
   return (
     <div className="space-y-6">
       <header>
-        <p className="text-xs font-medium text-[#535E70]">21-Day Incubation & Candling Schedule</p>
-        <h1 className="font-display text-3xl font-semibold text-[#192231] mt-1">Hatching Tracker</h1>
+        <p className="text-xs font-medium text-[#535E70] dark:text-[#A6B3C6]">21-Day Incubation &amp; Candling Schedule</p>
+        <h1 className="font-display text-3xl font-semibold text-[#192231] dark:text-[#EEF2F7] mt-1">Hatching Tracker</h1>
       </header>
+
+      {hatchErr && (
+        <div className="px-4 py-2.5 rounded-lg border border-[#B83B3B]/30 bg-[#FCEAEA] dark:bg-[#2B171B] text-xs font-semibold text-[#B83B3B] dark:text-[#EA7373]">
+          {hatchErr}
+        </div>
+      )}
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         <Panel className="lg:col-span-2">
-          <SectionHeading title="Egg Batches" action={<Egg className="w-4 h-4 text-[#B87914]" />} />
+          <SectionHeading title="Egg Batches" action={<Egg className="w-4 h-4 text-[#B87914] dark:text-[#E7A83B]" />} />
           {records.length === 0 ? (
             <EmptyState title="No egg batches incubating" description="Add an egg batch on the right to calculate its hatch window automatically." />
           ) : (
-            <div className="divide-y divide-[#EFE9DC]">
+            <div className="divide-y divide-[#EFE9DC] dark:divide-[#27354A]">
               {records.map((r) => (
                 <div key={r.id} className="py-3.5 first:pt-0 last:pb-0 flex flex-wrap items-center justify-between gap-3">
                   <div>
-                    <div className="text-sm font-semibold text-[#192231]">{r.eggId} · {r.currentStage}</div>
-                    <div className="text-xs text-[#535E70]">
+                    <div className="text-sm font-semibold text-[#192231] dark:text-[#EEF2F7]">{r.eggId} · {r.currentStage}</div>
+                    <div className="text-xs text-[#535E70] dark:text-[#A6B3C6]">
                       Started {fmtDateHuman(r.startDate)} · Expected hatch {fmtDateHuman(r.expectedHatchDate)}
                     </div>
-                    {r.notes && <div className="text-xs text-[#535E70] mt-0.5">{r.notes}</div>}
+                    {r.notes && <div className="text-xs text-[#535E70] dark:text-[#A6B3C6] mt-0.5">{r.notes}</div>}
                   </div>
                   <div className="flex items-center gap-2">
                     <select
                       value={r.hatchingStatus}
-                      onChange={(e) => {
+                      onChange={async (e) => {
                         const status = e.target.value as HatchingRecord['hatchingStatus'];
-                        onSaveRecords(
-                          records.map((item) =>
-                            item.id === r.id
-                              ? {
-                                  ...item,
-                                  hatchingStatus: status,
-                                  currentStage: status === 'Hatched' ? 'Hatched' : item.currentStage,
-                                  lastUpdated: todayISO(),
-                                }
-                              : item
-                          )
-                        );
+                        setHatchErr('');
+                        try {
+                          await onSaveRecords(
+                            records.map((item) =>
+                              item.id === r.id
+                                ? {
+                                    ...item,
+                                    hatchingStatus: status,
+                                    currentStage: status === 'Hatched' ? 'Hatched' : item.currentStage,
+                                    lastUpdated: todayISO(),
+                                  }
+                                : item
+                            )
+                          );
+                        } catch (err) {
+                          setHatchErr(err instanceof Error ? err.message : 'Failed to update hatching status in Google Sheets.');
+                        }
                       }}
-                      className="px-2.5 py-1.5 rounded-lg border border-[#E4DDD0] bg-[#FAF8F3] text-xs font-semibold"
+                      className="px-2.5 py-1.5 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-[#192231] dark:text-[#EEF2F7] text-xs font-semibold"
                     >
                       <option value="Incubating">Incubating</option>
                       <option value="Hatched">Hatched</option>
@@ -642,15 +715,20 @@ export function HatchingView({
                     {r.hatchingStatus === 'Incubating' && (
                       <button
                         type="button"
-                        onClick={() =>
-                          onSaveRecords(
-                            records.map((item) =>
-                              item.id === r.id
-                                ? { ...item, hatchingStatus: 'Hatched', currentStage: 'Hatched', lastUpdated: todayISO() }
-                                : item
-                            )
-                          )
-                        }
+                        onClick={async () => {
+                          setHatchErr('');
+                          try {
+                            await onSaveRecords(
+                              records.map((item) =>
+                                item.id === r.id
+                                  ? { ...item, hatchingStatus: 'Hatched', currentStage: 'Hatched', lastUpdated: todayISO() }
+                                  : item
+                              )
+                            );
+                          } catch (err) {
+                            setHatchErr(err instanceof Error ? err.message : 'Failed to mark hatched in Google Sheets.');
+                          }
+                        }}
                         className="p-1.5 rounded-lg bg-[#2F6647] text-white"
                         aria-label="Mark hatched"
                       >
@@ -660,7 +738,7 @@ export function HatchingView({
                     <button
                       type="button"
                       onClick={() => setDeleteBatchTarget(r)}
-                      className="p-1.5 text-[#535E70] hover:text-[#B83B3B]"
+                      className="p-1.5 text-[#535E70] dark:text-[#A6B3C6] hover:text-[#B83B3B] dark:hover:text-[#EA7373]"
                       aria-label="Delete batch"
                     >
                       <Trash2 className="w-4 h-4" />
@@ -673,11 +751,11 @@ export function HatchingView({
         </Panel>
 
         <Panel className="h-fit">
-          <SectionHeading title="Start New Batch" action={<Plus className="w-4 h-4 text-[#2F6647]" />} />
+          <SectionHeading title="Start New Batch" action={<Plus className="w-4 h-4 text-[#2F6647] dark:text-[#57B67D]" />} />
           <form onSubmit={addBatch} className="space-y-3">
-            <input required value={eggId} onChange={(e) => setEggId(e.target.value)} placeholder="Batch ID (e.g. BATCH-A2)" className="w-full px-3 py-2 rounded-lg border border-[#E4DDD0] bg-[#FAF8F3] text-xs" />
-            <input type="date" value={startDate} onChange={(e) => setStartDate(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-[#E4DDD0] bg-[#FAF8F3] font-mono-num text-xs" />
-            <textarea rows={2} value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Count & breed notes" className="w-full px-3 py-2 rounded-lg border border-[#E4DDD0] bg-[#FAF8F3] text-xs" />
+            <input required value={eggId} onChange={(e) => setEggId(e.target.value)} placeholder="Batch ID (e.g. BATCH-A2)" className="w-full px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-[#192231] dark:text-[#EEF2F7] text-xs" />
+            <input type="date" value={startDate} onChange={(e) => setStartDate(e.target.value)} className="w-full px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-[#192231] dark:text-[#EEF2F7] font-mono-num text-xs" />
+            <textarea rows={2} value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Count & breed notes" className="w-full px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-[#192231] dark:text-[#EEF2F7] text-xs" />
             <button type="submit" className="w-full py-2.5 rounded-lg bg-[#2F6647] text-white text-xs font-semibold">Start Incubation</button>
           </form>
         </Panel>
@@ -695,15 +773,20 @@ export function HatchingView({
         }
         confirmLabel={userRole === 'owner' ? 'Delete Batch' : 'Send Delete Request'}
         destructive
-        onConfirm={() => {
+        onConfirm={async () => {
           if (deleteBatchTarget) {
-            if (userRole !== 'owner' && onQueueApproval) {
-              onQueueApproval('delete_hatching', deleteBatchTarget.id, {
-                hatchingId: deleteBatchTarget.id,
-                name: `${deleteBatchTarget.eggId} (${deleteBatchTarget.currentStage})`,
-              });
-            } else {
-              onSaveRecords(records.filter((x) => x.id !== deleteBatchTarget.id));
+            setHatchErr('');
+            try {
+              if (userRole !== 'owner' && onQueueApproval) {
+                await onQueueApproval('delete_hatching', deleteBatchTarget.id, {
+                  hatchingId: deleteBatchTarget.id,
+                  name: `${deleteBatchTarget.eggId} (${deleteBatchTarget.currentStage})`,
+                });
+              } else {
+                await onSaveRecords(records.filter((x) => x.id !== deleteBatchTarget.id));
+              }
+            } catch (err) {
+              setHatchErr(err instanceof Error ? err.message : 'Failed to delete batch in Google Sheets.');
             }
           }
           setDeleteBatchTarget(null);
