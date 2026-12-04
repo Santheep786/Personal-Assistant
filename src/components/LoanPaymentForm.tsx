@@ -171,8 +171,8 @@ export function LoanPaymentForm({
   }, [settings]);
 
   const initialMeta = useMemo(
-    () => (initialTransaction ? parsePaymentMetaNote(initialTransaction) : null),
-    [initialTransaction]
+    () => (initialTransaction ? parsePaymentMetaNote(initialTransaction, settings) : null),
+    [initialTransaction, settings]
   );
 
   const initialCategory: LoanPaymentDetails['category'] =
@@ -263,7 +263,7 @@ export function LoanPaymentForm({
       ? String(initialTransaction.category || '').trim().toLowerCase() === 'loan interest'
         ? schedule.balance
         : Math.min(
-            Math.max(0, Number(loan.principal) || schedule.balance + (Number(initialTransaction.amount) || 0)),
+            Math.max(0, schedule.totalPayable || schedule.balance + (Number(initialTransaction.amount) || 0)),
             schedule.balance + (Number(initialTransaction.amount) || 0)
           )
       : schedule.balance;

@@ -58,6 +58,8 @@ export interface Transaction extends VersionFields {
   pendingAction?: string;
   loanId?: string;
   loanInstallmentDate?: string;
+  mfId?: string;
+  mfInstallmentDate?: string;
   _extra?: Record<string, string>;
 }
 
@@ -68,6 +70,18 @@ export interface LoanPaymentDetails {
   paymentMethod: string;
   paidBy: string;
   fromWhom: string;
+  notes?: string;
+}
+
+export interface MFSipPaymentDetails {
+  amount: number;
+  date: string; // YYYY-MM-DD
+  category: 'Mutual Fund' | 'Mutual Fund SIP' | 'Mutual Fund Lumpsum' | 'Mutual Fund SWP';
+  paymentMethod: string;
+  paidBy: string;
+  fromWhom: string;
+  units?: number;
+  nav?: number;
   notes?: string;
 }
 
@@ -300,6 +314,13 @@ export interface MFItem {
   schemeCode: string;
   valuationMode?: 'live' | 'manual' | 'actual';
   valuationDate?: string;
+  folioNumber?: string;
+  dueDay?: number;
+  tenureMonths?: number;
+  paidBy?: string;
+  paymentMethod?: string;
+  visibility?: RecordVisibility;
+  mfStatus?: 'Active' | 'Paused' | 'Closed';
   _extra?: Record<string, string>;
 }
 

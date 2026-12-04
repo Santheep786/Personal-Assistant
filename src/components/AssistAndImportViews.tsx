@@ -5,6 +5,8 @@ import type {
   LedgerState,
   Loan,
   LoanPaymentDetails,
+  MFItem,
+  MFSipPaymentDetails,
   Reminder,
   TabKey,
   Transaction,
@@ -20,6 +22,7 @@ import {
   isDailyTaskDoneOn,
   isExpenseOutflow,
   loanSchedule,
+  mfSchedule,
   monthKey,
   nextDateForMondayIndexedDay,
   reminderDaysUntil,
@@ -28,6 +31,7 @@ import {
 } from '../lib/ledgerMath';
 import { EmptyState, MetricTile, Panel, SectionHeading } from './ui';
 import { LoanPaymentForm } from './LoanPaymentForm';
+import { MFSipPaymentForm } from './MFSipPaymentForm';
 
 type AssistMode = 'Morning' | 'Focus' | 'Evening' | 'Weekly diet' | 'Weekly workout';
 
@@ -37,11 +41,13 @@ export function AssistView({
   goToTab,
   onToggleDailyTask,
   onRecordLoanPayment,
+  onRecordMFPayment,
 }: {
   state: LedgerState;
   goToTab: (tab: TabKey) => void;
   onToggleDailyTask?: (taskId: string) => Promise<void> | void;
   onRecordLoanPayment?: (loan: Loan, payment: number | LoanPaymentDetails) => Promise<void> | void;
+  onRecordMFPayment?: (mf: MFItem, details: MFSipPaymentDetails) => Promise<void> | void;
 }) {
   const [mode, setMode] = useState<AssistMode>('Morning');
   const [dailyNote, setDailyNote] = useState(() => localStorage.getItem('ledger-daily-note-v2') || '');
@@ -51,6 +57,7 @@ export function AssistView({
   const [aiLoading, setAiLoading] = useState(false);
   const [actionError, setActionError] = useState('');
   const [recordingLoanId, setRecordingLoanId] = useState('');
+  const [recordingMfId, setRecordingMfId] = useState('');
 
   const today = todayISO();
   const thisMonth = monthKey(today);
@@ -86,15 +93,15 @@ export function AssistView({
   // Pending Groceries this month
   const currentGroceries = (state.settings.groceryLists?.[thisMonth] || []).filter((g) => !g.bought);
 
-  // Active SIP plans (MF + ETF)
-  const activeSips = [
-    ...state.mfPortfolio
-      .filter((m) => m.investmentType === 'SIP')
-      .map((m) => ({ id: m.id, kind: 'MF', name: m.name, amount: m.monthlyAmount })),
-    ...state.etfPortfolio
-      .filter((e) => e.investmentType === 'SIP')
-      .map((e) => ({ id: e.id, kind: 'ETF', name: e.name || e.symbol, amount: e.monthlyAmount || 0 })),
-  ];
+  // Mutual Fund Monthly SIP schedules
+  const mfSipSchedules = state.mfPortfolio
+    .filter((m) => m.investmentType === 'SIP' && m.mfStatus !== 'Paused' && m.mfStatus !== 'Closed')
+    .map((mf) => ({ mf, sched: mfSchedule(mf, state.transactions) }))
+    .sort((a, b) => Number(a.sched.paidThisMonth) - Number(b.sched.paidThisMonth) || a.sched.dueInDays - b.sched.dueInDays);
+
+  const etfActiveSips = state.etfPortfolio
+    .filter((e) => e.investmentType === 'SIP')
+    .map((e) => ({ id: e.id, kind: 'ETF', name: e.name || e.symbol, amount: e.monthlyAmount || 0 }));
 
   const askHouseholdAi = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -356,16 +363,85 @@ export function AssistView({
                 )}
               </div>
 
-              {activeSips.length > 0 && (
+              {(mfSipSchedules.length > 0 || etfActiveSips.length > 0) && (
                 <div>
                   <h3 className="text-xs font-semibold text-[#535E70] dark:text-[#A6B3C6] uppercase tracking-wider mb-2">
-                    Active Monthly SIP Plans ({activeSips.length})
+                    Monthly Mutual Fund &amp; ETF SIPs ({mfSipSchedules.length + etfActiveSips.length})
                   </h3>
                   <div className="divide-y divide-[#EFE9DC] dark:divide-[#27354A] text-xs">
-                    {activeSips.map((sip) => (
+                    {mfSipSchedules.map(({ mf, sched }) => {
+                      const isRecordingMf = recordingMfId === mf.id;
+                      const dueText = sched.paidThisMonth
+                        ? 'Paid this month'
+                        : sched.dueInDays < 0
+                          ? `Overdue ${Math.abs(sched.dueInDays)}d`
+                          : sched.dueInDays === 0
+                            ? 'Due today'
+                            : `In ${sched.dueInDays}d`;
+                      return (
+                        <div key={mf.id} className="py-2 space-y-2.5">
+                          <div className="flex items-center justify-between gap-3">
+                            <div>
+                              <span className="font-semibold text-sm text-[#192231] dark:text-[#EEF2F7]">
+                                {mf.name}
+                              </span>
+                              <span
+                                className={`ml-2 font-mono-num font-semibold ${
+                                  sched.paidThisMonth
+                                    ? 'text-[#2F6647] dark:text-[#57B67D]'
+                                    : sched.dueInDays <= 0
+                                      ? 'text-[#B83B3B] dark:text-[#EA7373]'
+                                      : 'text-[#B87914] dark:text-[#E7A83B]'
+                                }`}
+                              >
+                                {dueText} · {formatINR(sched.monthlySip)} / mo
+                              </span>
+                              {mf.paidBy && (
+                                <span className="ml-2 text-[#535E70] dark:text-[#A6B3C6]">
+                                  · {mf.paidBy}
+                                </span>
+                              )}
+                            </div>
+                            {onRecordMFPayment && !sched.paidThisMonth && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setActionError('');
+                                  setRecordingMfId((curr) => (curr === mf.id ? '' : mf.id));
+                                }}
+                                className="px-3 py-1.5 rounded-lg bg-[#192231] dark:bg-[#2F6647] text-white font-semibold shrink-0"
+                              >
+                                {isRecordingMf ? 'Close' : 'Record SIP'}
+                              </button>
+                            )}
+                          </div>
+                          {isRecordingMf && onRecordMFPayment && (
+                            <MFSipPaymentForm
+                              mf={mf}
+                              schedule={sched}
+                              settings={state.settings}
+                              userEmail={state.settings.ownerEmail}
+                              userRole="owner"
+                              compact
+                              onSubmit={async (details) => {
+                                setActionError('');
+                                await onRecordMFPayment(mf, details);
+                                setRecordingMfId('');
+                              }}
+                              onCancel={() => setRecordingMfId('')}
+                            />
+                          )}
+                        </div>
+                      );
+                    })}
+                    {etfActiveSips.map((sip) => (
                       <div key={sip.id} className="py-1.5 flex items-center justify-between">
-                        <span className="text-[#192231] dark:text-[#EEF2F7] font-medium">{sip.name} ({sip.kind})</span>
-                        <span className="font-mono-num font-semibold text-[#2F6647] dark:text-[#57B67D]">{formatINR(sip.amount)} / mo</span>
+                        <span className="text-[#192231] dark:text-[#EEF2F7] font-medium">
+                          {sip.name} ({sip.kind})
+                        </span>
+                        <span className="font-mono-num font-semibold text-[#2F6647] dark:text-[#57B67D]">
+                          {formatINR(sip.amount)} / mo
+                        </span>
                       </div>
                     ))}
                   </div>

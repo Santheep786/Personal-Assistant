@@ -223,8 +223,27 @@ export function isOwnerPrivate(t: Transaction): boolean {
   return t.visibility === 'Only me';
 }
 
-export function isExpenseOutflow(t: Pick<Transaction, 'type' | 'category'>): boolean {
+export function isMutualFundOutflow(
+  t: Pick<Transaction, 'type' | 'category'> & Partial<Pick<Transaction, 'mfId'>>
+): boolean {
+  if (t.type === 'Income' || t.type === 'Transfer') return false;
+  const catLower = String(t.category || '').trim().toLowerCase();
+  if (catLower === 'mutual fund swp') return false;
+  if (
+    catLower === 'mutual fund' ||
+    catLower === 'mutual fund sip' ||
+    catLower === 'mutual fund lumpsum'
+  ) {
+    return true;
+  }
+  return Boolean(t.mfId && t.type === 'Investment');
+}
+
+export function isExpenseOutflow(
+  t: Pick<Transaction, 'type' | 'category'> & Partial<Pick<Transaction, 'mfId'>>
+): boolean {
   if (t.type === 'Expense' || t.type === 'Loan Payment') return true;
+  if (isMutualFundOutflow(t)) return true;
   const catLower = String(t.category || '').trim().toLowerCase();
   return (
     catLower === 'loan emi' ||
@@ -427,8 +446,9 @@ export function getTransactionPayerScope(
     catLower === 'loan interest' ||
     catLower === 'loan foreclosure' ||
     catLower === 'loan payment';
+  const isMfTx = isMutualFundOutflow(tx);
 
-  if (isLoanTx && (!addedNorm || ownerIds.has(addedNorm) || ownerIds.has(addedLocal))) {
+  if ((isLoanTx || isMfTx) && (!addedNorm || ownerIds.has(addedNorm) || ownerIds.has(addedLocal))) {
     return 'my';
   }
 
@@ -487,7 +507,8 @@ export function formatPaymentMetaNote(meta: {
 }
 
 export function parsePaymentMetaNote(
-  tx: Pick<Transaction, 'notes' | 'addedBy' | 'paymentMethod'>
+  tx: Pick<Transaction, 'notes' | 'addedBy' | 'paymentMethod'>,
+  settings?: Partial<LedgerSettings> | null
 ): {
   paidBy: string;
   fromWhom: string;
@@ -508,10 +529,20 @@ export function parsePaymentMetaNote(
       else if (lower.startsWith('by:')) via = part.slice(3).trim();
     }
   }
-  const cleanNotes = match ? raw.replace(match[0], '').trim() : raw.trim();
+  const cleanNotes = (match ? raw.replace(match[0], '') : raw)
+    .replace(/\[(?:MF|Loan):[^\]]+\]/gi, '')
+    .trim();
+  const rawPaidBy = paidBy || tx.addedBy || '';
+  const resolvedPaidBy = rawPaidBy
+    ? resolvePayerDisplayName(rawPaidBy, settings) || rawPaidBy
+    : 'Household';
+  const resolvedFromWhom =
+    fromWhom && ['owner', 'me', 'self'].includes(fromWhom.toLowerCase())
+      ? resolvePayerDisplayName(fromWhom, settings) || fromWhom
+      : fromWhom;
   return {
-    paidBy: paidBy || tx.addedBy || 'Household',
-    fromWhom: fromWhom || '—',
+    paidBy: resolvedPaidBy,
+    fromWhom: resolvedFromWhom || '—',
     via: via || tx.paymentMethod || 'Cash',
     cleanNotes,
   };
@@ -548,6 +579,8 @@ export function loanMatchingTransactions(loan: Loan, transactions: Transaction[]
 
 export interface LoanScheduleSummary {
   payment: number;
+  totalPayable: number;
+  totalInterest: number;
   interestDue: number;
   annualRate: number;
   principalPaid: number;
@@ -585,22 +618,21 @@ export function loanSchedule(loan: Loan, transactions: Transaction[]): LoanSched
       .filter(Boolean)
   );
 
-  let remaining = principal;
-  let principalPaid = 0;
-  let interestPaid = 0;
-
   if (loan.loanMode === 'Renewable - interest only') {
     const annualInterest = (principal * annualRate) / 100;
+    const totalPayable = principal + annualInterest;
     const nonForeclosurePaid = totalPaid - foreclosureTxPaid;
-    interestPaid = Math.min(nonForeclosurePaid, annualInterest);
-    principalPaid = Math.min(principal, foreclosureTxPaid + Math.max(0, nonForeclosurePaid - interestPaid));
-    remaining = loan.loanStatus === 'Foreclosed' ? 0 : Math.max(0, principal - principalPaid);
+    const interestPaid = Math.min(nonForeclosurePaid, annualInterest);
+    const principalPaid = Math.min(principal, foreclosureTxPaid + Math.max(0, nonForeclosurePaid - interestPaid));
+    const remaining = loan.loanStatus === 'Foreclosed' ? 0 : Math.max(0, principal - principalPaid);
     const monthlyInterest = (remaining * annualRate) / 100 / 12;
     const nextDue = loanNextDueDate(loan, new Date(), paidMonths);
     const today = new Date();
     const dueInDays = Math.ceil((nextDue.getTime() - new Date(today.getFullYear(), today.getMonth(), today.getDate()).getTime()) / 86400000);
     return {
       payment: loan.loanStatus === 'Foreclosed' ? 0 : monthlyInterest,
+      totalPayable,
+      totalInterest: annualInterest,
       interestDue: loan.loanStatus === 'Foreclosed' ? 0 : monthlyInterest,
       annualRate,
       principalPaid,
@@ -610,40 +642,57 @@ export function loanSchedule(loan: Loan, transactions: Transaction[]): LoanSched
       nextDue,
       dueInDays,
       installmentsPaidCount: matchingTx.length,
-      progressPct: principal > 0 ? Math.min(100, ((principal - remaining) / principal) * 100) : 0,
+      progressPct:
+        loan.loanStatus === 'Foreclosed'
+          ? 100
+          : principal > 0
+            ? Math.min(100, ((principal - remaining) / principal) * 100)
+            : 0,
     };
   }
 
-  // Standard amortizing schedule applied against actual payments logged
-  let paymentBudget = regularPaid;
-  for (let m = 0; m < tenure && paymentBudget > 0 && remaining > 0; m++) {
-    const interestForMonth = remaining * monthlyRate;
-    const installment = Math.min(paymentBudget, Math.max(computedEmi, 0));
-    const interestPortion = Math.min(installment, interestForMonth);
-    const principalPortion = Math.min(remaining, Math.max(0, installment - interestPortion));
-    interestPaid += interestPortion;
-    principalPaid += principalPortion;
-    remaining = Math.max(0, remaining - principalPortion);
-    paymentBudget -= installment;
-  }
-  interestPaid += interestOnlyTxPaid;
-  const principalSurplus = paymentBudget + foreclosureTxPaid;
-  if (principalSurplus > 0 && remaining > 0) {
-    const extra = Math.min(remaining, principalSurplus);
-    principalPaid += extra;
-    remaining = Math.max(0, remaining - extra);
-  }
-  if (loan.loanStatus === 'Foreclosed') {
-    remaining = 0;
+  // Standard EMI loan:
+  // Total Payable = EMI * Tenure
+  // Total Interest = Total Payable - Principal (floored at 0)
+  // Remaining Amount = Total Payable - Total Paid (floored at 0, or 0 when Foreclosed)
+  const totalPayable = Math.max(0, computedEmi * tenure);
+  const totalInterest = Math.max(0, totalPayable - principal);
+  const remaining = loan.loanStatus === 'Foreclosed' ? 0 : Math.max(0, totalPayable - totalPaid);
+
+  let principalPaid = 0;
+  let interestPaid = 0;
+
+  if (totalPayable > 0 && totalInterest > 0) {
+    const interestRatio = totalInterest / totalPayable;
+    const scheduledRegularCovered = Math.min(regularPaid, totalPayable);
+    const regularInterest = scheduledRegularCovered * interestRatio;
+    const regularPrincipal = scheduledRegularCovered - regularInterest;
+    const extraRegular = Math.max(0, regularPaid - scheduledRegularCovered);
+
+    principalPaid = Math.min(principal, regularPrincipal + foreclosureTxPaid);
+    const remainingPrincipalAfter = Math.max(0, principal - principalPaid);
+    const extraToPrincipal = Math.min(remainingPrincipalAfter, extraRegular);
+    principalPaid += extraToPrincipal;
+    interestPaid = Math.max(0, totalPaid - principalPaid);
+  } else {
+    principalPaid = Math.min(principal, regularPaid + foreclosureTxPaid);
+    interestPaid = Math.max(0, totalPaid - principalPaid);
+    if (interestOnlyTxPaid > 0 && interestPaid < interestOnlyTxPaid) {
+      interestPaid = interestOnlyTxPaid;
+      principalPaid = Math.max(0, totalPaid - interestPaid);
+    }
   }
 
+  const remainingPrincipalEst = Math.max(0, principal - principalPaid);
   const nextDue = loanNextDueDate(loan, new Date(), paidMonths);
   const today = new Date();
   const dueInDays = Math.ceil((nextDue.getTime() - new Date(today.getFullYear(), today.getMonth(), today.getDate()).getTime()) / 86400000);
 
   return {
     payment: computedEmi,
-    interestDue: remaining * monthlyRate,
+    totalPayable,
+    totalInterest,
+    interestDue: loan.loanStatus === 'Foreclosed' || remaining <= 0 ? 0 : remainingPrincipalEst * monthlyRate,
     annualRate,
     principalPaid,
     interestPaid,
@@ -652,7 +701,182 @@ export function loanSchedule(loan: Loan, transactions: Transaction[]): LoanSched
     nextDue,
     dueInDays,
     installmentsPaidCount: matchingTx.length,
-    progressPct: principal > 0 ? Math.min(100, ((principal - remaining) / principal) * 100) : 0,
+    progressPct:
+      loan.loanStatus === 'Foreclosed'
+        ? 100
+        : totalPayable > 0
+          ? Math.min(100, (totalPaid / totalPayable) * 100)
+          : 0,
+  };
+}
+
+// --- Mutual Fund SIP Schedule & Transaction Matching ---
+export function mfDueDayOf(mf: Pick<MFItem, 'dueDay' | 'startDate'>): number {
+  const explicit = Number(mf.dueDay);
+  if (Number.isFinite(explicit) && explicit >= 1 && explicit <= 31) {
+    return Math.round(explicit);
+  }
+  const m = String(mf.startDate || '').match(/^\d{4}-\d{2}-(\d{2})$/);
+  if (m) {
+    const d = Number(m[1]);
+    if (d >= 1 && d <= 31) return d;
+  }
+  return 5;
+}
+
+export function mfDueDateForMonth(
+  mf: Pick<MFItem, 'dueDay' | 'startDate'>,
+  year: number,
+  monthIndex0: number
+): Date {
+  const daysInMonth = new Date(year, monthIndex0 + 1, 0).getDate();
+  const day = Math.min(Math.max(1, mfDueDayOf(mf)), daysInMonth);
+  return new Date(year, monthIndex0, day);
+}
+
+export function mfNextDueDate(
+  mf: Pick<MFItem, 'dueDay' | 'startDate'>,
+  fromDate = new Date(),
+  paidMonths?: Set<string>
+): Date {
+  const today = new Date(fromDate.getFullYear(), fromDate.getMonth(), fromDate.getDate());
+  const year = today.getFullYear();
+  let monthOffset = today.getMonth();
+  let candidate = mfDueDateForMonth(mf, year, monthOffset);
+
+  if (paidMonths && paidMonths.size > 0) {
+    if (paidMonths.has(monthKey(localDateISO(candidate)))) {
+      let guard = 0;
+      while (paidMonths.has(monthKey(localDateISO(candidate))) && guard < 24) {
+        guard += 1;
+        monthOffset += 1;
+        candidate = mfDueDateForMonth(mf, year, monthOffset);
+      }
+      return candidate;
+    }
+    return candidate;
+  }
+
+  if (candidate < today) {
+    candidate = mfDueDateForMonth(mf, year, monthOffset + 1);
+  }
+  return candidate;
+}
+
+export function mfMatchingTransactions(mf: MFItem, transactions: Transaction[]): Transaction[] {
+  const mfIdNorm = String(mf.id || '').trim().toLowerCase();
+  const mfNameNorm = String(mf.name || '').trim().toLowerCase();
+
+  return transactions
+    .filter((t) => {
+      if (!isCalcTransaction(t)) return false;
+      const catNorm = String(t.category || '').trim().toLowerCase();
+      const txMfId = String(t.mfId || '').trim().toLowerCase();
+      const isMfTx =
+        (Boolean(mfIdNorm) && txMfId === mfIdNorm) ||
+        t.type === 'Investment' ||
+        catNorm.includes('mutual fund');
+      if (!isMfTx) return false;
+      if (txMfId) return txMfId === mfIdNorm;
+      if (!mfNameNorm) return false;
+      if (!catNorm.includes('mutual fund') && t.type !== 'Investment') return false;
+      const subNorm = String(t.subcategory || '').trim().toLowerCase();
+      const notesNorm = String(t.notes || '').trim().toLowerCase();
+      if (subNorm === mfNameNorm) return true;
+      if (notesNorm.includes(`[mf: ${mfNameNorm}]`)) return true;
+      if (!notesNorm.includes('[mf:') && mfNameNorm.length >= 4 && notesNorm.includes(mfNameNorm)) return true;
+      return false;
+    })
+    .sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')));
+}
+
+export interface MFScheduleSummary {
+  monthlySip: number;
+  dueDay: number;
+  tenureMonths: number;
+  plannedTotal: number;
+  totalPaid: number;
+  totalWithdrawn: number;
+  remainingTarget: number;
+  remainingInstallments: number;
+  installmentsPaidCount: number;
+  paidThisMonth: boolean;
+  paidThisMonthAmount: number;
+  nextDue: Date;
+  dueInDays: number;
+  progressPct: number;
+}
+
+export function mfSchedule(mf: MFItem, transactions: Transaction[]): MFScheduleSummary {
+  const monthlySip = mf.investmentType === 'Lumpsum' ? 0 : Math.max(0, Number(mf.monthlyAmount) || 0);
+  const dueDay = mfDueDayOf(mf);
+  const tenureMonths = Math.max(0, Number(mf.tenureMonths) || 0);
+  const matchingTx = mfMatchingTransactions(mf, transactions);
+
+  const swpTx = matchingTx.filter(
+    (t) => String(t.category || '').trim().toLowerCase() === 'mutual fund swp'
+  );
+  const payTx = matchingTx.filter(
+    (t) => String(t.category || '').trim().toLowerCase() !== 'mutual fund swp'
+  );
+
+  const totalPaid = payTx.reduce((s, t) => s + (Number(t.amount) || 0), 0);
+  const totalWithdrawn = swpTx.reduce((s, t) => s + (Number(t.amount) || 0), 0);
+
+  const curMonth = monthKey(todayISO());
+  const paidThisMonthAmount = (mf.investmentType === 'SWP' ? swpTx : payTx)
+    .filter((t) => monthKey(t.mfInstallmentDate || t.date) === curMonth)
+    .reduce((s, t) => s + (Number(t.amount) || 0), 0);
+  const paidThisMonth = paidThisMonthAmount > 0;
+
+  const paidMonths = new Set(
+    (mf.investmentType === 'SWP' ? swpTx : payTx)
+      .map((t) => monthKey(t.mfInstallmentDate || t.date))
+      .filter(Boolean)
+  );
+
+  const plannedTotal = tenureMonths > 0 && monthlySip > 0 ? monthlySip * tenureMonths : 0;
+  const remainingTarget =
+    mf.mfStatus === 'Closed' || mf.mfStatus === 'Paused'
+      ? 0
+      : plannedTotal > 0
+        ? Math.max(0, plannedTotal - totalPaid)
+        : 0;
+  const installmentsPaidCount = payTx.length;
+  const remainingInstallments =
+    tenureMonths > 0 ? Math.max(0, tenureMonths - installmentsPaidCount) : 0;
+
+  const nextDue = mfNextDueDate(mf, new Date(), paidMonths);
+  const today = new Date();
+  const dueInDays = Math.ceil(
+    (nextDue.getTime() - new Date(today.getFullYear(), today.getMonth(), today.getDate()).getTime()) /
+      86400000
+  );
+
+  const progressPct =
+    mf.mfStatus === 'Closed'
+      ? 100
+      : plannedTotal > 0
+        ? Math.min(100, (totalPaid / plannedTotal) * 100)
+        : paidThisMonth
+          ? 100
+          : 0;
+
+  return {
+    monthlySip,
+    dueDay,
+    tenureMonths,
+    plannedTotal,
+    totalPaid,
+    totalWithdrawn,
+    remainingTarget,
+    remainingInstallments,
+    installmentsPaidCount,
+    paidThisMonth,
+    paidThisMonthAmount,
+    nextDue,
+    dueInDays,
+    progressPct,
   };
 }
 

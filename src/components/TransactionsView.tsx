@@ -123,7 +123,7 @@ export function TransactionsView({
       t.paymentMethod,
       String(t.amount),
       t.visibility,
-      (parsePaymentMetaNote(t).cleanNotes || t.notes).replace(/"/g, '""'),
+      (parsePaymentMetaNote(t, settings).cleanNotes || t.notes).replace(/"/g, '""'),
     ]);
     const csv = [headers.join(','), ...rows.map((r) => r.map((c) => `"${c}"`).join(','))].join('\n');
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
@@ -329,7 +329,7 @@ export function TransactionsView({
               {sortedTx.map((t) => {
                 const amt = Number(t.amount) || 0;
                 const payer = getTransactionPayer(t, settings);
-                const meta = parsePaymentMetaNote(t);
+                const meta = parsePaymentMetaNote(t, settings);
                 const noteText = meta.cleanNotes || (t.notes.startsWith('[') ? '' : t.notes);
                 const amountTone =
                   t.type === 'Income'
@@ -407,7 +407,7 @@ export function TransactionsView({
                   {sortedTx.map((t) => {
                     const amt = Number(t.amount) || 0;
                     const payer = getTransactionPayer(t, settings);
-                    const meta = parsePaymentMetaNote(t);
+                    const meta = parsePaymentMetaNote(t, settings);
                     const noteText = meta.cleanNotes || (t.notes.startsWith('[') ? '' : t.notes);
                     const amountTone =
                       t.type === 'Income'

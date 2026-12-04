@@ -27,6 +27,7 @@ import type {
   Loan,
   LoanPaymentDetails,
   MFItem,
+  MFSipPaymentDetails,
   PendingApproval,
   PortfolioItem,
   Reminder,
@@ -344,12 +345,17 @@ export default function App() {
     }
   };
 
-  const handleGoogleSignIn = async (mode: 'gis' | 'firebase' = 'gis') => {
+  const handleGoogleSignIn = async (mode: 'auto' | 'gis' | 'firebase' = 'auto') => {
     setAuthLoading(true);
     setSheetConnectError('');
     try {
       const session = await signInWithGoogleWorkspace(false, mode);
       const signedEmail = (session.user.email || '').trim().toLowerCase();
+      const signedName = (session.user.displayName || '').trim();
+      const isGenericName = (val?: string) => {
+        const s = String(val || '').trim().toLowerCase();
+        return !s || ['owner', 'self', 'me', 'primary account'].includes(s);
+      };
       setUserEmail(session.user.email || '');
       setGoogleTokenReady(Boolean(session.accessToken));
 
@@ -379,12 +385,22 @@ export default function App() {
               ownerEmail: latestStateRef.current.settings.ownerEmail || signedEmail,
             }
           );
+          const resolvedOwnerName = !isGenericName(remote.settings.ownerProfile?.name)
+            ? remote.settings.ownerProfile.name.trim()
+            : !isGenericName(signedName)
+              ? signedName
+              : remote.settings.ownerProfile?.name || '';
           const nextState: LedgerState = {
             ...remote,
             settings: {
               ...remote.settings,
               spreadsheetId: targetSheetId,
               ownerEmail: remote.settings.ownerEmail || signedEmail,
+              ownerProfile: {
+                ...remote.settings.ownerProfile,
+                name: resolvedOwnerName,
+                email: remote.settings.ownerProfile?.email || remote.settings.ownerEmail || signedEmail,
+              },
             },
           };
           latestStateRef.current = nextState;
@@ -432,14 +448,17 @@ export default function App() {
           );
         }
       } else {
-        if (!latestStateRef.current.settings.ownerEmail && signedEmail) {
+        const currentProfileName = latestStateRef.current.settings.ownerProfile?.name;
+        const shouldSetName = isGenericName(currentProfileName) && !isGenericName(signedName);
+        if ((!latestStateRef.current.settings.ownerEmail && signedEmail) || shouldSetName) {
           const nextLocal: LedgerState = {
             ...latestStateRef.current,
             settings: {
               ...latestStateRef.current.settings,
-              ownerEmail: signedEmail,
+              ownerEmail: latestStateRef.current.settings.ownerEmail || signedEmail,
               ownerProfile: {
                 ...latestStateRef.current.settings.ownerProfile,
+                name: shouldSetName ? signedName : currentProfileName || '',
                 email: latestStateRef.current.settings.ownerProfile.email || signedEmail,
               },
             },
@@ -677,8 +696,51 @@ export default function App() {
     }
   };
 
+  const applyMfDelta = (
+    mf: MFItem,
+    deltaInvested: number,
+    deltaUnits: number,
+    navOverride?: number
+  ): MFItem => {
+    if (mf.valuationMode === 'actual') return mf;
+    const nextUnits = Math.max(0, (Number(mf.units) || 0) + deltaUnits);
+    const nextInvested = Math.max(0, (Number(mf.invested) || 0) + deltaInvested);
+    const nextAvg = nextUnits > 0 ? nextInvested / nextUnits : mf.avgCost || navOverride || 0;
+    const live = navOverride && navOverride > 0 ? navOverride : mf.livePrice > 0 ? mf.livePrice : nextAvg;
+    const nextMv = nextUnits > 0 && live > 0 ? nextUnits * live : nextInvested;
+    const pnl = nextMv - nextInvested;
+    return {
+      ...mf,
+      units: nextUnits,
+      invested: nextInvested,
+      avgCost: nextAvg,
+      livePrice: mf.livePrice > 0 ? mf.livePrice : live,
+      marketValue: nextMv,
+      pnl,
+      pnlPct: nextInvested > 0 ? (pnl / nextInvested) * 100 : 0,
+      updatedAt: todayISO(),
+    };
+  };
+
   const addTransaction = (tx: Transaction) =>
-    commitState((prev) => ({ ...prev, transactions: [tx, ...prev.transactions] }));
+    commitState((prev) => {
+      let nextMf = prev.mfPortfolio;
+      if (tx.mfId && tx.approvalStatus === 'approved') {
+        const isSwp = String(tx.category || '').trim().toLowerCase() === 'mutual fund swp';
+        const sign = isSwp ? -1 : 1;
+        nextMf = prev.mfPortfolio.map((m) => {
+          if (m.id !== tx.mfId) return m;
+          const nav = m.livePrice > 0 ? m.livePrice : m.avgCost;
+          const units = nav > 0 ? (Number(tx.amount) || 0) / nav : 0;
+          return applyMfDelta(m, sign * (Number(tx.amount) || 0), sign * units, nav);
+        });
+      }
+      return {
+        ...prev,
+        transactions: [tx, ...prev.transactions],
+        mfPortfolio: nextMf,
+      };
+    });
 
   const deleteTransaction = async (tx: Transaction) => {
     if (userRole !== 'owner') {
@@ -695,44 +757,89 @@ export default function App() {
       deletedBy: userEmail || state.settings.ownerEmail,
       recordSnapshot: JSON.stringify(tx),
     };
-    await commitState((prev) => ({
-      ...prev,
-      transactions: prev.transactions.filter((t) => t.id !== tx.id),
-      deletedRecords: [archive, ...prev.deletedRecords],
-    }));
+    await commitState((prev) => {
+      let nextMf = prev.mfPortfolio;
+      if (tx.mfId && tx.approvalStatus === 'approved') {
+        const isSwp = String(tx.category || '').trim().toLowerCase() === 'mutual fund swp';
+        const sign = isSwp ? -1 : 1;
+        nextMf = prev.mfPortfolio.map((m) => {
+          if (m.id !== tx.mfId) return m;
+          const nav = m.livePrice > 0 ? m.livePrice : m.avgCost;
+          const units = nav > 0 ? (Number(tx.amount) || 0) / nav : 0;
+          return applyMfDelta(m, -sign * (Number(tx.amount) || 0), -sign * units, nav);
+        });
+      }
+      return {
+        ...prev,
+        transactions: prev.transactions.filter((t) => t.id !== tx.id),
+        mfPortfolio: nextMf,
+        deletedRecords: [archive, ...prev.deletedRecords],
+      };
+    });
     showToast('Transaction moved to Deleted Records archive');
   };
 
   const approveTransaction = (txId: string, approved: boolean) =>
-    commitState((prev) => ({
-      ...prev,
-      transactions: prev.transactions.map((t) =>
-        t.id === txId
-          ? {
-              ...t,
-              approvalStatus: approved ? 'approved' : 'rejected',
-              reviewedBy: userEmail || prev.settings.ownerEmail,
-              reviewedAt: new Date().toISOString(),
-            }
-          : t
-      ),
-    }));
+    commitState((prev) => {
+      const target = prev.transactions.find((t) => t.id === txId);
+      let nextMf = prev.mfPortfolio;
+      if (approved && target && target.mfId && target.approvalStatus !== 'approved') {
+        const isSwp = String(target.category || '').trim().toLowerCase() === 'mutual fund swp';
+        const sign = isSwp ? -1 : 1;
+        nextMf = prev.mfPortfolio.map((m) => {
+          if (m.id !== target.mfId) return m;
+          const nav = m.livePrice > 0 ? m.livePrice : m.avgCost;
+          const units = nav > 0 ? (Number(target.amount) || 0) / nav : 0;
+          return applyMfDelta(m, sign * (Number(target.amount) || 0), sign * units, nav);
+        });
+      }
+      return {
+        ...prev,
+        transactions: prev.transactions.map((t) =>
+          t.id === txId
+            ? {
+                ...t,
+                approvalStatus: approved ? 'approved' : 'rejected',
+                reviewedBy: userEmail || prev.settings.ownerEmail,
+                reviewedAt: new Date().toISOString(),
+              }
+            : t
+        ),
+        mfPortfolio: nextMf,
+      };
+    });
 
   const updateAndApproveTx = async (txId: string, patch: Partial<Transaction>) => {
-    await commitState((prev) => ({
-      ...prev,
-      transactions: prev.transactions.map((t) =>
-        t.id === txId
-          ? {
-              ...t,
-              ...patch,
-              approvalStatus: 'approved',
-              reviewedBy: userEmail || prev.settings.ownerEmail,
-              reviewedAt: new Date().toISOString(),
-            }
-          : t
-      ),
-    }));
+    await commitState((prev) => {
+      const target = prev.transactions.find((t) => t.id === txId);
+      const nextTx = target ? { ...target, ...patch } : null;
+      let nextMf = prev.mfPortfolio;
+      if (nextTx && nextTx.mfId && target?.approvalStatus !== 'approved') {
+        const isSwp = String(nextTx.category || '').trim().toLowerCase() === 'mutual fund swp';
+        const sign = isSwp ? -1 : 1;
+        nextMf = prev.mfPortfolio.map((m) => {
+          if (m.id !== nextTx.mfId) return m;
+          const nav = m.livePrice > 0 ? m.livePrice : m.avgCost;
+          const units = nav > 0 ? (Number(nextTx.amount) || 0) / nav : 0;
+          return applyMfDelta(m, sign * (Number(nextTx.amount) || 0), sign * units, nav);
+        });
+      }
+      return {
+        ...prev,
+        transactions: prev.transactions.map((t) =>
+          t.id === txId
+            ? {
+                ...t,
+                ...patch,
+                approvalStatus: 'approved',
+                reviewedBy: userEmail || prev.settings.ownerEmail,
+                reviewedAt: new Date().toISOString(),
+              }
+            : t
+        ),
+        mfPortfolio: nextMf,
+      };
+    });
     showToast('Family transaction approved');
   };
 
@@ -817,6 +924,16 @@ export default function App() {
           const id = String(parsed.txId || item.target_id);
           const target = prev.transactions.find((t) => t.id === id);
           if (target) {
+            if (target.mfId && target.approvalStatus === 'approved') {
+              const isSwp = String(target.category || '').trim().toLowerCase() === 'mutual fund swp';
+              const sign = isSwp ? -1 : 1;
+              nextMf = nextMf.map((m) => {
+                if (m.id !== target.mfId) return m;
+                const nav = m.livePrice > 0 ? m.livePrice : m.avgCost;
+                const units = nav > 0 ? (Number(target.amount) || 0) / nav : 0;
+                return applyMfDelta(m, -sign * (Number(target.amount) || 0), -sign * units, nav);
+              });
+            }
             nextDeleted = [
               {
                 id: uid(),
@@ -977,11 +1094,23 @@ export default function App() {
               reviewedAt: new Date().toISOString(),
               visibility: (parsed.visibility === 'Only me' ? 'Only me' : 'Household') as Transaction['visibility'],
               loanId: String(parsed.loanId || ''),
+              mfId: String(parsed.mfId || ''),
+              mfInstallmentDate: String(parsed.mfInstallmentDate || ''),
               status: 'active',
               version: Number(parsed.version) || 1,
               updatedAt: new Date().toISOString(),
             };
             const exists = prev.transactions.some((t) => t.id === txId);
+            if (!exists && approvedTx.mfId) {
+              const isSwp = String(approvedTx.category || '').trim().toLowerCase() === 'mutual fund swp';
+              const sign = isSwp ? -1 : 1;
+              nextMf = nextMf.map((m) => {
+                if (m.id !== approvedTx.mfId) return m;
+                const nav = m.livePrice > 0 ? m.livePrice : m.avgCost;
+                const units = nav > 0 ? (Number(approvedTx.amount) || 0) / nav : 0;
+                return applyMfDelta(m, sign * (Number(approvedTx.amount) || 0), sign * units, nav);
+              });
+            }
             nextTransactions = exists
               ? prev.transactions.map((t) => (t.id === txId ? approvedTx : t))
               : [approvedTx, ...prev.transactions];
@@ -1024,7 +1153,7 @@ export default function App() {
             date: todayISO(),
             category: loan.loanMode === 'Renewable - interest only' ? 'Loan Interest' : 'Loan EMI',
             paymentMethod: state.settings.banks[0] || 'Cash',
-            paidBy: state.settings.ownerProfile?.name?.trim() || effectiveUserEmail || ownerDisplayName(state.settings),
+            paidBy: userRole === 'owner' ? ownerDisplayName(state.settings) : effectiveUserEmail,
             fromWhom: 'Self / Primary Account',
             notes: 'Recorded from Loans / Assist',
           }
@@ -1114,6 +1243,175 @@ export default function App() {
     showToast(`Updated ${category} (${formatINR(details.amount)}) for ${loan.name}`);
   };
 
+  const recordMFPayment = async (mf: MFItem, details: MFSipPaymentDetails) => {
+    const paymentDate = details.date || todayISO();
+    const method = details.paymentMethod || mf.paymentMethod || state.settings.banks[0] || 'UPI';
+    const category = details.category || 'Mutual Fund SIP';
+    const isSwp = category === 'Mutual Fund SWP';
+    const sign = isSwp ? -1 : 1;
+    const baseNote = formatPaymentMetaNote({
+      paidBy: details.paidBy || mf.paidBy || effectiveUserEmail,
+      fromWhom: details.fromWhom,
+      paymentMethod: method,
+      notes: details.notes,
+    });
+    const fullNote = `${baseNote}${baseNote ? ' ' : ''}[MF: ${mf.name}]`.trim();
+
+    const nav = details.nav && details.nav > 0 ? details.nav : mf.livePrice > 0 ? mf.livePrice : mf.avgCost;
+    const units =
+      details.units && details.units > 0
+        ? details.units
+        : nav > 0
+          ? details.amount / nav
+          : 0;
+
+    const newTx: Transaction = {
+      id: uid(),
+      date: paymentDate,
+      mfInstallmentDate: paymentDate,
+      type: 'Investment',
+      category,
+      subcategory: mf.name,
+      paymentMethod: method,
+      amount: details.amount,
+      notes: fullNote,
+      addedBy: effectiveUserEmail,
+      timestamp: new Date().toISOString(),
+      approvalStatus: userRole === 'owner' ? 'approved' : 'pending',
+      visibility: mf.visibility || 'Household',
+      mfId: mf.id,
+      status: 'active',
+      version: 1,
+      updatedAt: new Date().toISOString(),
+    };
+
+    await commitState((prev) => ({
+      ...prev,
+      transactions: [newTx, ...prev.transactions],
+      mfPortfolio:
+        userRole === 'owner'
+          ? prev.mfPortfolio.map((m) =>
+              m.id === mf.id
+                ? applyMfDelta(m, sign * details.amount, sign * units, nav)
+                : m
+            )
+          : prev.mfPortfolio,
+    }));
+
+    showToast(
+      userRole === 'owner'
+        ? `Recorded ${category} (${formatINR(details.amount)}) on ${fmtDateHuman(paymentDate)} for ${mf.name}`
+        : `Submitted ${category} (${formatINR(details.amount)}) for ${ownerDisplayName(state.settings)} approval`
+    );
+  };
+
+  const updateMFTransaction = async (
+    tx: Transaction,
+    mf: MFItem,
+    details: MFSipPaymentDetails
+  ) => {
+    const paymentDate = details.date || tx.date || todayISO();
+    const method = details.paymentMethod || tx.paymentMethod || state.settings.banks[0] || 'UPI';
+    const category = details.category || tx.category || 'Mutual Fund SIP';
+    const baseNote = formatPaymentMetaNote({
+      paidBy: details.paidBy || effectiveUserEmail,
+      fromWhom: details.fromWhom,
+      paymentMethod: method,
+      notes: details.notes,
+    });
+    const fullNote = `${baseNote}${baseNote ? ' ' : ''}[MF: ${mf.name}]`.trim();
+
+    const patch: Partial<Transaction> = {
+      date: paymentDate,
+      mfInstallmentDate: paymentDate,
+      category,
+      subcategory: tx.subcategory || mf.name,
+      paymentMethod: method,
+      amount: details.amount,
+      notes: fullNote,
+      mfId: tx.mfId || mf.id,
+    };
+
+    if (userRole !== 'owner') {
+      await queueApprovalRequest('edit_transaction', tx.id, {
+        txId: tx.id,
+        name: `${mf.name} · ${category} (${formatINR(details.amount)} · ${paymentDate})`,
+        patch,
+      });
+      return;
+    }
+
+    const oldSwp = String(tx.category || '').trim().toLowerCase() === 'mutual fund swp';
+    const newSwp = category === 'Mutual Fund SWP';
+    const oldSign = oldSwp ? -1 : 1;
+    const newSign = newSwp ? -1 : 1;
+    const nav = details.nav && details.nav > 0 ? details.nav : mf.livePrice > 0 ? mf.livePrice : mf.avgCost;
+    const oldUnits = nav > 0 ? (Number(tx.amount) || 0) / nav : 0;
+    const newUnits =
+      details.units && details.units > 0
+        ? details.units
+        : nav > 0
+          ? details.amount / nav
+          : 0;
+
+    await commitState((prev) => ({
+      ...prev,
+      transactions: prev.transactions.map((t) =>
+        t.id === tx.id
+          ? {
+              ...t,
+              ...patch,
+              version: (Number(t.version) || 1) + 1,
+              updatedAt: new Date().toISOString(),
+            }
+          : t
+      ),
+      mfPortfolio: prev.mfPortfolio.map((m) =>
+        m.id === mf.id
+          ? applyMfDelta(
+              m,
+              newSign * details.amount - oldSign * (Number(tx.amount) || 0),
+              newSign * newUnits - oldSign * oldUnits,
+              nav
+            )
+          : m
+      ),
+    }));
+    showToast(`Updated ${category} (${formatINR(details.amount)}) for ${mf.name}`);
+  };
+
+  const deleteMFTransaction = async (tx: Transaction, mf: MFItem) => {
+    if (userRole !== 'owner') {
+      await queueApprovalRequest('delete_transaction', tx.id, {
+        txId: tx.id,
+        name: `${mf.name} · ${tx.category} (${formatINR(tx.amount)} · ${tx.date})`,
+      });
+      return;
+    }
+    const isSwp = String(tx.category || '').trim().toLowerCase() === 'mutual fund swp';
+    const sign = isSwp ? -1 : 1;
+    const nav = mf.livePrice > 0 ? mf.livePrice : mf.avgCost;
+    const units = nav > 0 ? (Number(tx.amount) || 0) / nav : 0;
+    const archive: DeletedRecord = {
+      id: uid(),
+      entityType: 'Transaction',
+      deletedAt: todayISO(),
+      deletedBy: userEmail || state.settings.ownerEmail,
+      recordSnapshot: JSON.stringify(tx),
+    };
+    await commitState((prev) => ({
+      ...prev,
+      transactions: prev.transactions.filter((t) => t.id !== tx.id),
+      mfPortfolio: prev.mfPortfolio.map((m) =>
+        m.id === mf.id
+          ? applyMfDelta(m, -sign * (Number(tx.amount) || 0), -sign * units, nav)
+          : m
+      ),
+      deletedRecords: [archive, ...prev.deletedRecords],
+    }));
+    showToast(`Removed ${tx.category} payment from ${mf.name}`);
+  };
+
   const restoreDeletedRecord = async (rec: DeletedRecord) => {
     let parsed: unknown;
     try {
@@ -1179,6 +1477,7 @@ export default function App() {
     ownerOnly?: boolean;
     badge?: number;
   }> = [
+    { key: 'assist', label: 'Daily Assist', icon: Bell, ownerOnly: true },
     { key: 'dashboard', label: 'Dashboard', icon: Home },
     { key: 'add', label: 'Add Entry', icon: Plus },
     { key: 'transactions', label: 'Transactions', icon: List, ownerOnly: true },
@@ -1192,7 +1491,6 @@ export default function App() {
     { key: 'farm', label: 'Farm', icon: Sprout },
     { key: 'animals', label: 'Animals', icon: Sprout },
     { key: 'hatching', label: 'Hatching', icon: Bell },
-    { key: 'assist', label: 'Daily Assist', icon: Bell, ownerOnly: true },
     { key: 'dailyWork', label: 'Daily Work', icon: Check, ownerOnly: true },
     { key: 'planner', label: 'Weekly Planner', icon: List, ownerOnly: true },
     { key: 'investments', label: 'Investments', icon: TrendingUp, ownerOnly: true },
@@ -1211,6 +1509,7 @@ export default function App() {
   const topLinks: Array<{ key: TabKey; label: string }> = (
     userRole === 'owner'
       ? [
+          { key: 'assist' as TabKey, label: 'Daily Assist' },
           { key: 'dashboard' as TabKey, label: 'Dashboard' },
           { key: 'transactions' as TabKey, label: 'Log' },
           { key: 'loans' as TabKey, label: 'Loans' },
@@ -1314,7 +1613,7 @@ export default function App() {
               {theme === 'dark' ? <Sun className="w-4 h-4 text-[#E7A83B]" /> : <Moon className="w-4 h-4" />}
             </button>
             {!googleTokenReady ? (
-              <GoogleSignInButton onClick={() => void handleGoogleSignIn('gis')} loading={authLoading} label="Connect Sheets" />
+              <GoogleSignInButton onClick={() => void handleGoogleSignIn('auto')} loading={authLoading} label="Connect Sheets" />
             ) : (
               <button
                 type="button"
@@ -1393,17 +1692,15 @@ export default function App() {
                   </span>
                   {!googleTokenReady ? (
                     <div className="flex flex-wrap items-center gap-2 shrink-0">
-                      <GoogleSignInButton onClick={() => void handleGoogleSignIn('gis')} loading={authLoading} label="Connect Sheets" />
-                      {getAuthDiagnostics().hasFirebaseFallback && (
-                        <button
-                          type="button"
-                          disabled={authLoading}
-                          onClick={() => void handleGoogleSignIn('firebase')}
-                          className="px-3 py-2 rounded-lg border border-[#B87914]/50 bg-white/80 dark:bg-[#131C2B] text-[#7A4E0B] dark:text-[#F4C46D] text-xs font-semibold hover:bg-white dark:hover:bg-[#1A2538] disabled:opacity-50"
-                        >
-                          Use Built-in Sign-In
-                        </button>
-                      )}
+                      <GoogleSignInButton onClick={() => void handleGoogleSignIn('auto')} loading={authLoading} label="Connect Sheets" />
+                      <button
+                        type="button"
+                        disabled={authLoading}
+                        onClick={() => void handleGoogleSignIn('gis')}
+                        className="px-3 py-2 rounded-lg border border-[#B87914]/50 bg-white/80 dark:bg-[#131C2B] text-[#7A4E0B] dark:text-[#F4C46D] text-xs font-semibold hover:bg-white dark:hover:bg-[#1A2538] disabled:opacity-50"
+                      >
+                        Use Custom Client ID
+                      </button>
                     </div>
                   ) : (
                     <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -1517,6 +1814,7 @@ export default function App() {
                 <AddTransactionView
                   settings={scopedState.settings}
                   loans={scopedState.loans}
+                  mfPortfolio={scopedState.mfPortfolio}
                   transactions={scopedState.transactions}
                   userEmail={effectiveUserEmail}
                   userRole={userRole}
@@ -1816,6 +2114,7 @@ export default function App() {
                     }));
                   }}
                   onRecordLoanPayment={recordLoanPayment}
+                  onRecordMFPayment={recordMFPayment}
                 />
               )}
 
@@ -1854,9 +2153,14 @@ export default function App() {
               {tab === 'investments' && (
                 <InvestmentsView
                   state={state}
+                  userEmail={effectiveUserEmail}
+                  userRole={userRole}
                   onUpdatePortfolio={(portfolio) => commitState((prev) => ({ ...prev, portfolio }))}
                   onUpdateMF={(mfPortfolio) => commitState((prev) => ({ ...prev, mfPortfolio }))}
                   onUpdateETF={(etfPortfolio) => commitState((prev) => ({ ...prev, etfPortfolio }))}
+                  onRecordMFPayment={recordMFPayment}
+                  onUpdateMFTransaction={updateMFTransaction}
+                  onDeleteMFTransaction={deleteMFTransaction}
                   onOpenMarketWorkspace={() => goToTab('itos')}
                 />
               )}

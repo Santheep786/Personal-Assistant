@@ -28,7 +28,7 @@ export const SHEET_SCHEMAS = {
   Transactions: [
     'id', 'date', 'type', 'category', 'subcategory', 'paymentMethod', 'amount', 'notes', 'addedBy',
     'timestamp', 'approvalStatus', 'reviewedBy', 'reviewedAt', 'reviewNote', 'visibility', 'pendingAction',
-    ...VERSION_HEADERS, 'loanId', 'loanInstallmentDate',
+    ...VERSION_HEADERS, 'loanId', 'loanInstallmentDate', 'mfId', 'mfInstallmentDate',
   ],
   Loans: [
     'id', 'name', 'lender', 'principal', 'rate', 'tenureMonths', 'startDate', 'dueDay',
@@ -57,6 +57,7 @@ export const SHEET_SCHEMAS = {
     'id', 'name', 'category', 'units', 'avgCost', 'livePrice', 'invested', 'marketValue',
     'pnl', 'pnlPct', 'notes', 'updatedAt', 'investmentType', 'startMonth', 'startDate',
     'remindDaysBefore', 'contributions', 'monthlyAmount', 'schemeCode', 'valuationMode', 'valuationDate',
+    'folioNumber', 'dueDay', 'tenureMonths', 'paidBy', 'paymentMethod', 'visibility', 'mfStatus',
   ],
   ETFPortfolio: [
     'id', 'symbol', 'name', 'category', 'quantity', 'avgCost', 'exchange', 'livePrice',
@@ -992,6 +993,8 @@ function parseFetchedValuesToLedger(
       expectedVersion: toNum(r.expectedVersion, 0),
       loanId: r.loanId || '',
       loanInstallmentDate: normalizeDateISO(r.loanInstallmentDate),
+      mfId: r.mfId || '',
+      mfInstallmentDate: normalizeDateISO(r.mfInstallmentDate),
       _extra: row.extra,
     });
   });
@@ -1309,6 +1312,17 @@ function parseFetchedValuesToLedger(
       schemeCode: r.schemeCode || '',
       valuationMode: (r.valuationMode === 'manual' ? 'manual' : r.valuationMode === 'actual' ? 'actual' : 'live') as MFItem['valuationMode'],
       valuationDate: normalizeDateISO(r.valuationDate),
+      folioNumber: r.folioNumber || '',
+      dueDay: r.dueDay !== '' && toNum(r.dueDay, 0) > 0 ? Math.min(31, Math.max(1, toNum(r.dueDay, 5))) : undefined,
+      tenureMonths: r.tenureMonths !== '' && toNum(r.tenureMonths, 0) > 0 ? toNum(r.tenureMonths, 0) : undefined,
+      paidBy: r.paidBy || '',
+      paymentMethod: r.paymentMethod || '',
+      visibility: normalizeVisibility(r.visibility),
+      mfStatus: (String(r.mfStatus || '').trim().toLowerCase() === 'paused'
+        ? 'Paused'
+        : String(r.mfStatus || '').trim().toLowerCase() === 'closed'
+          ? 'Closed'
+          : 'Active') as MFItem['mfStatus'],
       _extra: row.extra,
     });
   });

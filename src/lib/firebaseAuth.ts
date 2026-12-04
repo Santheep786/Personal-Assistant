@@ -8,16 +8,20 @@ import {
 } from 'firebase/auth';
 import firebaseConfig from '../../firebase-applet-config.json';
 
-// Default Google OAuth 2.0 Web Client ID (Personal Assistant project: personal-assistant-507508)
-export const DEFAULT_GOOGLE_OAUTH_CLIENT_ID =
-  '268317691803-ucr4tm8s5mb6im0b4kt9mna4qd9k0i5t.apps.googleusercontent.com';
+// Default Google OAuth 2.0 Web Client ID provisioned for this applet
+export const DEFAULT_GOOGLE_OAUTH_CLIENT_ID = String(firebaseConfig?.oAuthClientId || '').trim();
 
+const LEGACY_BROKEN_CLIENT_ID = '268317691803-ucr4tm8s5mb6im0b4kt9mna4qd9k0i5t.apps.googleusercontent.com';
 const CUSTOM_CLIENT_ID_STORAGE_KEY = 'ledger-google-oauth-client-id-v1';
 
 export function getGoogleOAuthClientId(): string {
   try {
     const saved = localStorage.getItem(CUSTOM_CLIENT_ID_STORAGE_KEY)?.trim();
-    if (saved) return saved;
+    if (saved === LEGACY_BROKEN_CLIENT_ID) {
+      localStorage.removeItem(CUSTOM_CLIENT_ID_STORAGE_KEY);
+    } else if (saved) {
+      return saved;
+    }
   } catch {
     // ignore storage access issues
   }
@@ -89,6 +93,7 @@ declare global {
 
 export interface AuthUser {
   email: string;
+  displayName?: string;
 }
 
 export interface AuthSession {
@@ -342,14 +347,17 @@ async function verifyGrantedSheetsScope(
   }
 }
 
-async function fetchGoogleUserEmail(accessToken: string): Promise<string> {
+async function fetchGoogleUserProfile(accessToken: string): Promise<{ email: string; displayName: string }> {
   try {
     const res = await fetch('https://www.googleapis.com/oauth2/v2/userinfo', {
       headers: { Authorization: `Bearer ${accessToken}` },
     });
     if (res.ok) {
-      const data = (await res.json()) as { email?: string };
-      if (data.email) return String(data.email).trim();
+      const data = (await res.json()) as { email?: string; name?: string; given_name?: string };
+      return {
+        email: String(data.email || '').trim(),
+        displayName: String(data.given_name || data.name || '').trim(),
+      };
     }
   } catch {
     // fallback below
@@ -361,13 +369,13 @@ async function fetchGoogleUserEmail(accessToken: string): Promise<string> {
     );
     if (res.ok) {
       const data = (await res.json()) as { email?: string };
-      if (data.email) return String(data.email).trim();
+      if (data.email) return { email: String(data.email).trim(), displayName: '' };
     }
   } catch {
     // ignore
   }
 
-  return '';
+  return { email: '', displayName: '' };
 }
 
 export async function signInWithFirebaseWorkspace(forceConsent = false): Promise<AuthSession> {
@@ -380,6 +388,7 @@ export async function signInWithFirebaseWorkspace(forceConsent = false): Promise
   WORKSPACE_SCOPES.forEach((s) => provider.addScope(s));
   provider.setCustomParameters({
     prompt: forceConsent || needsConsentRetry ? 'consent' : 'select_account',
+    include_granted_scopes: 'true',
   });
 
   isSigningInFirebase = true;
@@ -405,7 +414,11 @@ export async function signInWithFirebaseWorkspace(forceConsent = false): Promise
       );
     }
 
-    const email = result.user?.email || (await fetchGoogleUserEmail(accessToken));
+    const profile = !result.user?.email || !result.user?.displayName
+      ? await fetchGoogleUserProfile(accessToken)
+      : { email: result.user.email, displayName: result.user.displayName };
+    const email = result.user?.email || profile.email;
+    const displayName = (result.user?.displayName || profile.displayName || '').trim();
     cachedAccessToken = accessToken;
     cachedUserEmail = email;
     tokenExpiresAt = Date.now() + 55 * 60 * 1000;
@@ -413,7 +426,7 @@ export async function signInWithFirebaseWorkspace(forceConsent = false): Promise
     needsConsentRetry = false;
 
     const session: AuthSession = {
-      user: { email },
+      user: { email, displayName },
       accessToken: cachedAccessToken,
       provider: 'firebase',
     };
@@ -440,13 +453,20 @@ export async function signInWithFirebaseWorkspace(forceConsent = false): Promise
 
 export async function signInWithGoogleWorkspace(
   forceConsent = false,
-  mode: 'auto' | 'gis' | 'firebase' = 'gis'
+  mode: 'auto' | 'gis' | 'firebase' = 'auto'
 ): Promise<AuthSession> {
-  if (mode === 'firebase') {
+  const activeClientId = getGoogleOAuthClientId();
+  const hasCustomClientId = Boolean(activeClientId && activeClientId !== DEFAULT_GOOGLE_OAUTH_CLIENT_ID);
+  const resolvedMode: 'gis' | 'firebase' =
+    mode === 'auto'
+      ? hasCustomClientId || !hasValidFirebaseConfig()
+        ? 'gis'
+        : 'firebase'
+      : mode;
+
+  if (resolvedMode === 'firebase') {
     return signInWithFirebaseWorkspace(forceConsent);
   }
-
-  const activeClientId = getGoogleOAuthClientId();
 
   // Trigger GIS synchronously when script is already loaded so browser popup blockers allow the window
   if (!window.google?.accounts?.oauth2) {
@@ -484,15 +504,15 @@ export async function signInWithGoogleWorkspace(
     );
   }
 
-  const email = await fetchGoogleUserEmail(accessToken);
+  const profile = await fetchGoogleUserProfile(accessToken);
   const expiresInSec = Number(tokenResp.expires_in) || 3600;
   cachedAccessToken = accessToken;
-  cachedUserEmail = email;
+  cachedUserEmail = profile.email;
   tokenExpiresAt = Date.now() + Math.max(60, expiresInSec - 30) * 1000;
   needsConsentRetry = false;
 
   const session: AuthSession = {
-    user: { email },
+    user: { email: profile.email, displayName: profile.displayName },
     accessToken: cachedAccessToken,
     provider: 'gis',
   };

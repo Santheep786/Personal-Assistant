@@ -109,7 +109,7 @@ export function MoreHubView({
   theme?: 'light' | 'dark';
   onToggleTheme?: () => void;
   onQuickAdd?: (text: string) => Promise<void> | void;
-  onSignInGoogle: (mode?: 'gis' | 'firebase') => Promise<void> | void;
+  onSignInGoogle: (mode?: 'auto' | 'gis' | 'firebase') => Promise<void> | void;
   onUpdateOAuthClientId?: (clientId: string) => void;
   onSignOutGoogle: () => void;
   onSyncPush: () => Promise<void> | void;
@@ -395,17 +395,15 @@ export function MoreHubView({
           <div className="flex flex-wrap items-center gap-3">
             {!googleTokenReady ? (
               <>
-                <GoogleSignInButton onClick={() => void onSignInGoogle('gis')} loading={sheetBusy} label="Connect Google Sheets" />
-                {getAuthDiagnostics().hasFirebaseFallback && (
-                  <button
-                    type="button"
-                    disabled={sheetBusy}
-                    onClick={() => void onSignInGoogle('firebase')}
-                    className="px-3.5 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-xs font-semibold text-[#192231] dark:text-[#EEF2F7] hover:bg-[#EFE9DC] dark:hover:bg-[#223047] disabled:opacity-50"
-                  >
-                    Use Built-in Google Sign-In
-                  </button>
-                )}
+                <GoogleSignInButton onClick={() => void onSignInGoogle('auto')} loading={sheetBusy} label="Connect Google Sheets" />
+                <button
+                  type="button"
+                  disabled={sheetBusy}
+                  onClick={() => void onSignInGoogle('gis')}
+                  className="px-3.5 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-xs font-semibold text-[#192231] dark:text-[#EEF2F7] hover:bg-[#EFE9DC] dark:hover:bg-[#223047] disabled:opacity-50"
+                >
+                  Use Custom OAuth Client
+                </button>
               </>
             ) : (
               <>

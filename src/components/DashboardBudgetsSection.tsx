@@ -28,11 +28,14 @@ interface DashboardBudgetsSectionProps {
 
 interface ScopeCategoryRow {
   category: string;
+  hasLimit: boolean;
   monthlyLimit: number;
   monthlySpent: number;
+  monthlyTxCount: number;
   monthlyPct: number;
   yearlyLimit: number;
   yearlySpent: number;
+  yearlyTxCount: number;
   yearlyPct: number;
 }
 
@@ -41,53 +44,66 @@ interface ScopeSummary {
   title: string;
   subtitleTag: string;
   monthlyCap: number;
-  monthlySpent: number;
-  monthlyRemaining: number;
-  monthlyPct: number;
   yearlyCap: number;
-  yearlySpent: number;
+  cappedMonthlySpent: number;
+  cappedYearlySpent: number;
+  uncappedMonthlySpent: number;
+  uncappedYearlySpent: number;
+  totalMonthlySpent: number;
+  totalYearlySpent: number;
+  monthlyRemaining: number;
   yearlyRemaining: number;
-  yearlyPct: number;
-  actualMonthlyScopeSpend: number;
-  actualYearlyScopeSpend: number;
-  rows: ScopeCategoryRow[];
+  monthlyBudgetPct: number;
+  yearlyBudgetPct: number;
+  monthlyTxCount: number;
+  yearlyTxCount: number;
+  budgetedRows: ScopeCategoryRow[];
+  uncappedRows: ScopeCategoryRow[];
 }
 
-function BudgetGaugeRing({
-  spent,
-  cap,
-  pct,
-  periodLabel,
-  accentTone,
+function ScopeGaugeRing({
+  value,
+  denom,
+  centerPrimary,
+  centerSecondary,
+  tone,
+  isShareMode = false,
 }: {
-  spent: number;
-  cap: number;
-  pct: number;
-  periodLabel: string;
-  accentTone: 'green' | 'amber';
+  value: number;
+  denom: number;
+  centerPrimary: string;
+  centerSecondary: string;
+  tone: 'green' | 'amber';
+  isShareMode?: boolean;
 }) {
-  const size = 76;
-  const stroke = 8;
+  const size = 68;
+  const stroke = 7;
   const radius = (size - stroke) / 2;
   const circumference = 2 * Math.PI * radius;
 
-  const isOver = cap > 0 && spent > cap;
-  const isTight = cap > 0 && pct >= 75 && !isOver;
-  const hasUncappedSpend = cap <= 0 && spent > 0;
-  const clampedFraction = cap > 0 ? Math.max(0, Math.min(1, spent / cap)) : hasUncappedSpend ? 1 : 0;
-  const spentLen = clampedFraction * circumference;
-  const remLen = cap > 0 ? Math.max(0, circumference - spentLen) : 0;
+  const hasDenom = denom > 0;
+  const pct = hasDenom ? (value / denom) * 100 : 0;
+  const isOver = !isShareMode && hasDenom && value > denom;
+  const isTight = !isShareMode && hasDenom && pct >= 75 && !isOver;
 
-  const spentColorClass = isOver
+  const clampedFraction = hasDenom ? Math.max(0, Math.min(1, value / denom)) : 0;
+  const fillLen = clampedFraction * circumference;
+  const remLen = hasDenom ? Math.max(0, circumference - fillLen) : 0;
+
+  const activeColorClass = isOver
     ? 'text-[#B83B3B] dark:text-[#EA7373]'
     : isTight
       ? 'text-[#B87914] dark:text-[#E7A83B]'
-      : accentTone === 'amber'
+      : tone === 'amber'
         ? 'text-[#B87914] dark:text-[#E7A83B]'
         : 'text-[#2F6647] dark:text-[#57B67D]';
 
+  const trackRemainClass = isShareMode
+    ? 'text-[#E4DDD0] dark:text-[#243247]'
+    : 'text-[#3B6EB5] dark:text-[#609BF2]';
+
   return (
-    <div className="relative w-[76px] h-[76px] shrink-0 flex items-center justify-center">
+    <div className="relative w-[68px] h-[68px] shrink-0 flex items-center justify-center">
       <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`} className="-rotate-90" aria-hidden="true">
         <circle
           cx={size / 2}
@@ -96,9 +112,9 @@ function BudgetGaugeRing({
           fill="none"
           stroke="currentColor"
           strokeWidth={stroke}
-          className="text-[#EFE9DC] dark:text-[#131C2B]"
+          className="text-[#EFE9DC] dark:text-[#1D293D]"
         />
-        {cap > 0 && remLen > 0.5 && (
+        {hasDenom && remLen > 0.5 && (
           <circle
             cx={size / 2}
             cy={size / 2}
@@ -107,11 +123,11 @@ function BudgetGaugeRing({
             stroke="currentColor"
             strokeWidth={stroke}
             strokeDasharray={`${remLen} ${circumference}`}
-            strokeDashoffset={-spentLen}
-            className="text-[#3B6EB5] dark:text-[#609BF2]"
+            strokeDashoffset={-fillLen}
+            className={trackRemainClass}
           />
         )}
-        {(cap > 0 || hasUncappedSpend) && spentLen > 0.5 && (
+        {hasDenom && fillLen > 0.5 && (
           <circle
             cx={size / 2}
             cy={size / 2}
@@ -119,51 +135,65 @@ function BudgetGaugeRing({
             fill="none"
             stroke="currentColor"
             strokeWidth={stroke}
-            strokeDasharray={`${spentLen} ${circumference}`}
+            strokeDasharray={`${fillLen} ${circumference}`}
             strokeDashoffset={0}
-            className={spentColorClass}
+            className={activeColorClass}
           />
         )}
       </svg>
       <div className="absolute inset-0 flex flex-col items-center justify-center pointer-events-none px-1 text-center">
-        <span className="font-mono-num text-[11px] font-semibold text-[#192231] dark:text-[#EEF2F7] leading-none">
-          {cap > 0 ? `${Math.round(pct)}%` : hasUncappedSpend ? formatINRShort(spent) : '—'}
+        <span className="font-mono-num text-[11px] font-semibold text-[#192231] dark:text-[#EEF2F7] leading-none whitespace-nowrap">
+          {centerPrimary}
         </span>
-        <span className="text-[9px] text-[#535E70] dark:text-[#A6B3C6] mt-0.5 leading-none">
-          {periodLabel}
+        <span className="text-[9px] text-[#535E70] dark:text-[#A6B3C6] mt-0.5 leading-none whitespace-nowrap">
+          {centerSecondary}
         </span>
       </div>
     </div>
   );
 }
 
-function CombinedPortfolioBudgetRing({
-  mySpent,
-  familySpent,
-  totalCap,
-  label,
-}: {
-  mySpent: number;
-  familySpent: number;
-  totalCap: number;
+interface OutflowMixSegment {
+  key: string;
   label: string;
+  amount: number;
+  colorClass: string;
+  swatchClass: string;
+}
+
+function OutflowMixDonut({
+  segments,
+  totalOutflow,
+  periodSubtitle,
+  cappedSpent,
+  totalCap,
+}: {
+  segments: OutflowMixSegment[];
+  totalOutflow: number;
+  periodSubtitle: string;
+  cappedSpent: number;
+  totalCap: number;
 }) {
   const size = 148;
   const stroke = 14;
   const radius = (size - stroke) / 2;
   const circumference = 2 * Math.PI * radius;
 
-  const totalSpent = mySpent + familySpent;
-  const denom = Math.max(totalCap, totalSpent, 1);
-  const remaining = Math.max(0, totalCap - totalSpent);
+  const denom = Math.max(totalOutflow, 1);
+  let cumulativeLen = 0;
+  const arcs = segments.map((seg) => {
+    const len = totalOutflow > 0 ? (seg.amount / denom) * circumference : 0;
+    const offset = -cumulativeLen;
+    cumulativeLen += len;
+    return { ...seg, len, offset };
+  });
 
-  const myLen = (mySpent / denom) * circumference;
-  const famLen = (familySpent / denom) * circumference;
-  const remLen = (remaining / denom) * circumference;
-  const usedPct = totalCap > 0 ? (totalSpent / totalCap) * 100 : 0;
+  const capPct = totalCap > 0 ? (cappedSpent / totalCap) * 100 : 0;
+  const capRemaining = totalCap - cappedSpent;
+  const capBarFill = Math.max(0, Math.min(100, capPct));
 
   return (
-    <div className="flex flex-col items-center justify-center gap-3">
+    <div className="flex flex-col items-center justify-between gap-4 h-full">
       <div className="relative w-[148px] h-[148px] flex items-center justify-center">
         <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`} className="-rotate-90" aria-hidden="true">
           <circle
@@ -173,85 +203,199 @@ function CombinedPortfolioBudgetRing({
             fill="none"
             stroke="currentColor"
             strokeWidth={stroke}
-            className="text-[#EFE9DC] dark:text-[#131C2B]"
+            className="text-[#EFE9DC] dark:text-[#1D293D]"
           />
-          {remLen > 0.5 && (
-            <circle
-              cx={size / 2}
-              cy={size / 2}
-              r={radius}
-              fill="none"
-              stroke="currentColor"
-              strokeWidth={stroke}
-              strokeDasharray={`${remLen} ${circumference}`}
-              strokeDashoffset={-(myLen + famLen)}
-              className="text-[#3B6EB5] dark:text-[#609BF2]"
-            />
-          )}
-          {famLen > 0.5 && (
-            <circle
-              cx={size / 2}
-              cy={size / 2}
-              r={radius}
-              fill="none"
-              stroke="currentColor"
-              strokeWidth={stroke}
-              strokeDasharray={`${famLen} ${circumference}`}
-              strokeDashoffset={-myLen}
-              className="text-[#B87914] dark:text-[#E7A83B]"
-            />
-          )}
-          {myLen > 0.5 && (
-            <circle
-              cx={size / 2}
-              cy={size / 2}
-              r={radius}
-              fill="none"
-              stroke="currentColor"
-              strokeWidth={stroke}
-              strokeDasharray={`${myLen} ${circumference}`}
-              strokeDashoffset={0}
-              className="text-[#2F6647] dark:text-[#57B67D]"
-            />
+          {arcs.map(
+            (arc) =>
+              arc.len > 0.5 && (
+                <circle
+                  key={arc.key}
+                  cx={size / 2}
+                  cy={size / 2}
+                  r={radius}
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth={stroke}
+                  strokeDasharray={`${arc.len} ${circumference}`}
+                  strokeDashoffset={arc.offset}
+                  className={arc.colorClass}
+                />
+              )
           )}
         </svg>
         <div className="absolute inset-0 flex flex-col items-center justify-center text-center pointer-events-none px-3">
-          <span className="font-mono-num text-xl font-semibold text-[#192231] dark:text-[#EEF2F7] leading-tight">
-            {totalCap > 0 ? `${usedPct.toFixed(1)}%` : formatINRShort(totalSpent)}
+          <span className="font-mono-num text-base font-semibold text-[#192231] dark:text-[#EEF2F7] leading-tight whitespace-nowrap">
+            {formatINRShort(totalOutflow)}
           </span>
-          <span className="text-[11px] text-[#535E70] dark:text-[#A6B3C6] leading-tight mt-0.5">
-            {label}
+          <span className="text-[10px] text-[#535E70] dark:text-[#A6B3C6] leading-tight mt-0.5 whitespace-nowrap">
+            {periodSubtitle}
           </span>
         </div>
       </div>
 
       <div className="w-full space-y-1.5 text-xs">
-        <div className="flex items-center justify-between gap-2">
-          <span className="inline-flex items-center gap-1.5 text-[#535E70] dark:text-[#A6B3C6]">
-            <span className="w-2.5 h-2.5 rounded-sm bg-[#2F6647] dark:bg-[#57B67D]" />
-            My Spent
-          </span>
-          <span className="font-mono-num font-semibold text-[#192231] dark:text-[#EEF2F7]">
-            {formatINRShort(mySpent)}
+        {segments.map((seg) => {
+          const sharePct = totalOutflow > 0 ? (seg.amount / totalOutflow) * 100 : 0;
+          return (
+            <div key={seg.key} className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 text-[#535E70] dark:text-[#A6B3C6] min-w-0 truncate">
+                <span className={`w-2.5 h-2.5 rounded-xs shrink-0 ${seg.swatchClass}`} />
+                <span className="truncate">{seg.label}</span>
+              </span>
+              <span className="font-mono-num font-semibold text-[#192231] dark:text-[#EEF2F7] whitespace-nowrap shrink-0">
+                {formatINRShort(seg.amount)}
+                {totalOutflow > 0 && (
+                  <span className="text-[10px] font-normal text-[#535E70] dark:text-[#A6B3C6] ml-1">
+                    ({sharePct >= 10 || sharePct === 0 ? Math.round(sharePct) : sharePct.toFixed(1)}%)
+                  </span>
+                )}
+              </span>
+            </div>
+          );
+        })}
+      </div>
+
+      <div className="w-full pt-2.5 border-t border-[#E4DDD0] dark:border-[#27354A] space-y-1.5">
+        <div className="flex items-center justify-between gap-2 text-[11px]">
+          <span className="text-[#535E70] dark:text-[#A6B3C6] whitespace-nowrap">Budgeted Cap Used</span>
+          <span className="font-mono-num font-semibold text-[#192231] dark:text-[#EEF2F7] whitespace-nowrap">
+            {totalCap > 0 ? `${formatINRShort(cappedSpent)} / ${formatINRShort(totalCap)}` : 'No caps set'}
           </span>
         </div>
-        <div className="flex items-center justify-between gap-2">
-          <span className="inline-flex items-center gap-1.5 text-[#535E70] dark:text-[#A6B3C6]">
-            <span className="w-2.5 h-2.5 rounded-sm bg-[#B87914] dark:bg-[#E7A83B]" />
-            Family Spent
-          </span>
-          <span className="font-mono-num font-semibold text-[#192231] dark:text-[#EEF2F7]">
-            {formatINRShort(familySpent)}
-          </span>
+        <div className="w-full h-1.5 rounded-full bg-[#EFE9DC] dark:bg-[#131C2B] overflow-hidden">
+          <div
+            className={`h-full rounded-full ${
+              capPct > 100
+                ? 'bg-[#B83B3B] dark:bg-[#EA7373]'
+                : capPct >= 75
+                  ? 'bg-[#B87914] dark:bg-[#E7A83B]'
+                  : 'bg-[#2F6647] dark:bg-[#57B67D]'
+            }`}
+            style={{ width: `${capBarFill}%` }}
+          />
         </div>
-        <div className="flex items-center justify-between gap-2">
-          <span className="inline-flex items-center gap-1.5 text-[#535E70] dark:text-[#A6B3C6]">
-            <span className="w-2.5 h-2.5 rounded-sm bg-[#3B6EB5] dark:bg-[#609BF2]" />
-            Remaining Cap
-          </span>
-          <span className="font-mono-num font-semibold text-[#192231] dark:text-[#EEF2F7]">
-            {formatINRShort(remaining)}
-          </span>
+        {totalCap > 0 && (
+          <div className="flex items-center justify-between text-[10px] font-mono-num text-[#535E70] dark:text-[#A6B3C6]">
+            <span>{Math.round(capPct)}% utilized</span>
+            <span
+              className={
+                capRemaining < 0
+                  ? 'text-[#B83B3B] dark:text-[#EA7373] font-semibold'
+                  : 'text-[#3B6EB5] dark:text-[#609BF2] font-semibold'
+              }
+            >
+              {capRemaining < 0
+                ? `Over ${formatINRShort(Math.abs(capRemaining))}`
+                : `${formatINRShort(capRemaining)} left`}
+            </span>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function ScopePeriodSummaryCard({
+  heading,
+  cap,
+  cappedSpent,
+  uncappedSpent,
+  totalSpent,
+  remaining,
+  budgetPct,
+  txCount,
+  combinedPeriodTotal,
+  tone,
+}: {
+  heading: string;
+  cap: number;
+  cappedSpent: number;
+  uncappedSpent: number;
+  totalSpent: number;
+  remaining: number;
+  budgetPct: number;
+  txCount: number;
+  combinedPeriodTotal: number;
+  tone: 'green' | 'amber';
+}) {
+  const hasCap = cap > 0;
+  const sharePct = combinedPeriodTotal > 0 ? (totalSpent / combinedPeriodTotal) * 100 : 0;
+
+  return (
+    <div className="rounded-lg bg-white/90 dark:bg-[#131C2B] border border-[#EFE9DC] dark:border-[#27354A] p-3.5 space-y-2.5">
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-xs font-semibold text-[#192231] dark:text-[#EEF2F7] whitespace-nowrap">{heading}</span>
+        <span className="font-mono-num text-[10px] text-[#535E70] dark:text-[#A6B3C6] whitespace-nowrap">
+          {txCount} tx
+        </span>
+      </div>
+
+      <div className="flex items-center gap-3">
+        <ScopeGaugeRing
+          value={hasCap ? cappedSpent : totalSpent}
+          denom={hasCap ? cap : combinedPeriodTotal}
+          centerPrimary={
+            hasCap
+              ? `${Math.round(budgetPct)}%`
+              : combinedPeriodTotal > 0
+                ? `${sharePct >= 10 || sharePct === 0 ? Math.round(sharePct) : sharePct.toFixed(1)}%`
+                : '0%'
+          }
+          centerSecondary={hasCap ? 'budget' : 'of total'}
+          tone={tone}
+          isShareMode={!hasCap}
+        />
+
+        <div className="min-w-0 flex-1 space-y-1 text-[11px]">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[#535E70] dark:text-[#A6B3C6] whitespace-nowrap">Budget Cap</span>
+            <span className="font-mono-num font-semibold text-[#192231] dark:text-[#EEF2F7] whitespace-nowrap">
+              {hasCap ? formatINRShort(cap) : 'No limit'}
+            </span>
+          </div>
+
+          {hasCap && (
+            <>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[#535E70] dark:text-[#A6B3C6] whitespace-nowrap">Budget Spent</span>
+                <span className="font-mono-num font-semibold text-[#192231] dark:text-[#EEF2F7] whitespace-nowrap">
+                  {formatINRShort(cappedSpent)}
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[#535E70] dark:text-[#A6B3C6] whitespace-nowrap">
+                  {remaining < 0 ? 'Over Cap' : 'Cap Left'}
+                </span>
+                <span
+                  className={`font-mono-num font-semibold whitespace-nowrap ${
+                    remaining < 0
+                      ? 'text-[#B83B3B] dark:text-[#EA7373]'
+                      : 'text-[#3B6EB5] dark:text-[#609BF2]'
+                  }`}
+                >
+                  {formatINRShort(Math.abs(remaining))}
+                </span>
+              </div>
+            </>
+          )}
+
+          <div
+            className={`flex items-center justify-between gap-2 ${
+              hasCap ? 'pt-1 border-t border-[#EFE9DC] dark:border-[#243247]' : ''
+            }`}
+          >
+            <span className="text-[#535E70] dark:text-[#A6B3C6] whitespace-nowrap">Uncapped</span>
+            <span className="font-mono-num font-semibold text-[#192231] dark:text-[#EEF2F7] whitespace-nowrap">
+              {formatINRShort(uncappedSpent)}
+            </span>
+          </div>
+
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-semibold text-[#192231] dark:text-[#EEF2F7] whitespace-nowrap">Total Outflow</span>
+            <span className="font-mono-num font-semibold text-[#192231] dark:text-[#EEF2F7] whitespace-nowrap">
+              {formatINRShort(totalSpent)}
+            </span>
+          </div>
         </div>
       </div>
     </div>
@@ -301,69 +445,114 @@ export function DashboardBudgetsSection({
         if (t.category) categorySet.add(t.category);
       }
 
-      const sumCat = (list: Transaction[], cat: string) =>
-        list
-          .filter((t) => t.category === cat)
-          .reduce((s, t) => s + (Number(t.amount) || 0), 0);
+      const aggCat = (list: Transaction[], cat: string) => {
+        let sum = 0;
+        let count = 0;
+        for (const t of list) {
+          if (t.category === cat) {
+            sum += Number(t.amount) || 0;
+            count += 1;
+          }
+        }
+        return { sum, count };
+      };
 
-      const rows: ScopeCategoryRow[] = Array.from(categorySet)
+      const rawRows = Array.from(categorySet)
         .map((category) => {
           const monthlyLimit = Math.max(0, Number(map[category]) || 0);
           const yearlyLimit = monthlyLimit * 12;
-          const monthlySpent = sumCat(scopeMonthExpenses, category);
-          const yearlySpent = sumCat(scopeFyExpenses, category);
+          const m = aggCat(scopeMonthExpenses, category);
+          const y = aggCat(scopeFyExpenses, category);
           return {
             category,
+            hasLimit: monthlyLimit > 0,
             monthlyLimit,
-            monthlySpent,
-            monthlyPct: monthlyLimit > 0 ? (monthlySpent / monthlyLimit) * 100 : 0,
+            monthlySpent: m.sum,
+            monthlyTxCount: m.count,
             yearlyLimit,
-            yearlySpent,
-            yearlyPct: yearlyLimit > 0 ? (yearlySpent / yearlyLimit) * 100 : 0,
+            yearlySpent: y.sum,
+            yearlyTxCount: y.count,
           };
         })
-        .filter((r) => r.monthlyLimit > 0 || r.monthlySpent > 0 || r.yearlySpent > 0)
+        .filter((r) => r.hasLimit || r.monthlySpent > 0 || r.yearlySpent > 0);
+
+      const totalMonthlySpent = rawRows.reduce((s, r) => s + r.monthlySpent, 0);
+      const totalYearlySpent = rawRows.reduce((s, r) => s + r.yearlySpent, 0);
+
+      const rows: ScopeCategoryRow[] = rawRows.map((r) => ({
+        category: r.category,
+        hasLimit: r.hasLimit,
+        monthlyLimit: r.monthlyLimit,
+        monthlySpent: r.monthlySpent,
+        monthlyTxCount: r.monthlyTxCount,
+        monthlyPct: r.hasLimit
+          ? (r.monthlySpent / r.monthlyLimit) * 100
+          : totalMonthlySpent > 0
+            ? (r.monthlySpent / totalMonthlySpent) * 100
+            : 0,
+        yearlyLimit: r.yearlyLimit,
+        yearlySpent: r.yearlySpent,
+        yearlyTxCount: r.yearlyTxCount,
+        yearlyPct: r.hasLimit
+          ? (r.yearlySpent / r.yearlyLimit) * 100
+          : totalYearlySpent > 0
+            ? (r.yearlySpent / totalYearlySpent) * 100
+            : 0,
+      }));
+
+      const budgetedRows = rows
+        .filter((r) => r.hasLimit)
         .sort(
           (a, b) =>
-            b.monthlySpent - a.monthlySpent ||
-            b.yearlySpent - a.yearlySpent ||
             b.monthlyPct - a.monthlyPct ||
+            b.yearlyPct - a.yearlyPct ||
             b.monthlyLimit - a.monthlyLimit
         );
 
-      const monthlyCap = rows.reduce((s, r) => s + r.monthlyLimit, 0);
+      const uncappedRows = rows
+        .filter((r) => !r.hasLimit)
+        .sort((a, b) => b.monthlySpent - a.monthlySpent || b.yearlySpent - a.yearlySpent);
+
+      const monthlyCap = budgetedRows.reduce((s, r) => s + r.monthlyLimit, 0);
       const yearlyCap = monthlyCap * 12;
-      const monthlySpent = rows.reduce((s, r) => s + r.monthlySpent, 0);
-      const yearlySpent = rows.reduce((s, r) => s + r.yearlySpent, 0);
+      const cappedMonthlySpent = budgetedRows.reduce((s, r) => s + r.monthlySpent, 0);
+      const cappedYearlySpent = budgetedRows.reduce((s, r) => s + r.yearlySpent, 0);
+      const uncappedMonthlySpent = uncappedRows.reduce((s, r) => s + r.monthlySpent, 0);
+      const uncappedYearlySpent = uncappedRows.reduce((s, r) => s + r.yearlySpent, 0);
 
       return {
         key,
         title,
         subtitleTag,
         monthlyCap,
-        monthlySpent,
-        monthlyRemaining: monthlyCap - monthlySpent,
-        monthlyPct: monthlyCap > 0 ? (monthlySpent / monthlyCap) * 100 : 0,
         yearlyCap,
-        yearlySpent,
-        yearlyRemaining: yearlyCap - yearlySpent,
-        yearlyPct: yearlyCap > 0 ? (yearlySpent / yearlyCap) * 100 : 0,
-        actualMonthlyScopeSpend: monthlySpent,
-        actualYearlyScopeSpend: yearlySpent,
-        rows,
+        cappedMonthlySpent,
+        cappedYearlySpent,
+        uncappedMonthlySpent,
+        uncappedYearlySpent,
+        totalMonthlySpent,
+        totalYearlySpent,
+        monthlyRemaining: monthlyCap - cappedMonthlySpent,
+        yearlyRemaining: yearlyCap - cappedYearlySpent,
+        monthlyBudgetPct: monthlyCap > 0 ? (cappedMonthlySpent / monthlyCap) * 100 : 0,
+        yearlyBudgetPct: yearlyCap > 0 ? (cappedYearlySpent / yearlyCap) * 100 : 0,
+        monthlyTxCount: scopeMonthExpenses.length,
+        yearlyTxCount: scopeFyExpenses.length,
+        budgetedRows,
+        uncappedRows,
       };
     };
 
     const mySummary = buildScopeSummary(
       'my',
       `${ownerLabel}'s Expenses (My)`,
-      'Paid by me / personal scope (incl. EMIs)',
+      'Personal scope · EMIs & SIPs',
       myBudgets
     );
     const familySummary = buildScopeSummary(
       'family',
       'Family Expenses',
-      'Paid by family / household (incl. EMIs)',
+      'Household & shared scope',
       familyBudgets
     );
 
@@ -379,15 +568,62 @@ export function DashboardBudgetsSection({
 
   const combinedMonthlyCap = (showMyScope ? mySummary.monthlyCap : 0) + familySummary.monthlyCap;
   const combinedYearlyCap = combinedMonthlyCap * 12;
-  const combinedMonthlySpent = (showMyScope ? mySummary.monthlySpent : 0) + familySummary.monthlySpent;
-  const combinedYearlySpent = (showMyScope ? mySummary.yearlySpent : 0) + familySummary.yearlySpent;
-  const hasAnyBudgets = combinedMonthlyCap > 0;
+  const combinedCappedMonthlySpent =
+    (showMyScope ? mySummary.cappedMonthlySpent : 0) + familySummary.cappedMonthlySpent;
+  const combinedCappedYearlySpent =
+    (showMyScope ? mySummary.cappedYearlySpent : 0) + familySummary.cappedYearlySpent;
+  const combinedTotalMonthlySpent =
+    (showMyScope ? mySummary.totalMonthlySpent : 0) + familySummary.totalMonthlySpent;
+  const combinedTotalYearlySpent =
+    (showMyScope ? mySummary.totalYearlySpent : 0) + familySummary.totalYearlySpent;
+  const hasAnyData =
+    combinedMonthlyCap > 0 || combinedTotalMonthlySpent > 0 || combinedTotalYearlySpent > 0;
+
+  const mixSegments: OutflowMixSegment[] = useMemo(() => {
+    const isMonthly = ringPeriod === 'monthly';
+    const segs: OutflowMixSegment[] = [];
+    if (showMyScope) {
+      segs.push({
+        key: 'my-budgeted',
+        label: 'My Budgeted',
+        amount: isMonthly ? mySummary.cappedMonthlySpent : mySummary.cappedYearlySpent,
+        colorClass: 'text-[#2F6647] dark:text-[#57B67D]',
+        swatchClass: 'bg-[#2F6647] dark:bg-[#57B67D]',
+      });
+      segs.push({
+        key: 'my-uncapped',
+        label: 'My Uncapped',
+        amount: isMonthly ? mySummary.uncappedMonthlySpent : mySummary.uncappedYearlySpent,
+        colorClass: 'text-[#3B6EB5] dark:text-[#609BF2]',
+        swatchClass: 'bg-[#3B6EB5] dark:bg-[#609BF2]',
+      });
+    }
+    segs.push({
+      key: 'family-budgeted',
+      label: 'Family Budgeted',
+      amount: isMonthly ? familySummary.cappedMonthlySpent : familySummary.cappedYearlySpent,
+      colorClass: 'text-[#B87914] dark:text-[#E7A83B]',
+      swatchClass: 'bg-[#B87914] dark:bg-[#E7A83B]',
+    });
+    segs.push({
+      key: 'family-uncapped',
+      label: 'Family Uncapped',
+      amount: isMonthly ? familySummary.uncappedMonthlySpent : familySummary.uncappedYearlySpent,
+      colorClass: 'text-[#64748B] dark:text-[#94A3B8]',
+      swatchClass: 'bg-[#64748B] dark:bg-[#94A3B8]',
+    });
+    return segs;
+  }, [ringPeriod, showMyScope, mySummary, familySummary]);
 
   return (
     <Panel>
       <SectionHeading
         title="Expense Manager · Monthly & Yearly"
-        subtitle={`${fyLabel} · Monthly ${formatINRShort(combinedMonthlySpent)} / ${formatINRShort(combinedMonthlyCap)} · Yearly ${formatINRShort(combinedYearlySpent)} / ${formatINRShort(combinedYearlyCap)}`}
+        subtitle={`${fyLabel} · Total Outflow ${formatINRShort(combinedTotalMonthlySpent)}/mo · ${formatINRShort(combinedTotalYearlySpent)}/yr${
+          combinedMonthlyCap > 0
+            ? ` · Budget Caps ${formatINRShort(combinedMonthlyCap)}/mo (${formatINRShort(combinedYearlyCap)}/yr)`
+            : ''
+        }`}
         action={
           <div className="flex flex-wrap items-center gap-2">
             {showMyScope && (
@@ -432,25 +668,27 @@ export function DashboardBudgetsSection({
         }
       />
 
-      {!hasAnyBudgets && mySummary.actualYearlyScopeSpend === 0 && familySummary.actualYearlyScopeSpend === 0 ? (
+      {!hasAnyData ? (
         <EmptyState
-          title="No monthly or yearly expense limits configured"
-          description="Set category limits for My and Family expenses to track monthly and financial-year spending against targets."
+          title="No monthly or yearly expenses or limits yet"
+          description="Set category limits or log expenses, loan EMIs, and MF SIPs to track My and Family monthly and financial-year spending."
           actionLabel={onOpenBudgets ? 'Set Limits' : undefined}
           onAction={onOpenBudgets}
         />
       ) : (
         <div className="space-y-6">
-          {/* Combined Expense Mix Ring + 4 Monthly/Yearly Totals for My & Family */}
-          <div className="grid grid-cols-1 lg:grid-cols-[270px_1fr] gap-4 pb-5 border-b border-[#EFE9DC] dark:border-[#27354A]">
+          {/* Top Summary: Outflow Mix Donut + Reconciled Budgeted/Uncapped/Total KPIs */}
+          <div className="grid grid-cols-1 lg:grid-cols-[310px_1fr] gap-4 pb-5 border-b border-[#EFE9DC] dark:border-[#27354A]">
             <div className="rounded-lg bg-[#FAF8F3] dark:bg-[#1A2538] border border-[#E4DDD0] dark:border-[#27354A] p-4 flex flex-col justify-between gap-3">
               <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-semibold text-[#192231] dark:text-[#EEF2F7]">Expense Mix</span>
-                <div className="inline-flex rounded-md border border-[#E4DDD0] dark:border-[#27354A] bg-white dark:bg-[#131C2B] p-0.5 text-[10px] font-semibold">
+                <span className="text-xs font-semibold text-[#192231] dark:text-[#EEF2F7] whitespace-nowrap">
+                  Outflow &amp; Budget Mix
+                </span>
+                <div className="inline-flex rounded-md border border-[#E4DDD0] dark:border-[#27354A] bg-white dark:bg-[#131C2B] p-0.5 text-[10px] font-semibold shrink-0">
                   <button
                     type="button"
                     onClick={() => setRingPeriod('monthly')}
-                    className={`px-2 py-0.5 rounded transition-colors ${
+                    className={`px-2 py-0.5 rounded transition-colors whitespace-nowrap ${
                       ringPeriod === 'monthly'
                         ? 'bg-[#192231] dark:bg-[#2F6647] text-white'
                         : 'text-[#535E70] dark:text-[#A6B3C6]'
@@ -461,7 +699,7 @@ export function DashboardBudgetsSection({
                   <button
                     type="button"
                     onClick={() => setRingPeriod('yearly')}
-                    className={`px-2 py-0.5 rounded transition-colors ${
+                    className={`px-2 py-0.5 rounded transition-colors whitespace-nowrap ${
                       ringPeriod === 'yearly'
                         ? 'bg-[#192231] dark:bg-[#2F6647] text-white'
                         : 'text-[#535E70] dark:text-[#A6B3C6]'
@@ -472,308 +710,395 @@ export function DashboardBudgetsSection({
                 </div>
               </div>
 
-              <CombinedPortfolioBudgetRing
-                mySpent={
-                  showMyScope
-                    ? ringPeriod === 'monthly'
-                      ? mySummary.monthlySpent
-                      : mySummary.yearlySpent
-                    : 0
-                }
-                familySpent={ringPeriod === 'monthly' ? familySummary.monthlySpent : familySummary.yearlySpent}
+              <OutflowMixDonut
+                segments={mixSegments}
+                totalOutflow={ringPeriod === 'monthly' ? combinedTotalMonthlySpent : combinedTotalYearlySpent}
+                periodSubtitle={ringPeriod === 'monthly' ? 'this month' : fyLabel}
+                cappedSpent={ringPeriod === 'monthly' ? combinedCappedMonthlySpent : combinedCappedYearlySpent}
                 totalCap={ringPeriod === 'monthly' ? combinedMonthlyCap : combinedYearlyCap}
-                label={ringPeriod === 'monthly' ? 'monthly used' : `${fyLabel} used`}
               />
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 content-stretch">
               {showMyScope && (
                 <>
-                  <div className="rounded-lg bg-[#FAF8F3] dark:bg-[#1A2538] border border-[#E4DDD0] dark:border-[#27354A] px-4 py-3.5 flex flex-col justify-center">
-                    <div className="text-[11px] font-medium text-[#535E70] dark:text-[#A6B3C6]">
-                      My Monthly Limit
+                  <div className="rounded-lg bg-[#FAF8F3] dark:bg-[#1A2538] border border-[#E4DDD0] dark:border-[#27354A] px-4 py-3.5 flex flex-col justify-between gap-2">
+                    <div className="flex items-center justify-between gap-2 text-[11px] font-medium text-[#535E70] dark:text-[#A6B3C6]">
+                      <span>My Monthly Outflow</span>
+                      <span className="font-mono-num whitespace-nowrap">{mySummary.monthlyTxCount} tx</span>
                     </div>
-                    <div className="font-mono-num text-xl font-semibold text-[#192231] dark:text-[#EEF2F7] mt-1">
-                      {formatINR(mySummary.monthlyCap)}
+                    <div className="font-mono-num text-xl font-semibold text-[#192231] dark:text-[#EEF2F7] whitespace-nowrap">
+                      {formatINR(mySummary.totalMonthlySpent)}
                     </div>
-                    <div className="font-mono-num text-[11px] text-[#535E70] dark:text-[#A6B3C6] mt-1">
-                      Spent{' '}
-                      <span className="font-semibold text-[#2F6647] dark:text-[#57B67D]">
-                        {formatINRShort(mySummary.monthlySpent)}
-                      </span>
-                      {mySummary.monthlyCap > 0 && ` · ${Math.round(mySummary.monthlyPct)}% used`}
+                    <div className="space-y-0.5 text-[11px] font-mono-num text-[#535E70] dark:text-[#A6B3C6]">
+                      <div className="flex items-center justify-between gap-2">
+                        <span>Budgeted</span>
+                        <span className="whitespace-nowrap">
+                          <span className="font-semibold text-[#2F6647] dark:text-[#57B67D]">
+                            {formatINRShort(mySummary.cappedMonthlySpent)}
+                          </span>
+                          {mySummary.monthlyCap > 0
+                            ? ` / ${formatINRShort(mySummary.monthlyCap)} (${Math.round(mySummary.monthlyBudgetPct)}%)`
+                            : ' · No cap'}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span>Uncapped</span>
+                        <span className="font-semibold text-[#192231] dark:text-[#EEF2F7] whitespace-nowrap">
+                          {formatINRShort(mySummary.uncappedMonthlySpent)}
+                        </span>
+                      </div>
                     </div>
                   </div>
 
-                  <div className="rounded-lg bg-[#FAF8F3] dark:bg-[#1A2538] border border-[#E4DDD0] dark:border-[#27354A] px-4 py-3.5 flex flex-col justify-center">
-                    <div className="text-[11px] font-medium text-[#535E70] dark:text-[#A6B3C6]">
-                      My Yearly Limit ({fyLabel})
+                  <div className="rounded-lg bg-[#FAF8F3] dark:bg-[#1A2538] border border-[#E4DDD0] dark:border-[#27354A] px-4 py-3.5 flex flex-col justify-between gap-2">
+                    <div className="flex items-center justify-between gap-2 text-[11px] font-medium text-[#535E70] dark:text-[#A6B3C6]">
+                      <span>My Yearly Outflow ({fyLabel})</span>
+                      <span className="font-mono-num whitespace-nowrap">{mySummary.yearlyTxCount} tx</span>
                     </div>
-                    <div className="font-mono-num text-xl font-semibold text-[#192231] dark:text-[#EEF2F7] mt-1">
-                      {formatINR(mySummary.yearlyCap)}
+                    <div className="font-mono-num text-xl font-semibold text-[#192231] dark:text-[#EEF2F7] whitespace-nowrap">
+                      {formatINR(mySummary.totalYearlySpent)}
                     </div>
-                    <div className="font-mono-num text-[11px] text-[#535E70] dark:text-[#A6B3C6] mt-1">
-                      FY Spent{' '}
-                      <span className="font-semibold text-[#2F6647] dark:text-[#57B67D]">
-                        {formatINRShort(mySummary.yearlySpent)}
-                      </span>
-                      {mySummary.yearlyCap > 0 && ` · ${Math.round(mySummary.yearlyPct)}% used`}
+                    <div className="space-y-0.5 text-[11px] font-mono-num text-[#535E70] dark:text-[#A6B3C6]">
+                      <div className="flex items-center justify-between gap-2">
+                        <span>Budgeted</span>
+                        <span className="whitespace-nowrap">
+                          <span className="font-semibold text-[#2F6647] dark:text-[#57B67D]">
+                            {formatINRShort(mySummary.cappedYearlySpent)}
+                          </span>
+                          {mySummary.yearlyCap > 0
+                            ? ` / ${formatINRShort(mySummary.yearlyCap)} (${Math.round(mySummary.yearlyBudgetPct)}%)`
+                            : ' · No cap'}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span>Uncapped</span>
+                        <span className="font-semibold text-[#192231] dark:text-[#EEF2F7] whitespace-nowrap">
+                          {formatINRShort(mySummary.uncappedYearlySpent)}
+                        </span>
+                      </div>
                     </div>
                   </div>
                 </>
               )}
 
-              <div className="rounded-lg bg-[#FAF8F3] dark:bg-[#1A2538] border border-[#E4DDD0] dark:border-[#27354A] px-4 py-3.5 flex flex-col justify-center">
-                <div className="text-[11px] font-medium text-[#535E70] dark:text-[#A6B3C6]">
-                  Family Monthly Limit
+              <div className="rounded-lg bg-[#FAF8F3] dark:bg-[#1A2538] border border-[#E4DDD0] dark:border-[#27354A] px-4 py-3.5 flex flex-col justify-between gap-2">
+                <div className="flex items-center justify-between gap-2 text-[11px] font-medium text-[#535E70] dark:text-[#A6B3C6]">
+                  <span>Family Monthly Outflow</span>
+                  <span className="font-mono-num whitespace-nowrap">{familySummary.monthlyTxCount} tx</span>
                 </div>
-                <div className="font-mono-num text-xl font-semibold text-[#192231] dark:text-[#EEF2F7] mt-1">
-                  {formatINR(familySummary.monthlyCap)}
+                <div className="font-mono-num text-xl font-semibold text-[#192231] dark:text-[#EEF2F7] whitespace-nowrap">
+                  {formatINR(familySummary.totalMonthlySpent)}
                 </div>
-                <div className="font-mono-num text-[11px] text-[#535E70] dark:text-[#A6B3C6] mt-1">
-                  Spent{' '}
-                  <span className="font-semibold text-[#B87914] dark:text-[#E7A83B]">
-                    {formatINRShort(familySummary.monthlySpent)}
-                  </span>
-                  {familySummary.monthlyCap > 0 && ` · ${Math.round(familySummary.monthlyPct)}% used`}
+                <div className="space-y-0.5 text-[11px] font-mono-num text-[#535E70] dark:text-[#A6B3C6]">
+                  <div className="flex items-center justify-between gap-2">
+                    <span>Budgeted</span>
+                    <span className="whitespace-nowrap">
+                      {familySummary.monthlyCap > 0 ? (
+                        <>
+                          <span className="font-semibold text-[#B87914] dark:text-[#E7A83B]">
+                            {formatINRShort(familySummary.cappedMonthlySpent)}
+                          </span>
+                          {` / ${formatINRShort(familySummary.monthlyCap)} (${Math.round(familySummary.monthlyBudgetPct)}%)`}
+                        </>
+                      ) : (
+                        'No limits set'
+                      )}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span>Uncapped</span>
+                    <span className="font-semibold text-[#192231] dark:text-[#EEF2F7] whitespace-nowrap">
+                      {formatINRShort(familySummary.uncappedMonthlySpent)}
+                    </span>
+                  </div>
                 </div>
               </div>
 
-              <div className="rounded-lg bg-[#FAF8F3] dark:bg-[#1A2538] border border-[#E4DDD0] dark:border-[#27354A] px-4 py-3.5 flex flex-col justify-center">
-                <div className="text-[11px] font-medium text-[#535E70] dark:text-[#A6B3C6]">
-                  Family Yearly Limit ({fyLabel})
+              <div className="rounded-lg bg-[#FAF8F3] dark:bg-[#1A2538] border border-[#E4DDD0] dark:border-[#27354A] px-4 py-3.5 flex flex-col justify-between gap-2">
+                <div className="flex items-center justify-between gap-2 text-[11px] font-medium text-[#535E70] dark:text-[#A6B3C6]">
+                  <span>Family Yearly Outflow ({fyLabel})</span>
+                  <span className="font-mono-num whitespace-nowrap">{familySummary.yearlyTxCount} tx</span>
                 </div>
-                <div className="font-mono-num text-xl font-semibold text-[#192231] dark:text-[#EEF2F7] mt-1">
-                  {formatINR(familySummary.yearlyCap)}
+                <div className="font-mono-num text-xl font-semibold text-[#192231] dark:text-[#EEF2F7] whitespace-nowrap">
+                  {formatINR(familySummary.totalYearlySpent)}
                 </div>
-                <div className="font-mono-num text-[11px] text-[#535E70] dark:text-[#A6B3C6] mt-1">
-                  FY Spent{' '}
-                  <span className="font-semibold text-[#B87914] dark:text-[#E7A83B]">
-                    {formatINRShort(familySummary.yearlySpent)}
-                  </span>
-                  {familySummary.yearlyCap > 0 && ` · ${Math.round(familySummary.yearlyPct)}% used`}
+                <div className="space-y-0.5 text-[11px] font-mono-num text-[#535E70] dark:text-[#A6B3C6]">
+                  <div className="flex items-center justify-between gap-2">
+                    <span>Budgeted</span>
+                    <span className="whitespace-nowrap">
+                      {familySummary.yearlyCap > 0 ? (
+                        <>
+                          <span className="font-semibold text-[#B87914] dark:text-[#E7A83B]">
+                            {formatINRShort(familySummary.cappedYearlySpent)}
+                          </span>
+                          {` / ${formatINRShort(familySummary.yearlyCap)} (${Math.round(familySummary.yearlyBudgetPct)}%)`}
+                        </>
+                      ) : (
+                        'No limits set'
+                      )}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span>Uncapped</span>
+                    <span className="font-semibold text-[#192231] dark:text-[#EEF2F7] whitespace-nowrap">
+                      {formatINRShort(familySummary.uncappedYearlySpent)}
+                    </span>
+                  </div>
                 </div>
               </div>
             </div>
           </div>
 
-          {/* Separate My & Family Cards with Dual Monthly / Yearly Donut Charts & Category Bars */}
+          {/* Separate My & Family Scope Cards */}
           <div className={`grid grid-cols-1 ${activeScopes.length > 1 ? 'lg:grid-cols-2' : ''} gap-4`}>
             {activeScopes.map((scope) => {
               const accentTone = scope.key === 'my' ? 'green' : 'amber';
-              const barColorClass =
+              const budgetedBarColorClass =
                 scope.key === 'my' ? 'bg-[#2F6647] dark:bg-[#57B67D]' : 'bg-[#B87914] dark:bg-[#E7A83B]';
-              const maxMonthlyRowSpend = Math.max(1, ...scope.rows.map((r) => r.monthlySpent));
-              const maxYearlyRowSpend = Math.max(1, ...scope.rows.map((r) => r.yearlySpent));
-              const limitCount = scope.rows.filter((r) => r.monthlyLimit > 0).length;
+              const hasAnyRows = scope.budgetedRows.length > 0 || scope.uncappedRows.length > 0;
 
               return (
                 <div
                   key={scope.key}
-                  className="rounded-xl border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3]/60 dark:bg-[#1A2538]/70 p-4 space-y-4"
+                  className="rounded-xl border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3]/60 dark:bg-[#1A2538]/70 p-4 flex flex-col justify-between gap-4"
                 >
-                  <div className="flex items-start justify-between gap-3">
-                    <div className="min-w-0">
-                      <h4 className="text-sm font-semibold text-[#192231] dark:text-[#EEF2F7] truncate">
-                        {scope.title}
-                      </h4>
-                      <p className="text-[11px] text-[#535E70] dark:text-[#A6B3C6] mt-0.5">
-                        {scope.subtitleTag} · {scope.rows.length} categor{scope.rows.length === 1 ? 'y' : 'ies'} ({limitCount} capped)
-                      </p>
+                  <div className="space-y-4">
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <h4 className="text-sm font-semibold text-[#192231] dark:text-[#EEF2F7] truncate">
+                          {scope.title}
+                        </h4>
+                        <p className="text-[11px] text-[#535E70] dark:text-[#A6B3C6] mt-0.5">
+                          {scope.subtitleTag} · {scope.budgetedRows.length} budgeted · {scope.uncappedRows.length}{' '}
+                          uncapped
+                        </p>
+                      </div>
+                      <div className="text-right font-mono-num text-[11px] text-[#535E70] dark:text-[#A6B3C6] whitespace-nowrap shrink-0">
+                        {scope.monthlyCap > 0
+                          ? `Cap ${formatINRShort(scope.monthlyCap)}/mo · ${formatINRShort(scope.yearlyCap)}/yr`
+                          : 'No cap set'}
+                      </div>
                     </div>
-                    <div className="text-right font-mono-num text-[11px] text-[#535E70] dark:text-[#A6B3C6] shrink-0">
-                      {scope.monthlyCap > 0
-                        ? `${formatINRShort(scope.monthlyCap)}/mo · ${formatINRShort(scope.yearlyCap)}/yr`
-                        : 'No cap set'}
-                    </div>
-                  </div>
 
-                  {/* Dual Monthly & Yearly Donut Charts + Numeric Breakdown */}
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pb-3 border-b border-[#EFE9DC] dark:border-[#27354A]">
-                    <div className="rounded-lg bg-white/80 dark:bg-[#131C2B] border border-[#EFE9DC] dark:border-[#27354A] p-3 flex items-center gap-3">
-                      <BudgetGaugeRing
-                        spent={scope.monthlySpent}
+                    {/* Dual Monthly & Yearly Summary Cards */}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pb-3 border-b border-[#EFE9DC] dark:border-[#27354A]">
+                      <ScopePeriodSummaryCard
+                        heading="Monthly"
                         cap={scope.monthlyCap}
-                        pct={scope.monthlyPct}
-                        periodLabel="month"
-                        accentTone={accentTone}
+                        cappedSpent={scope.cappedMonthlySpent}
+                        uncappedSpent={scope.uncappedMonthlySpent}
+                        totalSpent={scope.totalMonthlySpent}
+                        remaining={scope.monthlyRemaining}
+                        budgetPct={scope.monthlyBudgetPct}
+                        txCount={scope.monthlyTxCount}
+                        combinedPeriodTotal={combinedTotalMonthlySpent}
+                        tone={accentTone}
                       />
-                      <div className="min-w-0 flex-1 space-y-1 text-xs">
-                        <div className="font-semibold text-[#192231] dark:text-[#EEF2F7]">Monthly</div>
-                        <div className="flex items-center justify-between gap-2 text-[11px]">
-                          <span className="text-[#535E70] dark:text-[#A6B3C6]">Limit</span>
-                          <span className="font-mono-num font-semibold text-[#192231] dark:text-[#EEF2F7]">
-                            {scope.monthlyCap > 0 ? formatINRShort(scope.monthlyCap) : 'No limit'}
-                          </span>
-                        </div>
-                        <div className="flex items-center justify-between gap-2 text-[11px]">
-                          <span className="text-[#535E70] dark:text-[#A6B3C6]">Spent</span>
-                          <span className="font-mono-num font-semibold text-[#192231] dark:text-[#EEF2F7]">
-                            {formatINRShort(scope.monthlySpent)}
-                          </span>
-                        </div>
-                        <div className="flex items-center justify-between gap-2 text-[11px]">
-                          <span className="text-[#535E70] dark:text-[#A6B3C6]">
-                            {scope.monthlyCap <= 0 ? 'Status' : scope.monthlyRemaining < 0 ? 'Over' : 'Left'}
-                          </span>
-                          <span
-                            className={`font-mono-num font-semibold ${
-                              scope.monthlyCap <= 0
-                                ? 'text-[#535E70] dark:text-[#A6B3C6]'
-                                : scope.monthlyRemaining < 0
-                                  ? 'text-[#B83B3B] dark:text-[#EA7373]'
-                                  : 'text-[#3B6EB5] dark:text-[#609BF2]'
-                            }`}
-                          >
-                            {scope.monthlyCap <= 0
-                              ? 'Tracked'
-                              : formatINRShort(Math.abs(scope.monthlyRemaining))}
-                          </span>
-                        </div>
-                      </div>
+                      <ScopePeriodSummaryCard
+                        heading={`Yearly (${fyLabel})`}
+                        cap={scope.yearlyCap}
+                        cappedSpent={scope.cappedYearlySpent}
+                        uncappedSpent={scope.uncappedYearlySpent}
+                        totalSpent={scope.totalYearlySpent}
+                        remaining={scope.yearlyRemaining}
+                        budgetPct={scope.yearlyBudgetPct}
+                        txCount={scope.yearlyTxCount}
+                        combinedPeriodTotal={combinedTotalYearlySpent}
+                        tone={accentTone}
+                      />
                     </div>
 
-                    <div className="rounded-lg bg-white/80 dark:bg-[#131C2B] border border-[#EFE9DC] dark:border-[#27354A] p-3 flex items-center gap-3">
-                      <BudgetGaugeRing
-                        spent={scope.yearlySpent}
-                        cap={scope.yearlyCap}
-                        pct={scope.yearlyPct}
-                        periodLabel="year"
-                        accentTone={accentTone}
-                      />
-                      <div className="min-w-0 flex-1 space-y-1 text-xs">
-                        <div className="font-semibold text-[#192231] dark:text-[#EEF2F7]">Yearly ({fyLabel})</div>
-                        <div className="flex items-center justify-between gap-2 text-[11px]">
-                          <span className="text-[#535E70] dark:text-[#A6B3C6]">Limit</span>
-                          <span className="font-mono-num font-semibold text-[#192231] dark:text-[#EEF2F7]">
-                            {scope.yearlyCap > 0 ? formatINRShort(scope.yearlyCap) : 'No limit'}
-                          </span>
+                    {/* Category Breakdown */}
+                    {!hasAnyRows ? (
+                      <div className="rounded-lg border border-dashed border-[#D6CEC0] dark:border-[#2C3C55] p-3.5 text-xs space-y-1.5">
+                        <div className="font-semibold text-[#192231] dark:text-[#EEF2F7]">
+                          No {scope.key === 'my' ? 'personal' : 'family'} expenses or limits yet
                         </div>
-                        <div className="flex items-center justify-between gap-2 text-[11px]">
-                          <span className="text-[#535E70] dark:text-[#A6B3C6]">Spent</span>
-                          <span className="font-mono-num font-semibold text-[#192231] dark:text-[#EEF2F7]">
-                            {formatINRShort(scope.yearlySpent)}
-                          </span>
-                        </div>
-                        <div className="flex items-center justify-between gap-2 text-[11px]">
-                          <span className="text-[#535E70] dark:text-[#A6B3C6]">
-                            {scope.yearlyCap <= 0 ? 'Status' : scope.yearlyRemaining < 0 ? 'Over' : 'Left'}
-                          </span>
-                          <span
-                            className={`font-mono-num font-semibold ${
-                              scope.yearlyCap <= 0
-                                ? 'text-[#535E70] dark:text-[#A6B3C6]'
-                                : scope.yearlyRemaining < 0
-                                  ? 'text-[#B83B3B] dark:text-[#EA7373]'
-                                  : 'text-[#3B6EB5] dark:text-[#609BF2]'
+                        <p className="text-[11px] text-[#535E70] dark:text-[#A6B3C6]">
+                          Expenses and loan EMIs paid by {scope.key === 'my' ? ownerLabel : 'Family'} will appear here
+                          automatically.
+                        </p>
+                        {onOpenBudgets && (
+                          <button
+                            type="button"
+                            onClick={onOpenBudgets}
+                            className="text-xs font-semibold text-[#2F6647] dark:text-[#57B67D] hover:underline"
+                          >
+                            Configure {scope.key === 'my' ? 'My' : 'Family'} limits →
+                          </button>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="space-y-4">
+                        {scope.budgetedRows.length > 0 && (
+                          <div className="space-y-2.5">
+                            <div className="flex items-center justify-between text-[11px] font-semibold text-[#535E70] dark:text-[#A6B3C6]">
+                              <span>Budgeted Limits ({scope.budgetedRows.length})</span>
+                              <span className="font-mono-num whitespace-nowrap">
+                                Mo {formatINRShort(scope.cappedMonthlySpent)}/{formatINRShort(scope.monthlyCap)} · Yr{' '}
+                                {formatINRShort(scope.cappedYearlySpent)}/{formatINRShort(scope.yearlyCap)}
+                              </span>
+                            </div>
+
+                            {scope.budgetedRows.map((row) => {
+                              const monthFill = Math.max(0, Math.min(100, row.monthlyPct));
+                              const yearFill = Math.max(0, Math.min(100, row.yearlyPct));
+                              const monthOver = row.monthlyPct > 100;
+                              const yearOver = row.yearlyPct > 100;
+                              const totalRowTx = row.yearlyTxCount || row.monthlyTxCount;
+
+                              return (
+                                <div key={row.category} className="space-y-1.5">
+                                  <div className="flex items-baseline justify-between gap-2 text-xs">
+                                    <span className="font-semibold text-[#192231] dark:text-[#EEF2F7] truncate">
+                                      {row.category}
+                                      {totalRowTx > 0 && (
+                                        <span className="font-normal text-[10px] text-[#535E70] dark:text-[#A6B3C6] ml-1.5">
+                                          · {totalRowTx} tx
+                                        </span>
+                                      )}
+                                    </span>
+                                    <span className="font-mono-num text-[11px] text-[#535E70] dark:text-[#A6B3C6] whitespace-nowrap shrink-0">
+                                      Mo {formatINRShort(row.monthlySpent)}/{formatINRShort(row.monthlyLimit)} · Yr{' '}
+                                      {formatINRShort(row.yearlySpent)}/{formatINRShort(row.yearlyLimit)}
+                                    </span>
+                                  </div>
+
+                                  <div className="grid grid-cols-2 gap-2.5">
+                                    <div className="space-y-0.5">
+                                      <div className="flex items-center justify-between text-[10px] text-[#535E70] dark:text-[#A6B3C6]">
+                                        <span>Monthly</span>
+                                        <span
+                                          className={`font-mono-num font-semibold whitespace-nowrap ${
+                                            monthOver ? 'text-[#B83B3B] dark:text-[#EA7373]' : ''
+                                          }`}
+                                        >
+                                          {Math.round(row.monthlyPct)}%
+                                        </span>
+                                      </div>
+                                      <div className="w-full h-2 rounded-md bg-[#EFE9DC] dark:bg-[#131C2B] overflow-hidden">
+                                        <div
+                                          className={`h-full rounded-md ${
+                                            monthOver ? 'bg-[#B83B3B] dark:bg-[#EA7373]' : budgetedBarColorClass
+                                          }`}
+                                          style={{ width: `${monthFill}%` }}
+                                        />
+                                      </div>
+                                    </div>
+
+                                    <div className="space-y-0.5">
+                                      <div className="flex items-center justify-between text-[10px] text-[#535E70] dark:text-[#A6B3C6]">
+                                        <span>Yearly</span>
+                                        <span
+                                          className={`font-mono-num font-semibold whitespace-nowrap ${
+                                            yearOver ? 'text-[#B83B3B] dark:text-[#EA7373]' : ''
+                                          }`}
+                                        >
+                                          {Math.round(row.yearlyPct)}%
+                                        </span>
+                                      </div>
+                                      <div className="w-full h-2 rounded-md bg-[#EFE9DC] dark:bg-[#131C2B] overflow-hidden">
+                                        <div
+                                          className={`h-full rounded-md ${
+                                            yearOver ? 'bg-[#B83B3B] dark:bg-[#EA7373]' : 'bg-[#3B6EB5] dark:bg-[#609BF2]'
+                                          }`}
+                                          style={{ width: `${yearFill}%` }}
+                                        />
+                                      </div>
+                                    </div>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+
+                        {scope.uncappedRows.length > 0 && (
+                          <div
+                            className={`space-y-2.5 ${
+                              scope.budgetedRows.length > 0
+                                ? 'pt-3 border-t border-[#EFE9DC] dark:border-[#27354A]'
+                                : ''
                             }`}
                           >
-                            {scope.yearlyCap <= 0
-                              ? 'Tracked'
-                              : formatINRShort(Math.abs(scope.yearlyRemaining))}
-                          </span>
-                        </div>
+                            <div className="flex items-center justify-between gap-2 text-[11px] font-semibold text-[#535E70] dark:text-[#A6B3C6]">
+                              <span>Uncapped Outflows ({scope.uncappedRows.length})</span>
+                              <span className="font-mono-num font-normal whitespace-nowrap">
+                                Share of {scope.key === 'my' ? 'My' : 'Family'} spend
+                              </span>
+                            </div>
+
+                            {scope.uncappedRows.map((row) => {
+                              const monthShareFill = Math.max(0, Math.min(100, row.monthlyPct));
+                              const yearShareFill = Math.max(0, Math.min(100, row.yearlyPct));
+                              const totalRowTx = row.yearlyTxCount || row.monthlyTxCount;
+
+                              return (
+                                <div key={row.category} className="space-y-1.5">
+                                  <div className="flex items-baseline justify-between gap-2 text-xs">
+                                    <span className="font-semibold text-[#192231] dark:text-[#EEF2F7] truncate">
+                                      {row.category}
+                                      {totalRowTx > 0 && (
+                                        <span className="font-normal text-[10px] text-[#535E70] dark:text-[#A6B3C6] ml-1.5">
+                                          · {totalRowTx} tx
+                                        </span>
+                                      )}
+                                    </span>
+                                    <span className="font-mono-num text-[11px] text-[#535E70] dark:text-[#A6B3C6] whitespace-nowrap shrink-0">
+                                      Mo {formatINRShort(row.monthlySpent)} · Yr {formatINRShort(row.yearlySpent)}
+                                    </span>
+                                  </div>
+
+                                  <div className="grid grid-cols-2 gap-2.5">
+                                    <div className="space-y-0.5">
+                                      <div className="flex items-center justify-between text-[10px] text-[#535E70] dark:text-[#A6B3C6]">
+                                        <span>Monthly</span>
+                                        <span className="font-mono-num font-semibold text-[#192231] dark:text-[#EEF2F7] whitespace-nowrap">
+                                          {formatINRShort(row.monthlySpent)}
+                                          {row.monthlySpent > 0 ? ` (${Math.round(row.monthlyPct)}%)` : ''}
+                                        </span>
+                                      </div>
+                                      <div className="w-full h-2 rounded-md bg-[#EFE9DC] dark:bg-[#131C2B] overflow-hidden">
+                                        <div
+                                          className="h-full rounded-md bg-[#3B6EB5] dark:bg-[#609BF2]"
+                                          style={{ width: `${monthShareFill}%` }}
+                                        />
+                                      </div>
+                                    </div>
+
+                                    <div className="space-y-0.5">
+                                      <div className="flex items-center justify-between text-[10px] text-[#535E70] dark:text-[#A6B3C6]">
+                                        <span>Yearly</span>
+                                        <span className="font-mono-num font-semibold text-[#192231] dark:text-[#EEF2F7] whitespace-nowrap">
+                                          {formatINRShort(row.yearlySpent)}
+                                          {row.yearlySpent > 0 ? ` (${Math.round(row.yearlyPct)}%)` : ''}
+                                        </span>
+                                      </div>
+                                      <div className="w-full h-2 rounded-md bg-[#EFE9DC] dark:bg-[#131C2B] overflow-hidden">
+                                        <div
+                                          className="h-full rounded-md bg-[#64748B] dark:bg-[#94A3B8]"
+                                          style={{ width: `${yearShareFill}%` }}
+                                        />
+                                      </div>
+                                    </div>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
                       </div>
-                    </div>
+                    )}
                   </div>
 
-                  {/* Category-wise Monthly & Yearly Bar Breakdown */}
-                  {scope.rows.length === 0 ? (
-                    <div className="rounded-lg border border-dashed border-[#D6CEC0] dark:border-[#2C3C55] p-3.5 text-xs space-y-1.5">
-                      <div className="font-semibold text-[#192231] dark:text-[#EEF2F7]">
-                        No {scope.key === 'my' ? 'personal' : 'family'} expenses or limits yet
-                      </div>
-                      <p className="text-[11px] text-[#535E70] dark:text-[#A6B3C6]">
-                        Expenses and loan EMIs paid by {scope.key === 'my' ? ownerLabel : 'Family'} will appear here automatically.
-                      </p>
-                      {onOpenBudgets && (
-                        <button
-                          type="button"
-                          onClick={onOpenBudgets}
-                          className="text-xs font-semibold text-[#2F6647] dark:text-[#57B67D] hover:underline"
-                        >
-                          Configure {scope.key === 'my' ? 'My' : 'Family'} limits →
-                        </button>
-                      )}
-                    </div>
-                  ) : (
-                    <div className="space-y-3">
-                      {scope.rows.map((row) => {
-                        const hasCap = row.monthlyLimit > 0;
-                        const monthFill = hasCap
-                          ? Math.max(0, Math.min(100, row.monthlyPct))
-                          : row.monthlySpent > 0
-                            ? Math.max(4, Math.min(100, (row.monthlySpent / maxMonthlyRowSpend) * 100))
-                            : 0;
-                        const yearFill = hasCap
-                          ? Math.max(0, Math.min(100, row.yearlyPct))
-                          : row.yearlySpent > 0
-                            ? Math.max(4, Math.min(100, (row.yearlySpent / maxYearlyRowSpend) * 100))
-                            : 0;
-                        const monthOver = hasCap && row.monthlyPct > 100;
-                        const yearOver = hasCap && row.yearlyPct > 100;
-
-                        return (
-                          <div key={row.category} className="space-y-1.5">
-                            <div className="flex items-baseline justify-between gap-2 text-xs">
-                              <span className="font-semibold text-[#192231] dark:text-[#EEF2F7] truncate">
-                                {row.category}
-                              </span>
-                              <span className="font-mono-num text-[11px] text-[#535E70] dark:text-[#A6B3C6] shrink-0">
-                                {hasCap
-                                  ? `Mo ${formatINRShort(row.monthlySpent)}/${formatINRShort(row.monthlyLimit)} · Yr ${formatINRShort(row.yearlySpent)}/${formatINRShort(row.yearlyLimit)}`
-                                  : `Mo ${formatINRShort(row.monthlySpent)} · Yr ${formatINRShort(row.yearlySpent)}`}
-                              </span>
-                            </div>
-
-                            <div className="grid grid-cols-2 gap-2">
-                              <div className="space-y-0.5">
-                                <div className="flex items-center justify-between text-[10px] text-[#535E70] dark:text-[#A6B3C6]">
-                                  <span>Monthly</span>
-                                  <span
-                                    className={`font-mono-num font-semibold ${
-                                      monthOver ? 'text-[#B83B3B] dark:text-[#EA7373]' : ''
-                                    }`}
-                                  >
-                                    {hasCap ? `${Math.round(row.monthlyPct)}%` : formatINRShort(row.monthlySpent)}
-                                  </span>
-                                </div>
-                                <div className="w-full h-2 rounded-md bg-[#EFE9DC] dark:bg-[#131C2B] overflow-hidden">
-                                  <div
-                                    className={`h-full rounded-md ${
-                                      monthOver ? 'bg-[#B83B3B] dark:bg-[#EA7373]' : barColorClass
-                                    }`}
-                                    style={{ width: `${monthFill}%` }}
-                                  />
-                                </div>
-                              </div>
-
-                              <div className="space-y-0.5">
-                                <div className="flex items-center justify-between text-[10px] text-[#535E70] dark:text-[#A6B3C6]">
-                                  <span>Yearly</span>
-                                  <span
-                                    className={`font-mono-num font-semibold ${
-                                      yearOver ? 'text-[#B83B3B] dark:text-[#EA7373]' : ''
-                                    }`}
-                                  >
-                                    {hasCap ? `${Math.round(row.yearlyPct)}%` : formatINRShort(row.yearlySpent)}
-                                  </span>
-                                </div>
-                                <div className="w-full h-2 rounded-md bg-[#EFE9DC] dark:bg-[#131C2B] overflow-hidden">
-                                  <div
-                                    className={`h-full rounded-md ${
-                                      yearOver ? 'bg-[#B83B3B] dark:bg-[#EA7373]' : 'bg-[#3B6EB5] dark:bg-[#609BF2]'
-                                    }`}
-                                    style={{ width: `${yearFill}%` }}
-                                  />
-                                </div>
-                              </div>
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
+                  {/* Scope Total Reconciliation Footer */}
+                  <div className="pt-2.5 border-t border-[#E4DDD0] dark:border-[#27354A] flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono-num text-[#535E70] dark:text-[#A6B3C6]">
+                    <span>Scope Total Outflow</span>
+                    <span className="font-semibold text-[#192231] dark:text-[#EEF2F7] whitespace-nowrap">
+                      Mo {formatINR(scope.totalMonthlySpent)} · FY {formatINR(scope.totalYearlySpent)}
+                    </span>
+                  </div>
                 </div>
               );
             })}

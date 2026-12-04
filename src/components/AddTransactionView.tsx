@@ -3,6 +3,7 @@ import { CheckCircle2 } from 'lucide-react';
 import type {
   LedgerSettings,
   Loan,
+  MFItem,
   RecordVisibility,
   Transaction,
   TransactionType,
@@ -24,6 +25,7 @@ import { Panel, SectionHeading } from './ui';
 interface AddTransactionProps {
   settings: LedgerSettings;
   loans: Loan[];
+  mfPortfolio?: MFItem[];
   transactions: Transaction[];
   userEmail: string;
   userRole: UserRole;
@@ -35,6 +37,7 @@ const TX_TYPES: TransactionType[] = ['Expense', 'Income', 'Investment', 'Loan Pa
 export function AddTransactionView({
   settings,
   loans,
+  mfPortfolio = [],
   transactions,
   userEmail,
   userRole,
@@ -51,6 +54,7 @@ export function AddTransactionView({
   const [notes, setNotes] = useState<string>('');
   const [visibility, setVisibility] = useState<RecordVisibility>('Household');
   const [selectedLoanId, setSelectedLoanId] = useState<string>(loans[0]?.id || '');
+  const [selectedMfId, setSelectedMfId] = useState<string>(mfPortfolio[0]?.id || '');
   const payerOptions = useMemo(() => buildPayerOptions(settings, userEmail), [settings, userEmail]);
   const defaultPaidBy = useMemo(() => {
     if (userRole !== 'owner' && userEmail) {
@@ -73,10 +77,32 @@ export function AddTransactionView({
   const resolvedPaidBy =
     paidByChoice === '__custom__' ? customPaidBy.trim() : paidByChoice.trim() || defaultPaidBy;
 
+  const isMfCategory =
+    type === 'Investment' &&
+    (category === 'Mutual Fund' || category === 'Mutual Fund SIP');
+
+  const applyMfSelection = (mf: MFItem | undefined) => {
+    if (!mf) return;
+    setSubcategory(mf.name);
+    if (mf.monthlyAmount > 0) setAmount(String(Math.round(mf.monthlyAmount)));
+    if (mf.paidBy?.trim()) {
+      const match = payerOptions.find((p) => p.toLowerCase() === mf.paidBy!.trim().toLowerCase());
+      if (match) setPaidByChoice(match);
+      else {
+        setPaidByChoice('__custom__');
+        setCustomPaidBy(mf.paidBy.trim());
+      }
+    }
+    if (mf.paymentMethod && paymentMethods.includes(mf.paymentMethod)) {
+      setPaymentMethod(mf.paymentMethod);
+    }
+  };
+
   const handleTypeChange = (nextType: TransactionType) => {
     setType(nextType);
     const nextCats = categoriesFor(nextType);
-    setCategory(nextCats[0] || 'Other');
+    const nextCat = nextCats[0] || 'Other';
+    setCategory(nextCat);
     const nextMethods = paymentMethodsFor(nextType, settings);
     if (!nextMethods.includes(paymentMethod)) {
       setPaymentMethod(nextMethods[0] || 'Cash');
@@ -87,6 +113,10 @@ export function AddTransactionView({
       setSubcategory(targetLoan.name);
       const sched = loanSchedule(targetLoan, transactions);
       if (!amount) setAmount(String(Math.round(sched.payment)));
+    } else if (nextType === 'Investment' && mfPortfolio.length > 0 && (nextCat === 'Mutual Fund' || nextCat === 'Mutual Fund SIP')) {
+      const targetMf = mfPortfolio.find((m) => m.id === selectedMfId) || mfPortfolio[0];
+      setSelectedMfId(targetMf.id);
+      applyMfSelection(targetMf);
     }
   };
 
@@ -101,19 +131,23 @@ export function AddTransactionView({
     }
 
     const activeLoan = type === 'Loan Payment' ? loans.find((l) => l.id === selectedLoanId) : undefined;
+    const activeMf = isMfCategory ? mfPortfolio.find((m) => m.id === selectedMfId) : undefined;
     const finalPaidBy = resolvedPaidBy || defaultPaidBy;
-    const formattedNotes = formatPaymentMetaNote({
+    const baseNote = formatPaymentMetaNote({
       paidBy: finalPaidBy,
-      fromWhom: type === 'Loan Payment' ? fromWhom : undefined,
+      fromWhom: type === 'Loan Payment' || activeMf ? fromWhom : undefined,
       paymentMethod,
       notes,
     });
+    const formattedNotes = activeMf
+      ? `${baseNote}${baseNote ? ' ' : ''}[MF: ${activeMf.name}]`.trim()
+      : baseNote;
     const entry: Transaction = {
       id: uid(),
       date,
       type,
       category,
-      subcategory: activeLoan ? activeLoan.name : subcategory.trim(),
+      subcategory: activeLoan ? activeLoan.name : activeMf ? activeMf.name : subcategory.trim(),
       paymentMethod,
       amount: numAmount,
       notes: formattedNotes,
@@ -123,6 +157,8 @@ export function AddTransactionView({
       visibility: userRole === 'owner' ? visibility : 'Household',
       loanId: activeLoan?.id || '',
       loanInstallmentDate: activeLoan ? date : undefined,
+      mfId: activeMf?.id || '',
+      mfInstallmentDate: activeMf ? date : undefined,
       status: 'active',
       version: 1,
       updatedAt: new Date().toISOString(),
@@ -213,7 +249,15 @@ export function AddTransactionView({
               <span className="block text-xs font-semibold text-[#535E70] dark:text-[#A6B3C6] mb-1.5">Category</span>
               <select
                 value={category}
-                onChange={(e) => setCategory(e.target.value)}
+                onChange={(e) => {
+                  const nextCat = e.target.value;
+                  setCategory(nextCat);
+                  if (type === 'Investment' && mfPortfolio.length > 0 && (nextCat === 'Mutual Fund' || nextCat === 'Mutual Fund SIP')) {
+                    const targetMf = mfPortfolio.find((m) => m.id === selectedMfId) || mfPortfolio[0];
+                    setSelectedMfId(targetMf.id);
+                    applyMfSelection(targetMf);
+                  }
+                }}
                 className="w-full px-3.5 py-2.5 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-sm text-[#192231] dark:text-[#EEF2F7] focus:outline-none focus:border-[#2F6647]"
               >
                 {categories.map((cat) => (
@@ -290,10 +334,30 @@ export function AddTransactionView({
                   ))}
                 </select>
               </label>
+            ) : isMfCategory && mfPortfolio.length > 0 ? (
+              <label className="block">
+                <span className="block text-xs font-semibold text-[#535E70] dark:text-[#A6B3C6] mb-1.5">Mutual Fund Plan</span>
+                <select
+                  value={selectedMfId}
+                  onChange={(e) => {
+                    const id = e.target.value;
+                    setSelectedMfId(id);
+                    const found = mfPortfolio.find((m) => m.id === id);
+                    applyMfSelection(found);
+                  }}
+                  className="w-full px-3.5 py-2.5 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-sm text-[#192231] dark:text-[#EEF2F7] focus:outline-none focus:border-[#2F6647]"
+                >
+                  {mfPortfolio.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.name} ({m.investmentType}{m.monthlyAmount ? ` · ${formatINR(m.monthlyAmount)}/mo` : ''})
+                    </option>
+                  ))}
+                </select>
+              </label>
             ) : (
               <label className="block">
                 <span className="block text-xs font-semibold text-[#535E70] dark:text-[#A6B3C6] mb-1.5">
-                  {type === 'Loan Payment' ? 'Loan / Lender Name' : 'Subcategory / Item'}
+                  {type === 'Loan Payment' ? 'Loan / Lender Name' : isMfCategory ? 'Mutual Fund Name' : 'Subcategory / Item'}
                 </span>
                 <input
                   type="text"
@@ -302,7 +366,9 @@ export function AddTransactionView({
                   placeholder={
                     type === 'Loan Payment'
                       ? 'e.g. Car Loan, Personal Loan'
-                      : 'e.g. Monthly groceries, Electricity bill'
+                      : isMfCategory
+                        ? 'e.g. Parag Parikh Flexi Cap'
+                        : 'e.g. Monthly groceries, Electricity bill'
                   }
                   className="w-full px-3.5 py-2.5 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-sm text-[#192231] dark:text-[#EEF2F7] focus:outline-none focus:border-[#2F6647]"
                 />
@@ -310,10 +376,10 @@ export function AddTransactionView({
             )}
           </div>
 
-          {type === 'Loan Payment' && (
+          {(type === 'Loan Payment' || (isMfCategory && mfPortfolio.length > 0)) && (
             <label className="block">
               <span className="block text-xs font-semibold text-[#535E70] dark:text-[#A6B3C6] mb-1.5">
-                From Whom (Source / Counterparty)
+                From Whom (Source / Account)
               </span>
               <input
                 type="text"

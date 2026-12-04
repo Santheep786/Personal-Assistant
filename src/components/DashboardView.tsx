@@ -170,7 +170,7 @@ export function DashboardView({ state, userRole, allowedModules = null, goToTab 
   const mfInvested = mfVals.reduce((s, v) => s + v.invested, 0);
   const mfPnl = mfValue - mfInvested;
   const mfMonthlySip = mfPortfolio
-    .filter((m) => m.investmentType === 'SIP')
+    .filter((m) => m.investmentType === 'SIP' && m.mfStatus !== 'Paused' && m.mfStatus !== 'Closed')
     .reduce((s, m) => s + (Number(m.monthlyAmount) || 0), 0);
 
   const etfVals = etfPortfolio.map(etfValuation);

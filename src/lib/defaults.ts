@@ -50,6 +50,7 @@ export const EXPENSE_CATEGORIES = [
 
 export const INVESTMENT_TYPES = [
   'Mutual Fund',
+  'Mutual Fund SIP',
   'Stocks / Share Market',
   'Fixed Deposit',
   'Provident Fund (PF)',
@@ -153,7 +154,9 @@ export function isAuthorizedUserEmail(email: string, settings: LedgerSettings): 
 
 export function ownerDisplayName(settings?: Partial<LedgerSettings> | null): string {
   const explicit = settings?.ownerProfile?.name?.trim();
-  if (explicit) return explicit;
+  if (explicit && !['owner', 'self', 'me', 'primary account'].includes(explicit.toLowerCase())) {
+    return explicit;
+  }
   const email = settings?.ownerEmail?.trim() || settings?.ownerProfile?.email?.trim() || '';
   if (email && email.includes('@')) return email.split('@')[0];
   return email || 'Primary Account';

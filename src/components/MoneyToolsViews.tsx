@@ -44,6 +44,7 @@ import {
   formatINRShort,
   fyRange,
   isCalcTransaction,
+  isExpenseOutflow,
   localDateISO,
   loanMatchingTransactions,
   loanSchedule,
@@ -86,7 +87,7 @@ export function BudgetsView({
   const currentMonth = monthKey(todayISO());
 
   const monthSpendByCat = transactions
-    .filter((t) => isCalcTransaction(t) && t.type === 'Expense' && monthKey(t.date) === currentMonth)
+    .filter((t) => isCalcTransaction(t) && isExpenseOutflow(t) && monthKey(t.date) === currentMonth)
     .reduce<Record<string, number>>((acc, t) => {
       acc[t.category] = (acc[t.category] || 0) + (Number(t.amount) || 0);
       return acc;
@@ -114,6 +115,9 @@ export function BudgetsView({
   const allCategoryOptions = Array.from(
     new Set([
       ...EXPENSE_CATEGORIES,
+      'Mutual Fund SIP',
+      'Mutual Fund',
+      'Loan EMI',
       ...Object.keys(budgets),
       ...Object.keys(familyBudgets),
     ])
@@ -477,6 +481,9 @@ export function LoansView({
   );
   const schedules = visibleLoans.map((l) => ({ loan: l, sched: loanSchedule(l, transactions) }));
   const totalOut = schedules.reduce((s, x) => s + x.sched.balance, 0);
+  const totalPayableAll = schedules.reduce((s, x) => s + x.sched.totalPayable, 0);
+  const totalInterestAll = schedules.reduce((s, x) => s + x.sched.totalInterest, 0);
+  const totalPaidAll = schedules.reduce((s, x) => s + x.sched.totalPaid, 0);
   const totalEmi = schedules
     .filter((x) => x.loan.loanStatus !== 'Foreclosed' && x.sched.balance > 0)
     .reduce((s, x) => s + x.sched.payment, 0);
@@ -622,8 +629,16 @@ export function LoansView({
       )}
 
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-        <MetricTile label="Total Outstanding" value={formatINR(totalOut)} />
-        <MetricTile label="Monthly Payment Commitment" value={formatINR(totalEmi)} />
+        <MetricTile
+          label="Total Remaining"
+          value={formatINR(totalOut)}
+          meta={`Payable ${formatINRShort(totalPayableAll)} · Paid ${formatINRShort(totalPaidAll)}`}
+        />
+        <MetricTile
+          label="Monthly Payment Commitment"
+          value={formatINR(totalEmi)}
+          meta={`Total Interest ${formatINRShort(totalInterestAll)}`}
+        />
         <MetricTile
           label="Active Loans"
           value={String(schedules.filter((x) => x.sched.balance > 0).length)}
@@ -918,7 +933,7 @@ export function LoansView({
               const tallyByMonth = new Map<string, { amount: number; count: number }>();
 
               for (const tx of matchingTxs) {
-                const meta = parsePaymentMetaNote(tx);
+                const meta = parsePaymentMetaNote(tx, settings);
                 const amt = Number(tx.amount) || 0;
                 const prevP = tallyByPerson.get(meta.paidBy) || { amount: 0, count: 0 };
                 tallyByPerson.set(meta.paidBy, { amount: prevP.amount + amt, count: prevP.count + 1 });
@@ -1050,30 +1065,38 @@ export function LoansView({
                   </div>
                 )}
 
-                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 text-xs mb-3">
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs mb-3">
                   <div>
                     <span className="text-[#535E70] dark:text-[#A6B3C6] block">Principal</span>
-                    <span className="font-mono-num font-semibold text-[#192231] dark:text-[#EEF2F7]">{formatINR(loan.principal)}</span>
+                    <span className="font-mono-num font-semibold text-[#192231] dark:text-[#EEF2F7] whitespace-nowrap">{formatINR(loan.principal)}</span>
                   </div>
                   <div>
-                    <span className="text-[#535E70] dark:text-[#A6B3C6] block">Monthly Payment</span>
-                    <span className="font-mono-num font-semibold text-[#192231] dark:text-[#EEF2F7]">{formatINR(sched.payment)}</span>
+                    <span className="text-[#535E70] dark:text-[#A6B3C6] block">Monthly EMI ({loan.tenureMonths}m)</span>
+                    <span className="font-mono-num font-semibold text-[#192231] dark:text-[#EEF2F7] whitespace-nowrap">{formatINR(sched.payment)}</span>
+                  </div>
+                  <div>
+                    <span className="text-[#535E70] dark:text-[#A6B3C6] block">Total Payable</span>
+                    <span className="font-mono-num font-semibold text-[#192231] dark:text-[#EEF2F7] whitespace-nowrap">{formatINR(sched.totalPayable)}</span>
+                  </div>
+                  <div>
+                    <span className="text-[#535E70] dark:text-[#A6B3C6] block">Total Interest</span>
+                    <span className="font-mono-num font-semibold text-[#B87914] dark:text-[#E7A83B] whitespace-nowrap">{formatINR(sched.totalInterest)}</span>
                   </div>
                   <div>
                     <span className="text-[#535E70] dark:text-[#A6B3C6] block">Total Paid</span>
-                    <span className="font-mono-num font-semibold text-[#2F6647] dark:text-[#57B67D]">{formatINR(sched.totalPaid)}</span>
+                    <span className="font-mono-num font-semibold text-[#2F6647] dark:text-[#57B67D] whitespace-nowrap">{formatINR(sched.totalPaid)}</span>
                   </div>
                   <div>
                     <span className="text-[#535E70] dark:text-[#A6B3C6] block">Principal Paid</span>
-                    <span className="font-mono-num font-semibold text-[#192231] dark:text-[#EEF2F7]">{formatINR(sched.principalPaid)}</span>
+                    <span className="font-mono-num font-semibold text-[#192231] dark:text-[#EEF2F7] whitespace-nowrap">{formatINR(sched.principalPaid)}</span>
                   </div>
                   <div>
                     <span className="text-[#535E70] dark:text-[#A6B3C6] block">Interest Paid</span>
-                    <span className="font-mono-num font-semibold text-[#B87914] dark:text-[#E7A83B]">{formatINR(sched.interestPaid)}</span>
+                    <span className="font-mono-num font-semibold text-[#B87914] dark:text-[#E7A83B] whitespace-nowrap">{formatINR(sched.interestPaid)}</span>
                   </div>
                   <div>
-                    <span className="text-[#535E70] dark:text-[#A6B3C6] block">Outstanding</span>
-                    <span className="font-mono-num font-semibold text-[#B83B3B] dark:text-[#EA7373]">{formatINR(sched.balance)}</span>
+                    <span className="text-[#535E70] dark:text-[#A6B3C6] block">Remaining</span>
+                    <span className="font-mono-num font-semibold text-[#B83B3B] dark:text-[#EA7373] whitespace-nowrap">{formatINR(sched.balance)}</span>
                   </div>
                 </div>
 
@@ -1203,7 +1226,7 @@ export function LoansView({
                         </thead>
                         <tbody className="divide-y divide-[#EFE9DC] dark:divide-[#27354A]">
                           {sortedTxsDesc.map((tx) => {
-                            const meta = parsePaymentMetaNote(tx);
+                            const meta = parsePaymentMetaNote(tx, settings);
                             const isRowEditing = editingTx?.tx.id === tx.id;
                             return (
                               <tr
