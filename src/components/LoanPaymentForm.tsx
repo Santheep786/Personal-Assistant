@@ -17,6 +17,8 @@ import {
   todayISO,
   type LoanScheduleSummary,
 } from '../lib/ledgerMath';
+import { describeTransactionMatch, findDuplicateTransactions } from '../lib/duplicateCheck';
+import { ConfirmModal, DuplicateWarningBanner } from './ui';
 
 const MONTHS = [
   { value: 1, label: 'January' },
@@ -95,6 +97,7 @@ export function LoanPaymentForm({
   userRole = 'owner',
   compact = false,
   initialTransaction,
+  existingTransactions = [],
   onSubmit,
   onCancel,
 }: {
@@ -105,6 +108,7 @@ export function LoanPaymentForm({
   userRole?: UserRole;
   compact?: boolean;
   initialTransaction?: Transaction;
+  existingTransactions?: Transaction[];
   onSubmit: (details: LoanPaymentDetails) => Promise<void> | void;
   onCancel: () => void;
 }) {
@@ -220,6 +224,10 @@ export function LoanPaymentForm({
   const [notes, setNotes] = useState<string>(initialMeta?.cleanNotes || '');
   const [err, setErr] = useState<string>('');
   const [saving, setSaving] = useState<boolean>(false);
+  const [pendingDuplicate, setPendingDuplicate] = useState<{
+    details: LoanPaymentDetails;
+    matchLines: string[];
+  } | null>(null);
 
   const { year, month, day } = parseYMD(date);
   const currentYear = new Date().getFullYear();
@@ -272,6 +280,38 @@ export function LoanPaymentForm({
       ? baseBalanceForPreview
       : Math.max(0, baseBalanceForPreview - validAmt);
 
+  const duplicateMatchLines = useMemo(() => {
+    if (!validAmt || !date) return [];
+    return findDuplicateTransactions(
+      {
+        date,
+        type: 'Loan Payment',
+        category,
+        subcategory: loan.name,
+        amount: validAmt,
+        loanId: loan.id,
+      },
+      existingTransactions,
+      { excludeId: initialTransaction?.id }
+    ).map(describeTransactionMatch);
+  }, [validAmt, date, category, loan.name, loan.id, existingTransactions, initialTransaction?.id]);
+
+  const executeSubmit = async (details: LoanPaymentDetails) => {
+    setErr('');
+    setSaving(true);
+    try {
+      await onSubmit(details);
+    } catch (error) {
+      setErr(
+        error instanceof Error
+          ? error.message
+          : 'Failed to record loan payment.'
+      );
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!Number.isFinite(parsedAmt) || parsedAmt <= 0) {
@@ -290,27 +330,20 @@ export function LoanPaymentForm({
       setErr('Select or enter the payment channel ("By Which").');
       return;
     }
-    setErr('');
-    setSaving(true);
-    try {
-      await onSubmit({
-        amount: parsedAmt,
-        date,
-        category,
-        paymentMethod: resolvedMethod,
-        paidBy: resolvedPaidBy,
-        fromWhom: resolvedFromWhom,
-        notes: notes.trim(),
-      });
-    } catch (error) {
-      setErr(
-        error instanceof Error
-          ? error.message
-          : 'Failed to record loan payment.'
-      );
-    } finally {
-      setSaving(false);
+    const details: LoanPaymentDetails = {
+      amount: parsedAmt,
+      date,
+      category,
+      paymentMethod: resolvedMethod,
+      paidBy: resolvedPaidBy,
+      fromWhom: resolvedFromWhom,
+      notes: notes.trim(),
+    };
+    if (duplicateMatchLines.length > 0) {
+      setPendingDuplicate({ details, matchLines: duplicateMatchLines });
+      return;
     }
+    await executeSubmit(details);
   };
 
   return (
@@ -571,6 +604,12 @@ export function LoanPaymentForm({
         </div>
       </div>
 
+      <DuplicateWarningBanner
+        matches={duplicateMatchLines}
+        title="Possible Duplicate Loan Payment"
+        subtitle={`A ${category} entry for ${loan.name} with the same date and amount already exists:`}
+      />
+
       {/* Live Tally Preview */}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-[#E9F3ED] dark:bg-[#142A21] border border-[#2F6647]/25 px-3 py-2 text-xs">
         <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[#192231] dark:text-[#EEF2F7]">
@@ -615,6 +654,26 @@ export function LoanPaymentForm({
           </button>
         </div>
       </div>
+
+      <ConfirmModal
+        open={Boolean(pendingDuplicate)}
+        tone="warn"
+        title="Possible Duplicate Loan Payment"
+        message={
+          pendingDuplicate
+            ? `This loan payment matches an existing record:\n• ${pendingDuplicate.matchLines.slice(0, 3).join('\n• ')}\n\nSave this duplicate loan payment anyway?`
+            : ''
+        }
+        confirmLabel="Save Duplicate Anyway"
+        cancelLabel="Cancel & Review"
+        onCancel={() => setPendingDuplicate(null)}
+        onConfirm={async () => {
+          if (!pendingDuplicate) return;
+          const payload = pendingDuplicate;
+          setPendingDuplicate(null);
+          await executeSubmit(payload.details);
+        }}
+      />
     </form>
   );
 }

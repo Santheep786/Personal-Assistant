@@ -1,28 +1,37 @@
-import React, { useState } from 'react';
+import React, { useState, useMemo } from 'react';
 import {
   ArrowDown,
   ArrowUp,
   Bell,
   Calendar as CalendarIcon,
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
   ChevronUp,
+  Clock,
   Edit3,
   Home,
   Plus,
+  Repeat,
+  ShieldCheck,
   Trash2,
+  TrendingUp,
+  User,
   Users,
 } from 'lucide-react';
 import type {
   BudgetMap,
   BudgetScope,
   CardConfig,
+  ChitFundItem,
+  ETFItem,
   InsurancePolicy,
   LedgerSettings,
   Loan,
   LoanPaymentDetails,
+  MFItem,
   RecordVisibility,
   Reminder,
   ReminderFrequency,
@@ -34,18 +43,27 @@ import type {
 } from '../types/ledger';
 import {
   EXPENSE_CATEGORIES,
+  INVESTMENT_TYPES,
   REMINDER_FREQUENCIES,
   REMINDER_PRIORITIES,
   REMINDER_TYPES,
+  ownerDisplayName,
 } from '../lib/defaults';
 import {
+  categoriesFor,
+  findMemberBudgetKey,
   fmtDateHuman,
   formatINR,
   formatINRShort,
   fyRange,
-  isCalcTransaction,
-  isExpenseOutflow,
+  getAllMemberBudgetTotal,
+  getBudgetMemberNames,
+  getTenureMonthlyCommitments,
+  getTransactionPayer,
+  getTransactionPayerScope,
   localDateISO,
+  isCalcTransaction,
+  isMonthlyBudgetOutflow,
   loanMatchingTransactions,
   loanSchedule,
   monthKey,
@@ -53,50 +71,379 @@ import {
   parsePaymentMetaNote,
   reminderDateFor,
   reminderDaysUntil,
+  resolveBudgetTargetFromPayer,
+  safeAmount,
   todayISO,
+  txBudgetDate,
   uid,
+  type TenureCommitmentItem,
+  type TenureMonthlySummary,
 } from '../lib/ledgerMath';
-import { ConfirmModal, EmptyState, MetricTile, Panel, ProgressTrack, SectionHeading } from './ui';
+import { ConfirmModal, DuplicateWarningBanner, EmptyState, MetricTile, Panel, ProgressTrack, SectionHeading } from './ui';
 import { LoanPaymentForm } from './LoanPaymentForm';
+import {
+  findDuplicateCards,
+  findDuplicateLoans,
+  findDuplicatePolicies,
+  findDuplicateReminders,
+  findDuplicateTransport,
+} from '../lib/duplicateCheck';
+
+type BudgetTarget =
+  | { scope: 'home'; memberName?: undefined }
+  | { scope: 'family'; memberName?: undefined }
+  | { scope: 'member'; memberName: string };
+
+const CUSTOM_MEMBER_SENTINEL = '__custom_member__';
+
+function BudgetCategoryDonutRing({
+  withinCapSpent,
+  overOrUncapped,
+  remainingCap,
+  progressPct,
+  hasLimit,
+}: {
+  withinCapSpent: number;
+  overOrUncapped: number;
+  remainingCap: number;
+  progressPct: number;
+  hasLimit: boolean;
+}) {
+  const size = 76;
+  const stroke = 8;
+  const radius = (size - stroke) / 2;
+  const circumference = 2 * Math.PI * radius;
+
+  const total = Math.max(withinCapSpent + overOrUncapped + remainingCap, 0);
+  const sShare = total > 0 ? withinCapSpent / total : 0;
+  const oShare = total > 0 ? overOrUncapped / total : 0;
+  const rShare = total > 0 ? remainingCap / total : hasLimit ? 1 : 0;
+
+  const sLen = sShare * circumference;
+  const oLen = oShare * circumference;
+  const rLen = rShare * circumference;
+
+  const displayPct = Math.round(Math.max(0, Math.min(999, progressPct)));
+
+  return (
+    <div className="relative w-[76px] h-[76px] shrink-0 flex items-center justify-center">
+      <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`} className="-rotate-90" aria-hidden="true">
+        <circle
+          cx={size / 2}
+          cy={size / 2}
+          r={radius}
+          fill="none"
+          stroke="currentColor"
+          strokeWidth={stroke}
+          className="text-[#EFE9DC] dark:text-[#1A2538]"
+        />
+        {rLen > 0.5 && (
+          <circle
+            cx={size / 2}
+            cy={size / 2}
+            r={radius}
+            fill="none"
+            stroke="currentColor"
+            strokeWidth={stroke}
+            strokeDasharray={`${rLen} ${circumference}`}
+            strokeDashoffset={-(sLen + oLen)}
+            className="text-[#3B6EB5] dark:text-[#609BF2]"
+          />
+        )}
+        {oLen > 0.5 && (
+          <circle
+            cx={size / 2}
+            cy={size / 2}
+            r={radius}
+            fill="none"
+            stroke="currentColor"
+            strokeWidth={stroke}
+            strokeDasharray={`${oLen} ${circumference}`}
+            strokeDashoffset={-sLen}
+            className={overOrUncapped > 0 && hasLimit ? 'text-[#B83B3B] dark:text-[#EA7373]' : 'text-[#B87914] dark:text-[#E7A83B]'}
+          />
+        )}
+        {sLen > 0.5 && (
+          <circle
+            cx={size / 2}
+            cy={size / 2}
+            r={radius}
+            fill="none"
+            stroke="currentColor"
+            strokeWidth={stroke}
+            strokeDasharray={`${sLen} ${circumference}`}
+            strokeDashoffset={0}
+            className="text-[#2F6647] dark:text-[#57B67D]"
+          />
+        )}
+      </svg>
+      <div className="absolute inset-0 flex flex-col items-center justify-center pointer-events-none">
+        <span className="font-mono-num text-xs font-semibold text-[#192231] dark:text-[#EEF2F7] leading-none">
+          {hasLimit ? `${displayPct}%` : '—'}
+        </span>
+        <span className="text-[9px] text-[#535E70] dark:text-[#A6B3C6] mt-0.5 leading-none">
+          {!hasLimit ? 'uncap' : overOrUncapped > 0 ? 'over' : 'used'}
+        </span>
+      </div>
+    </div>
+  );
+}
+
+function BudgetMixRingChart({
+  budgetedSpent,
+  overOrUncapped,
+  remainingCap,
+  overallUsedPct,
+}: {
+  budgetedSpent: number;
+  overOrUncapped: number;
+  remainingCap: number;
+  overallUsedPct: number;
+}) {
+  const size = 152;
+  const stroke = 14;
+  const radius = (size - stroke) / 2;
+  const circumference = 2 * Math.PI * radius;
+  const total = Math.max(budgetedSpent + overOrUncapped + remainingCap, 0);
+
+  const sLen = total > 0 ? (budgetedSpent / total) * circumference : 0;
+  const oLen = total > 0 ? (overOrUncapped / total) * circumference : 0;
+  const rLen = total > 0 ? (remainingCap / total) * circumference : circumference;
+
+  return (
+    <div className="flex flex-col items-center justify-center gap-3">
+      <div className="relative w-[152px] h-[152px] flex items-center justify-center">
+        <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`} className="-rotate-90" aria-hidden="true">
+          <circle
+            cx={size / 2}
+            cy={size / 2}
+            r={radius}
+            fill="none"
+            stroke="currentColor"
+            strokeWidth={stroke}
+            className="text-[#EFE9DC] dark:text-[#1A2538]"
+          />
+          {rLen > 0.5 && (
+            <circle
+              cx={size / 2}
+              cy={size / 2}
+              r={radius}
+              fill="none"
+              stroke="currentColor"
+              strokeWidth={stroke}
+              strokeDasharray={`${rLen} ${circumference}`}
+              strokeDashoffset={-(sLen + oLen)}
+              className="text-[#3B6EB5] dark:text-[#609BF2]"
+            />
+          )}
+          {oLen > 0.5 && (
+            <circle
+              cx={size / 2}
+              cy={size / 2}
+              r={radius}
+              fill="none"
+              stroke="currentColor"
+              strokeWidth={stroke}
+              strokeDasharray={`${oLen} ${circumference}`}
+              strokeDashoffset={-sLen}
+              className="text-[#B87914] dark:text-[#E7A83B]"
+            />
+          )}
+          {sLen > 0.5 && (
+            <circle
+              cx={size / 2}
+              cy={size / 2}
+              r={radius}
+              fill="none"
+              stroke="currentColor"
+              strokeWidth={stroke}
+              strokeDasharray={`${sLen} ${circumference}`}
+              strokeDashoffset={0}
+              className="text-[#2F6647] dark:text-[#57B67D]"
+            />
+          )}
+        </svg>
+        <div className="absolute inset-0 flex flex-col items-center justify-center text-center pointer-events-none px-4">
+          <span className="font-mono-num text-xl font-semibold text-[#192231] dark:text-[#EEF2F7] leading-tight">
+            {overallUsedPct.toFixed(1)}%
+          </span>
+          <span className="text-[11px] text-[#535E70] dark:text-[#A6B3C6] leading-tight mt-0.5">
+            budget used
+          </span>
+        </div>
+      </div>
+
+      <div className="w-full space-y-1.5 text-xs">
+        <div className="flex items-center justify-between gap-2">
+          <span className="inline-flex items-center gap-1.5 text-[#535E70] dark:text-[#A6B3C6]">
+            <span className="w-2.5 h-2.5 rounded-sm bg-[#2F6647] dark:bg-[#57B67D]" />
+            Paid (Budgeted)
+          </span>
+          <span className="font-mono-num font-semibold text-[#192231] dark:text-[#EEF2F7]">
+            {formatINRShort(budgetedSpent)}
+          </span>
+        </div>
+        <div className="flex items-center justify-between gap-2">
+          <span className="inline-flex items-center gap-1.5 text-[#535E70] dark:text-[#A6B3C6]">
+            <span className="w-2.5 h-2.5 rounded-sm bg-[#3B6EB5] dark:bg-[#609BF2]" />
+            Remaining Cap
+          </span>
+          <span className="font-mono-num font-semibold text-[#192231] dark:text-[#EEF2F7]">
+            {formatINRShort(remainingCap)}
+          </span>
+        </div>
+        <div className="flex items-center justify-between gap-2">
+          <span className="inline-flex items-center gap-1.5 text-[#535E70] dark:text-[#A6B3C6]">
+            <span className="w-2.5 h-2.5 rounded-sm bg-[#B87914] dark:bg-[#E7A83B]" />
+            Over Cap / Unbudgeted
+          </span>
+          <span className="font-mono-num font-semibold text-[#192231] dark:text-[#EEF2F7]">
+            {formatINRShort(overOrUncapped)}
+          </span>
+        </div>
+      </div>
+    </div>
+  );
+}
 
 // === 1. BUDGETS VIEW ===
 export function BudgetsView({
   budgets,
   familyBudgets = {},
+  memberBudgets = {},
+  ownerLabel = 'Primary Account',
   transactions,
+  settings,
   userRole = 'owner',
+  loans = [],
+  mfPortfolio = [],
+  etfPortfolio = [],
+  chitFunds = [],
+  reminders = [],
+  embedded = false,
   onSaveBudgets,
   onSaveFamilyBudgets,
+  onSaveMemberBudgets,
   onQueueApproval,
 }: {
   budgets: BudgetMap;
   familyBudgets?: BudgetMap;
+  memberBudgets?: Record<string, BudgetMap>;
+  ownerLabel?: string;
   transactions: Transaction[];
+  settings?: LedgerSettings;
   userRole?: UserRole;
+  loans?: Loan[];
+  mfPortfolio?: MFItem[];
+  etfPortfolio?: ETFItem[];
+  chitFunds?: ChitFundItem[];
+  reminders?: Reminder[];
+  embedded?: boolean;
   onSaveBudgets: (next: BudgetMap) => Promise<void> | void;
   onSaveFamilyBudgets?: (next: BudgetMap) => Promise<void> | void;
+  onSaveMemberBudgets?: (next: Record<string, BudgetMap>) => Promise<void> | void;
   onQueueApproval?: (action: string, targetId: string, payload: unknown) => Promise<void> | void;
 }) {
-  const [activeScope, setActiveScope] = useState<BudgetScope>('home');
-  const [formScope, setFormScope] = useState<BudgetScope>('home');
+  const [activeTarget, setActiveTarget] = useState<BudgetTarget>({ scope: 'home' });
+  const [formTargetValue, setFormTargetValue] = useState<string>('home');
+  const [customMemberName, setCustomMemberName] = useState('');
   const [editingCat, setEditingCat] = useState(EXPENSE_CATEGORIES[6] || 'Groceries');
   const [limitAmount, setLimitAmount] = useState('');
-  const [deleteTarget, setDeleteTarget] = useState<{ scope: BudgetScope; cat: string; limit: number } | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<{
+    scope: BudgetScope;
+    memberName?: string;
+    cat: string;
+    limit: number;
+  } | null>(null);
   const [budgetErr, setBudgetErr] = useState('');
   const [saving, setSaving] = useState(false);
+  const [tenureFilter, setTenureFilter] = useState<'all' | 'loan' | 'invest' | 'renewal'>('all');
+  const [isTenureExpanded, setIsTenureExpanded] = useState(true);
+  const [budgetChartFilter, setBudgetChartFilter] = useState<'all' | 'budgeted' | 'over'>('all');
+  const [showIndividualBudgetCharts, setShowIndividualBudgetCharts] = useState(true);
+  const [expandedBudgetCats, setExpandedBudgetCats] = useState<string[]>([]);
   const currentMonth = monthKey(todayISO());
 
-  const monthSpendByCat = transactions
-    .filter((t) => isCalcTransaction(t) && isExpenseOutflow(t) && monthKey(t.date) === currentMonth)
-    .reduce<Record<string, number>>((acc, t) => {
-      acc[t.category] = (acc[t.category] || 0) + (Number(t.amount) || 0);
-      return acc;
-    }, {});
+  const toggleBudgetCatDropdown = (cat: string) => {
+    setExpandedBudgetCats((prev) =>
+      prev.includes(cat) ? prev.filter((c) => c !== cat) : [...prev, cat]
+    );
+  };
+
+  // Tenure-linked obligations calculation for the current active month
+  const tenureSummary = useMemo(
+    () =>
+      getTenureMonthlyCommitments(currentMonth, {
+        loans,
+        mfPortfolio,
+        etfPortfolio,
+        chitFunds,
+        reminders,
+        transactions,
+        settings,
+      }),
+    [currentMonth, loans, mfPortfolio, etfPortfolio, chitFunds, reminders, transactions, settings]
+  );
+
+  const memberEntries = getBudgetMemberNames(settings, transactions);
+
+  const getMapForTarget = (target: BudgetTarget): BudgetMap => {
+    if (target.scope === 'home') return budgets;
+    if (target.scope === 'family') return familyBudgets;
+    const key = findMemberBudgetKey(memberBudgets, target.memberName, settings);
+    return key ? memberBudgets[key] || {} : {};
+  };
+
+  const getTargetLabel = (target: BudgetTarget): string => {
+    if (target.scope === 'home') return `Home (${ownerLabel})`;
+    if (target.scope === 'family') return 'Family (Shared)';
+    return target.memberName;
+  };
+
+  const monthSpendDataForTarget = (target: BudgetTarget): { sums: Record<string, number>; counts: Record<string, number> } => {
+    const sums: Record<string, number> = {};
+    const counts: Record<string, number> = {};
+    const targetMap = getMapForTarget(target);
+    for (const t of transactions) {
+      if (!isCalcTransaction(t) || !isMonthlyBudgetOutflow(t, targetMap)) continue;
+      if (monthKey(txBudgetDate(t)) !== currentMonth) continue;
+      const tScope = getTransactionPayerScope(t, settings);
+      if (target.scope === 'home') {
+        if (tScope !== 'my') continue;
+      } else if (target.scope === 'family') {
+        if (tScope !== 'family') continue;
+      } else {
+        if (tScope !== 'family') continue;
+        const payer = getTransactionPayer(t, settings);
+        if (payer.trim().toLowerCase() !== target.memberName.trim().toLowerCase()) continue;
+      }
+      sums[t.category] = (sums[t.category] || 0) + safeAmount(t.amount);
+      counts[t.category] = (counts[t.category] || 0) + 1;
+    }
+    return { sums, counts };
+  };
+
+  const { sums: monthSpendByCat, counts: monthTxCountByCat } = monthSpendDataForTarget(activeTarget);
 
   const homeTotal = Object.values(budgets).reduce((s, amt) => s + Math.max(0, Number(amt) || 0), 0);
   const familyTotal = Object.values(familyBudgets).reduce((s, amt) => s + Math.max(0, Number(amt) || 0), 0);
-  const activeBudgetMap = activeScope === 'home' ? budgets : familyBudgets;
-  const formBudgetMap = formScope === 'home' ? budgets : familyBudgets;
+  const allMembersTotal = getAllMemberBudgetTotal(memberBudgets);
+
+  const parseFormTarget = (): BudgetTarget => {
+    if (formTargetValue === 'home') return { scope: 'home' };
+    if (formTargetValue === 'family') return { scope: 'family' };
+    if (formTargetValue === CUSTOM_MEMBER_SENTINEL) {
+      return { scope: 'member', memberName: customMemberName.trim() };
+    }
+    if (formTargetValue.startsWith('member:')) {
+      return { scope: 'member', memberName: formTargetValue.slice(7) };
+    }
+    return { scope: 'home' };
+  };
+
+  const activeBudgetMap = getMapForTarget(activeTarget);
+  const formTarget = parseFormTarget();
+  const formBudgetMap = formTarget.scope === 'member' && !formTarget.memberName ? {} : getMapForTarget(formTarget);
 
   const entries = Object.entries(activeBudgetMap).sort((a, b) => {
     const aPct = a[1] > 0 ? (monthSpendByCat[a[0]] || 0) / a[1] : 0;
@@ -112,47 +459,128 @@ export function BudgetsView({
   const remaining = totalBudget - totalSpent;
   const pct = totalBudget > 0 ? (totalSpent / totalBudget) * 100 : 0;
 
+  const EXCLUDED_BUDGET_CATEGORIES = new Set([
+    'stocks / share market',
+    'fixed deposit',
+    'provident fund (pf)',
+    'gold',
+    'bonds',
+    'bond purchase',
+    'bond redemption',
+    'mutual fund',
+    'mutual fund lumpsum',
+    'chit fund payout',
+    'animal register',
+    'other investment',
+    'credit card bill payment',
+  ]);
+
   const allCategoryOptions = Array.from(
     new Set([
-      ...EXPENSE_CATEGORIES,
-      'Mutual Fund SIP',
-      'Mutual Fund',
+      ...categoriesFor('Expense', settings, transactions).filter((c) => {
+        const low = c.trim().toLowerCase();
+        return !EXCLUDED_BUDGET_CATEGORIES.has(low) && !low.startsWith('livestock');
+      }),
       'Loan EMI',
+      'Loan Interest',
+      'Mutual Fund SIP',
+      'Chit Fund',
+      'ETF SIP',
+      ...(settings?.customCategories?.['Loan Payment'] || []),
       ...Object.keys(budgets),
       ...Object.keys(familyBudgets),
+      ...Object.values(memberBudgets).flatMap((m) => Object.keys(m || {})),
     ])
   );
 
-  const selectScope = (nextScope: BudgetScope) => {
-    setActiveScope(nextScope);
-    setFormScope(nextScope);
+  const selectTarget = (nextTarget: BudgetTarget) => {
+    setActiveTarget(nextTarget);
+    if (nextTarget.scope === 'home') setFormTargetValue('home');
+    else if (nextTarget.scope === 'family') setFormTargetValue('family');
+    else setFormTargetValue(`member:${nextTarget.memberName}`);
   };
+
+  // Target-specific tenure commitments
+  const targetCommitments = useMemo(() => {
+    return tenureSummary.items.filter((item) => {
+      if (activeTarget.scope === 'home') return item.payerScope === 'my';
+      if (activeTarget.scope === 'family') return item.payerScope === 'family';
+      return item.paidBy.trim().toLowerCase() === activeTarget.memberName.trim().toLowerCase();
+    });
+  }, [tenureSummary, activeTarget]);
+
+  const filteredCommitments = useMemo(() => {
+    if (tenureFilter === 'all') return targetCommitments;
+    if (tenureFilter === 'loan') return targetCommitments.filter((i) => i.kind === 'loan');
+    if (tenureFilter === 'invest') return targetCommitments.filter((i) => i.kind === 'mf_sip' || i.kind === 'etf_sip' || i.kind === 'chit');
+    if (tenureFilter === 'renewal') return targetCommitments.filter((i) => i.kind === 'renewal');
+    return targetCommitments;
+  }, [targetCommitments, tenureFilter]);
+
+  const targetCommitmentTotal = targetCommitments.reduce((s, i) => s + i.monthlyAmount, 0);
+  const targetPaidTotal = targetCommitments.reduce((s, i) => s + i.paidInMonth, 0);
+
+  // Group by category to see how much is needed vs budgeted
+  const commitmentCatTotals = useMemo(() => {
+    const map: Record<string, number> = {};
+    for (const item of targetCommitments) {
+      map[item.category] = (map[item.category] || 0) + item.monthlyAmount;
+    }
+    return map;
+  }, [targetCommitments]);
+
+  const paidCommitmentCount = targetCommitments.filter((i) => i.isPaidThisMonth).length;
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    const target = parseFormTarget();
+    if (target.scope === 'member' && !target.memberName) {
+      setBudgetErr('Enter a member name for this budget.');
+      return;
+    }
     const num = Number(limitAmount);
     if (!Number.isFinite(num) || num < 0) return;
+
+    const currentMap = getMapForTarget(target);
     if (num === 0) {
-      const currentLimit = formBudgetMap[editingCat];
+      const currentLimit = currentMap[editingCat];
       if (currentLimit !== undefined) {
-        setDeleteTarget({ scope: formScope, cat: editingCat, limit: currentLimit });
+        setDeleteTarget({
+          scope: target.scope,
+          memberName: target.scope === 'member' ? target.memberName : undefined,
+          cat: editingCat,
+          limit: currentLimit,
+        });
       }
       setLimitAmount('');
       return;
     }
+
     setBudgetErr('');
     setSaving(true);
     try {
-      if (formScope === 'family' && onSaveFamilyBudgets) {
+      if (target.scope === 'member' && onSaveMemberBudgets) {
+        const existingKey = findMemberBudgetKey(memberBudgets, target.memberName, settings);
+        const canonicalKey = existingKey || target.memberName;
+        const nextMembers: Record<string, BudgetMap> = { ...memberBudgets };
+        nextMembers[canonicalKey] = {
+          ...(nextMembers[canonicalKey] || {}),
+          [editingCat]: num,
+        };
+        await onSaveMemberBudgets(nextMembers);
+        selectTarget({ scope: 'member', memberName: canonicalKey });
+        setCustomMemberName('');
+      } else if (target.scope === 'family' && onSaveFamilyBudgets) {
         const next = { ...familyBudgets };
         next[editingCat] = num;
         await onSaveFamilyBudgets(next);
+        selectTarget({ scope: 'family' });
       } else {
         const next = { ...budgets };
         next[editingCat] = num;
         await onSaveBudgets(next);
+        selectTarget({ scope: 'home' });
       }
-      setActiveScope(formScope);
       setLimitAmount('');
     } catch (err) {
       setBudgetErr(err instanceof Error ? err.message : 'Failed to save budget to Google Sheets.');
@@ -163,16 +591,38 @@ export function BudgetsView({
 
   const confirmRemoveBudget = async () => {
     if (!deleteTarget) return;
-    const { scope, cat } = deleteTarget;
+    const { scope, memberName, cat } = deleteTarget;
     setBudgetErr('');
     setSaving(true);
     try {
       if (userRole !== 'owner' && onQueueApproval) {
-        await onQueueApproval('delete_budget', `${scope}:${cat}`, {
-          scope,
-          category: cat,
-          name: `${scope === 'home' ? 'Home' : 'Family'} · ${cat}`,
-        });
+        const targetLabel =
+          scope === 'member' && memberName
+            ? memberName
+            : scope === 'home'
+              ? 'Home'
+              : 'Family';
+        await onQueueApproval(
+          'delete_budget',
+          scope === 'member' && memberName ? `member:${memberName}:${cat}` : `${scope}:${cat}`,
+          {
+            scope,
+            memberName,
+            category: cat,
+            name: `${targetLabel} · ${cat}`,
+          }
+        );
+      } else if (scope === 'member' && memberName && onSaveMemberBudgets) {
+        const existingKey = findMemberBudgetKey(memberBudgets, memberName, settings) || memberName;
+        const nextMembers: Record<string, BudgetMap> = { ...memberBudgets };
+        const nextMemberMap = { ...(nextMembers[existingKey] || {}) };
+        delete nextMemberMap[cat];
+        if (Object.keys(nextMemberMap).length === 0) {
+          delete nextMembers[existingKey];
+        } else {
+          nextMembers[existingKey] = nextMemberMap;
+        }
+        await onSaveMemberBudgets(nextMembers);
       } else if (scope === 'family' && onSaveFamilyBudgets) {
         const next = { ...familyBudgets };
         delete next[cat];
@@ -191,170 +641,845 @@ export function BudgetsView({
     }
   };
 
+  const combinedAllCap = homeTotal + familyTotal + allMembersTotal;
+
+  const isTargetSelected = (t: BudgetTarget) => {
+    if (t.scope !== activeTarget.scope) return false;
+    if (t.scope !== 'member' || activeTarget.scope !== 'member') return true;
+    return t.memberName.toLowerCase() === activeTarget.memberName.toLowerCase();
+  };
+
+  const visibleMemberEntries = memberEntries.filter((m) => {
+    const mTarget: BudgetTarget = { scope: 'member', memberName: m.name };
+    const mMap = getMapForTarget(mTarget);
+    const hasCaps = Object.keys(mMap).length > 0;
+    const hasMonthSpend = Object.keys(monthSpendDataForTarget(mTarget).sums).length > 0;
+    const hasCommitments = tenureSummary.items.some(
+      (item) => item.paidBy.trim().toLowerCase() === m.name.trim().toLowerCase()
+    );
+    return hasCaps || hasMonthSpend || hasCommitments || isTargetSelected(mTarget);
+  });
+
+  const showFamilyTab =
+    Object.keys(familyBudgets).length > 0 ||
+    Object.keys(monthSpendDataForTarget({ scope: 'family' }).sums).length > 0 ||
+    tenureSummary.byScope.family.items.length > 0 ||
+    activeTarget.scope === 'family';
+
   return (
     <div className="space-y-6">
-      <header className="flex flex-wrap items-end justify-between gap-4">
-        <div>
-          <p className="text-xs font-medium text-[#535E70] dark:text-[#A6B3C6]">
-            Monthly Category Controls · Combined Cap{' '}
-            <span className="font-mono-num font-semibold text-[#192231] dark:text-[#EEF2F7]">
-              {formatINR(homeTotal + familyTotal)}
-            </span>
-          </p>
-          <h1 className="font-display text-3xl font-semibold text-[#192231] dark:text-[#EEF2F7] mt-1">
-            Budgets
-          </h1>
+      <header className="space-y-3">
+        <div className="flex flex-wrap items-end justify-between gap-4">
+          <div>
+            <p className="text-xs font-medium text-[#535E70] dark:text-[#A6B3C6]">
+              {monthLabel(currentMonth)} Monthly Budget · Total Cap{' '}
+              <span className="font-mono-num font-semibold text-[#192231] dark:text-[#EEF2F7]">
+                {formatINR(combinedAllCap)}
+              </span>
+              {allMembersTotal > 0 && (
+                <>
+                  {' · '}
+                  Member Caps{' '}
+                  <span className="font-mono-num font-semibold text-[#3B6EB5] dark:text-[#609BF2]">
+                    {formatINRShort(allMembersTotal)}
+                  </span>
+                </>
+              )}
+            </p>
+            {!embedded && (
+              <h1 className="font-display text-3xl font-semibold text-[#192231] dark:text-[#EEF2F7] mt-1">
+                Budgets
+              </h1>
+            )}
+          </div>
         </div>
 
         <div
           role="tablist"
-          aria-label="Budget Scope"
-          className="inline-flex p-1 rounded-lg bg-[#EFE9DC] dark:bg-[#1A2538] border border-[#E4DDD0] dark:border-[#27354A] gap-1"
+          aria-label="Member & Household Budget Tabs"
+          className="inline-flex flex-wrap p-1 rounded-lg bg-[#EFE9DC] dark:bg-[#1A2538] border border-[#E4DDD0] dark:border-[#27354A] gap-1"
         >
           <button
             type="button"
             role="tab"
-            aria-selected={activeScope === 'home'}
-            onClick={() => selectScope('home')}
-            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
-              activeScope === 'home'
+            aria-selected={activeTarget.scope === 'home'}
+            onClick={() => selectTarget({ scope: 'home' })}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+              activeTarget.scope === 'home'
                 ? 'bg-white dark:bg-[#131C2B] text-[#192231] dark:text-[#EEF2F7] shadow-xs'
                 : 'text-[#535E70] dark:text-[#A6B3C6] hover:text-[#192231] dark:hover:text-[#EEF2F7]'
             }`}
           >
             <Home className="w-3.5 h-3.5 text-[#2F6647] dark:text-[#57B67D]" />
-            Home ({Object.keys(budgets).length}) · <span className="font-mono-num">{formatINRShort(homeTotal)}</span>
+            Home · {ownerLabel} ({Object.keys(budgets).length}) ·{' '}
+            <span className="font-mono-num">{formatINRShort(homeTotal)}</span>
           </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeScope === 'family'}
-            onClick={() => selectScope('family')}
-            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
-              activeScope === 'family'
-                ? 'bg-white dark:bg-[#131C2B] text-[#192231] dark:text-[#EEF2F7] shadow-xs'
-                : 'text-[#535E70] dark:text-[#A6B3C6] hover:text-[#192231] dark:hover:text-[#EEF2F7]'
-            }`}
-          >
-            <Users className="w-3.5 h-3.5 text-[#B87914] dark:text-[#E7A83B]" />
-            Family ({Object.keys(familyBudgets).length}) · <span className="font-mono-num">{formatINRShort(familyTotal)}</span>
-          </button>
+
+          {visibleMemberEntries.map((m) => {
+            const mTarget: BudgetTarget = { scope: 'member', memberName: m.name };
+            const mMap = getMapForTarget(mTarget);
+            const mTotal = Object.values(mMap).reduce((s, v) => s + Math.max(0, Number(v) || 0), 0);
+            const selected = isTargetSelected(mTarget);
+            return (
+              <button
+                key={`tab:${m.name.toLowerCase()}`}
+                type="button"
+                role="tab"
+                aria-selected={selected}
+                onClick={() => selectTarget(mTarget)}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                  selected
+                    ? 'bg-white dark:bg-[#131C2B] text-[#192231] dark:text-[#EEF2F7] shadow-xs'
+                    : 'text-[#535E70] dark:text-[#A6B3C6] hover:text-[#192231] dark:hover:text-[#EEF2F7]'
+                }`}
+              >
+                <User className="w-3.5 h-3.5 text-[#3B6EB5] dark:text-[#609BF2]" />
+                {m.name} ({Object.keys(mMap).length}) ·{' '}
+                <span className="font-mono-num">{formatINRShort(mTotal)}</span>
+              </button>
+            );
+          })}
+
+          {showFamilyTab && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTarget.scope === 'family'}
+              onClick={() => selectTarget({ scope: 'family' })}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                activeTarget.scope === 'family'
+                  ? 'bg-white dark:bg-[#131C2B] text-[#192231] dark:text-[#EEF2F7] shadow-xs'
+                  : 'text-[#535E70] dark:text-[#A6B3C6] hover:text-[#192231] dark:hover:text-[#EEF2F7]'
+              }`}
+            >
+              <Users className="w-3.5 h-3.5 text-[#B87914] dark:text-[#E7A83B]" />
+              Family Shared ({Object.keys(familyBudgets).length}) ·{' '}
+              <span className="font-mono-num">{formatINRShort(familyTotal)}</span>
+            </button>
+          )}
         </div>
       </header>
 
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-        <MetricTile
-          label={activeScope === 'home' ? 'Home Monthly Budget' : 'Family Monthly Budget'}
-          value={formatINR(totalBudget)}
-          meta={`${entries.length} category limit${entries.length === 1 ? '' : 's'}`}
-        />
-        <MetricTile
-          label="Spent This Month"
-          value={formatINR(totalSpent)}
-          meta={`${pct.toFixed(0)}% used`}
-          tone={pct >= 100 ? 'negative' : pct >= 75 ? 'warning' : 'positive'}
-        />
-        <MetricTile
-          label="Remaining"
-          value={formatINR(remaining)}
-          meta={activeScope === 'home' ? `Family Cap ${formatINRShort(familyTotal)}` : `Home Cap ${formatINRShort(homeTotal)}`}
-          tone={remaining >= 0 ? 'positive' : 'negative'}
-        />
-      </div>
+      {/* Loan-Style Budget & Amount Analytics Chart */}
+      {(() => {
+        const commitmentPaidByCat: Record<string, number> = {};
+        for (const item of targetCommitments) {
+          commitmentPaidByCat[item.category] = (commitmentPaidByCat[item.category] || 0) + item.paidInMonth;
+        }
 
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-        <Panel className="lg:col-span-2">
-          <SectionHeading
-            title={activeScope === 'home' ? 'Home Category Utilization' : 'Family Category Utilization'}
-            subtitle="Sorted by categories closest to or over their monthly limit"
-          />
-          {entries.length === 0 ? (
-            <EmptyState
-              title={`No ${activeScope === 'home' ? 'Home' : 'Family'} budgets configured`}
-              description={`Set a monthly ${activeScope === 'home' ? 'Home' : 'Family'} category limit on the right to track spending pressure.`}
+        const allCats = Array.from(
+          new Set([
+            ...Object.keys(activeBudgetMap),
+            ...Object.keys(monthSpendByCat),
+            ...Object.keys(commitmentCatTotals),
+          ])
+        );
+
+        const chartItems = allCats
+          .map((cat) => {
+            const limit = Math.max(0, Number(activeBudgetMap[cat]) || 0);
+            const hasLimit = limit > 0;
+            const spent = monthSpendByCat[cat] || 0;
+            const txCount = monthTxCountByCat[cat] || 0;
+            const tenureRequired = commitmentCatTotals[cat] || 0;
+            const tenurePaid = commitmentPaidByCat[cat] || 0;
+            const tenurePending = Math.max(0, tenureRequired - tenurePaid);
+            const withinCapSpent = hasLimit ? Math.min(spent, limit) : 0;
+            const overOrUncapped = hasLimit ? Math.max(0, spent - limit) : spent;
+            const remainingCap = hasLimit ? Math.max(0, limit - spent) : 0;
+            const catPct = hasLimit ? (spent / limit) * 100 : spent > 0 ? 100 : 0;
+            const isOverOrUncapped = (hasLimit && spent > limit) || (!hasLimit && (spent > 0 || tenureRequired > 0));
+            return {
+              cat,
+              limit,
+              hasLimit,
+              spent,
+              txCount,
+              tenureRequired,
+              tenurePaid,
+              tenurePending,
+              withinCapSpent,
+              overOrUncapped,
+              remainingCap,
+              catPct,
+              isOverOrUncapped,
+            };
+          })
+          .filter((i) => i.hasLimit || i.spent > 0 || i.tenureRequired > 0)
+          .sort((a, b) => {
+            if (a.hasLimit !== b.hasLimit) return a.hasLimit ? -1 : 1;
+            return b.catPct - a.catPct || b.limit - a.limit || b.spent - a.spent;
+          });
+
+        const budgetedChartItems = chartItems.filter((i) => i.hasLimit);
+        const overOrUncappedItems = chartItems.filter((i) => i.isOverOrUncapped);
+        const filteredChartItems =
+          budgetChartFilter === 'budgeted'
+            ? budgetedChartItems
+            : budgetChartFilter === 'over'
+              ? overOrUncappedItems
+              : chartItems;
+
+        const totalAllActualSpent = Object.values(monthSpendByCat).reduce((s, v) => s + v, 0);
+        const totalUncappedSpent = Math.max(0, totalAllActualSpent - totalSpent);
+        const totalWithinCap = chartItems.reduce((s, i) => s + i.withinCapSpent, 0);
+        const totalOverAndUncapped = chartItems.reduce((s, i) => s + i.overOrUncapped, 0);
+        const totalRemainingCap = Math.max(0, totalBudget - totalSpent);
+        const totalPendingCommitments = Math.max(0, targetCommitmentTotal - targetPaidTotal);
+
+        return (
+          <Panel>
+            <SectionHeading
+              title={`${getTargetLabel(activeTarget)} · ${monthLabel(currentMonth)} Budget & Expenses`}
+              subtitle={`${entries.length} budgeted categor${entries.length === 1 ? 'y' : 'ies'} · Payable expenses & commitments for ${monthLabel(currentMonth)}`}
+              action={
+                chartItems.length > 0 ? (
+                  <div
+                    className="inline-flex rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] p-0.5"
+                    role="group"
+                    aria-label="Filter budget categories"
+                  >
+                    {(
+                      [
+                        { key: 'all', label: `All (${chartItems.length})` },
+                        { key: 'budgeted', label: `Budgeted (${budgetedChartItems.length})` },
+                        { key: 'over', label: `Due / Over (${overOrUncappedItems.length})` },
+                      ] as const
+                    ).map((tab) => (
+                      <button
+                        key={tab.key}
+                        type="button"
+                        onClick={() => setBudgetChartFilter(tab.key)}
+                        className={`px-2.5 py-1 rounded-md text-xs font-semibold transition-colors whitespace-nowrap ${
+                          budgetChartFilter === tab.key
+                            ? 'bg-[#192231] dark:bg-[#2F6647] text-white'
+                            : 'text-[#535E70] dark:text-[#A6B3C6] hover:text-[#192231] dark:hover:text-[#EEF2F7]'
+                        }`}
+                      >
+                        {tab.label}
+                      </button>
+                    ))}
+                  </div>
+                ) : undefined
+              }
             />
-          ) : (
-            <div className="space-y-4">
-              {entries.map(([cat, limit]) => {
-                const spent = monthSpendByCat[cat] || 0;
-                const catPct = limit > 0 ? (spent / limit) * 100 : 0;
-                const tone = catPct >= 100 ? 'red' : catPct >= 75 ? 'amber' : 'green';
-                return (
-                  <div key={cat} className="space-y-1.5">
-                    <div className="flex items-center justify-between gap-2 text-sm">
+
+            <div className="space-y-6">
+              {/* Budget Mix Ring + 2x2 Summary Totals (Same layout as Loan Chart in Dashboard) */}
+              <div className="grid grid-cols-1 lg:grid-cols-[270px_1fr] gap-4 pb-5 border-b border-[#EFE9DC] dark:border-[#27354A]">
+                <div className="rounded-lg bg-[#FAF8F3] dark:bg-[#1A2538] border border-[#E4DDD0] dark:border-[#27354A] p-4 flex flex-col justify-between">
+                  <div className="text-xs font-semibold text-[#192231] dark:text-[#EEF2F7] mb-3">
+                    Budget Mix ({monthLabel(currentMonth)})
+                  </div>
+                  <BudgetMixRingChart
+                    budgetedSpent={totalWithinCap}
+                    overOrUncapped={totalOverAndUncapped}
+                    remainingCap={totalRemainingCap}
+                    overallUsedPct={pct}
+                  />
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 content-stretch">
+                  <div className="rounded-lg bg-[#FAF8F3] dark:bg-[#1A2538] border border-[#E4DDD0] dark:border-[#27354A] px-4 py-3.5 flex flex-col justify-center">
+                    <div className="text-[11px] font-medium text-[#535E70] dark:text-[#A6B3C6]">
+                      Monthly Budget ({monthLabel(currentMonth)})
+                    </div>
+                    <div className="font-mono-num text-xl font-semibold text-[#192231] dark:text-[#EEF2F7] mt-1 whitespace-nowrap">
+                      {formatINR(totalBudget)}
+                    </div>
+                    <div className="font-mono-num text-[11px] text-[#535E70] dark:text-[#A6B3C6] mt-1 whitespace-nowrap">
+                      {entries.length} category limit{entries.length === 1 ? '' : 's'} · Due {formatINRShort(targetCommitmentTotal)}
+                    </div>
+                  </div>
+
+                  <div className="rounded-lg bg-[#FAF8F3] dark:bg-[#1A2538] border border-[#E4DDD0] dark:border-[#27354A] px-4 py-3.5 flex flex-col justify-center">
+                    <div className="text-[11px] font-medium text-[#535E70] dark:text-[#A6B3C6]">
+                      Paid This Month ({monthLabel(currentMonth)})
+                    </div>
+                    <div className="font-mono-num text-xl font-semibold text-[#2F6647] dark:text-[#57B67D] mt-1 whitespace-nowrap">
+                      {formatINR(totalAllActualSpent)}
+                    </div>
+                    <div className="font-mono-num text-[11px] text-[#535E70] dark:text-[#A6B3C6] mt-1 whitespace-nowrap">
+                      Budgeted {formatINRShort(totalSpent)}
+                      {totalUncappedSpent > 0 ? ` · Unbudgeted ${formatINRShort(totalUncappedSpent)}` : ''}
+                    </div>
+                  </div>
+
+                  <div className="rounded-lg bg-[#FAF8F3] dark:bg-[#1A2538] border border-[#E4DDD0] dark:border-[#27354A] px-4 py-3.5 flex flex-col justify-center">
+                    <div className="text-[11px] font-medium text-[#535E70] dark:text-[#A6B3C6]">Remaining Budget</div>
+                    <div
+                      className={`font-mono-num text-xl font-semibold mt-1 whitespace-nowrap ${
+                        remaining >= 0 ? 'text-[#3B6EB5] dark:text-[#609BF2]' : 'text-[#B83B3B] dark:text-[#EA7373]'
+                      }`}
+                    >
+                      {formatINR(remaining)}
+                    </div>
+                    <div className="font-mono-num text-[11px] text-[#535E70] dark:text-[#A6B3C6] mt-1 whitespace-nowrap">
+                      {pct.toFixed(1)}% used ({formatINRShort(totalSpent)} / {formatINRShort(totalBudget)})
+                    </div>
+                  </div>
+
+                  <div className="rounded-lg bg-[#FAF8F3] dark:bg-[#1A2538] border border-[#E4DDD0] dark:border-[#27354A] px-4 py-3.5 flex flex-col justify-center">
+                    <div className="text-[11px] font-medium text-[#535E70] dark:text-[#A6B3C6]">
+                      Payable Commitments ({monthLabel(currentMonth)})
+                    </div>
+                    <div className="font-mono-num text-xl font-semibold text-[#192231] dark:text-[#EEF2F7] mt-1 whitespace-nowrap">
+                      {formatINR(targetCommitmentTotal)}
+                    </div>
+                    <div className="font-mono-num text-[11px] text-[#535E70] dark:text-[#A6B3C6] mt-1 whitespace-nowrap">
+                      Paid {formatINRShort(targetPaidTotal)} · Still to Pay {formatINRShort(totalPendingCommitments)}
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Individual Category Charts — Same expandable card & ring pattern as DashboardLoansSection */}
+              {filteredChartItems.length > 0 && (
+                <div className="space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3]/60 dark:bg-[#1A2538]/70 px-4 py-2.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (showIndividualBudgetCharts) {
+                          setShowIndividualBudgetCharts(false);
+                          setExpandedBudgetCats([]);
+                        } else {
+                          setShowIndividualBudgetCharts(true);
+                        }
+                      }}
+                      aria-expanded={showIndividualBudgetCharts}
+                      className="flex items-center gap-2 text-left min-w-0 cursor-pointer"
+                    >
+                      <span className="text-xs font-semibold text-[#192231] dark:text-[#EEF2F7]">
+                        Individual Budget Categories ({filteredChartItems.length})
+                      </span>
+                      <span className="text-[11px] text-[#535E70] dark:text-[#A6B3C6] hidden sm:inline">
+                        {showIndividualBudgetCharts
+                          ? '· Click any category to view its chart'
+                          : '· Hidden until expanded'}
+                      </span>
+                    </button>
+                    <div className="flex items-center gap-3 shrink-0">
+                      {showIndividualBudgetCharts && filteredChartItems.length > 1 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const visibleCats = filteredChartItems.map((i) => i.cat);
+                            const allOpen = visibleCats.every((c) => expandedBudgetCats.includes(c));
+                            setExpandedBudgetCats(allOpen ? [] : visibleCats);
+                          }}
+                          className="text-xs font-medium text-[#535E70] dark:text-[#A6B3C6] hover:text-[#192231] dark:hover:text-[#EEF2F7] whitespace-nowrap cursor-pointer"
+                        >
+                          {filteredChartItems.every((i) => expandedBudgetCats.includes(i.cat))
+                            ? 'Close all charts'
+                            : 'Open all charts'}
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => {
-                          setFormScope(activeScope);
-                          setEditingCat(cat);
-                          setLimitAmount(String(limit));
+                          if (showIndividualBudgetCharts) {
+                            setShowIndividualBudgetCharts(false);
+                            setExpandedBudgetCats([]);
+                          } else {
+                            setShowIndividualBudgetCharts(true);
+                          }
                         }}
-                        className="font-medium text-[#192231] dark:text-[#EEF2F7] hover:text-[#2F6647] dark:hover:text-[#57B67D] text-left truncate"
-                        title="Click to edit limit"
+                        aria-expanded={showIndividualBudgetCharts}
+                        className="inline-flex items-center gap-1 text-xs font-semibold text-[#2F6647] dark:text-[#57B67D] hover:underline whitespace-nowrap cursor-pointer"
                       >
-                        {cat}
+                        {showIndividualBudgetCharts ? 'Collapse all' : 'Expand all'}
+                        {showIndividualBudgetCharts ? (
+                          <ChevronUp className="w-3.5 h-3.5" />
+                        ) : (
+                          <ChevronDown className="w-3.5 h-3.5" />
+                        )}
                       </button>
-                      <div className="flex items-center gap-2.5 shrink-0">
-                        <span className="font-mono-num text-xs">
-                          <strong className={tone === 'red' ? 'text-[#B83B3B] dark:text-[#EA7373]' : 'text-[#192231] dark:text-[#EEF2F7]'}>
-                            {formatINR(spent)}
-                          </strong>{' '}
-                          <span className="text-[#535E70] dark:text-[#A6B3C6]">
-                            / {formatINR(limit)} ({catPct.toFixed(0)}%)
-                          </span>
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => setDeleteTarget({ scope: activeScope, cat, limit })}
-                          aria-label={`Remove ${cat} budget`}
-                          className="p-1 rounded text-[#535E70] dark:text-[#A6B3C6] hover:text-[#B83B3B] dark:hover:text-[#EA7373] transition-colors"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
                     </div>
-                    <ProgressTrack pct={catPct} tone={tone} />
                   </div>
-                );
-              })}
-            </div>
-          )}
-        </Panel>
 
-        <Panel>
-          <SectionHeading title="Set Category Limit" subtitle="Choose Home or Family · Set 0 to remove" />
-          <form onSubmit={handleSave} className="space-y-4">
-            <div>
-              <span className="block text-xs font-semibold text-[#535E70] dark:text-[#A6B3C6] mb-1.5">
-                Budget Option
+                  {showIndividualBudgetCharts && (
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3 items-start">
+                      {filteredChartItems.map((item) => {
+                        const isExpanded = expandedBudgetCats.includes(item.cat);
+                        const barTotal = Math.max(item.withinCapSpent + item.overOrUncapped + item.remainingCap, item.limit, 1);
+                        const sSharePct = (item.withinCapSpent / barTotal) * 100;
+                        const oSharePct = (item.overOrUncapped / barTotal) * 100;
+                        const rSharePct = (item.remainingCap / barTotal) * 100;
+
+                        return (
+                          <div
+                            key={item.cat}
+                            className={`rounded-xl border transition-colors bg-[#FAF8F3]/60 dark:bg-[#1A2538]/70 ${
+                              isExpanded
+                                ? 'border-[#2F6647] dark:border-[#57B67D]'
+                                : 'border-[#E4DDD0] dark:border-[#27354A] hover:border-[#C9BFA9] dark:hover:border-[#3A4D68]'
+                            }`}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => toggleBudgetCatDropdown(item.cat)}
+                              aria-expanded={isExpanded}
+                              className="w-full text-left p-4 flex items-center justify-between gap-3 cursor-pointer"
+                            >
+                              <div className="min-w-0">
+                                <h4 className="text-sm font-semibold text-[#192231] dark:text-[#EEF2F7] truncate">
+                                  {item.cat}
+                                </h4>
+                                <p className="text-[11px] text-[#535E70] dark:text-[#A6B3C6] mt-0.5 truncate">
+                                  {item.hasLimit ? `Cap ${formatINRShort(item.limit)}/mo` : 'Unbudgeted'}
+                                  {' · '}
+                                  Paid {formatINRShort(item.spent)} ({item.txCount})
+                                  {item.tenureRequired > 0 && ` · Due ${formatINRShort(item.tenureRequired)}`}
+                                </p>
+                              </div>
+                              <div className="flex items-center gap-2.5 shrink-0">
+                                <div className="text-right">
+                                  <div
+                                    className={`font-mono-num text-xs font-semibold whitespace-nowrap ${
+                                      !item.hasLimit
+                                        ? item.tenurePending > 0
+                                          ? 'text-[#B87914] dark:text-[#E7A83B]'
+                                          : 'text-[#2F6647] dark:text-[#57B67D]'
+                                        : item.overOrUncapped > 0
+                                          ? 'text-[#B83B3B] dark:text-[#EA7373]'
+                                          : 'text-[#3B6EB5] dark:text-[#609BF2]'
+                                    }`}
+                                  >
+                                    {!item.hasLimit
+                                      ? item.tenurePending > 0
+                                        ? `To Pay ${formatINRShort(item.tenurePending)}`
+                                        : `Paid ${formatINRShort(item.spent)}`
+                                      : item.overOrUncapped > 0
+                                        ? `Over ${formatINRShort(item.overOrUncapped)}`
+                                        : `Left ${formatINRShort(item.remainingCap)}`}
+                                  </div>
+                                  <div className="text-[11px] font-medium text-[#535E70] dark:text-[#A6B3C6] whitespace-nowrap">
+                                    {item.hasLimit
+                                      ? `${item.catPct.toFixed(0)}% used`
+                                      : item.tenureRequired > 0
+                                        ? `Due ${formatINRShort(item.tenureRequired)}/mo`
+                                        : 'No limit set'}
+                                  </div>
+                                </div>
+                                <span className="p-1 rounded-md text-[#535E70] dark:text-[#A6B3C6] bg-[#EFE9DC]/70 dark:bg-[#131C2B]">
+                                  {isExpanded ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+                                </span>
+                              </div>
+                            </button>
+
+                            {isExpanded && (
+                              <div className="px-4 pb-4 pt-3 border-t border-[#EFE9DC] dark:border-[#27354A]">
+                                {/* Donut Gauge + Segmented Amount Proportion Bar */}
+                                <div className="flex items-center gap-4 pb-3 mb-3 border-b border-[#EFE9DC] dark:border-[#27354A]">
+                                  <BudgetCategoryDonutRing
+                                    withinCapSpent={item.withinCapSpent}
+                                    overOrUncapped={item.overOrUncapped}
+                                    remainingCap={item.remainingCap}
+                                    progressPct={item.catPct}
+                                    hasLimit={item.hasLimit}
+                                  />
+
+                                  <div className="flex-1 min-w-0 space-y-2">
+                                    <div className="flex items-baseline justify-between gap-2 text-xs">
+                                      <span className="text-[#535E70] dark:text-[#A6B3C6]">
+                                        {item.hasLimit ? 'Monthly Limit' : 'Paid This Month'}
+                                      </span>
+                                      <span className="font-mono-num font-semibold text-[#192231] dark:text-[#EEF2F7] whitespace-nowrap">
+                                        {formatINR(item.hasLimit ? item.limit : item.spent)}
+                                      </span>
+                                    </div>
+                                    <div className="w-full h-2.5 rounded-md bg-[#EFE9DC] dark:bg-[#131C2B] overflow-hidden flex">
+                                      {sSharePct > 0 && (
+                                        <div
+                                          className="h-full bg-[#2F6647] dark:bg-[#57B67D]"
+                                          style={{ width: `${Math.min(100, sSharePct)}%` }}
+                                        />
+                                      )}
+                                      {oSharePct > 0 && (
+                                        <div
+                                          className={`h-full ${item.hasLimit ? 'bg-[#B83B3B] dark:bg-[#EA7373]' : 'bg-[#B87914] dark:bg-[#E7A83B]'}`}
+                                          style={{ width: `${Math.min(100, oSharePct)}%` }}
+                                        />
+                                      )}
+                                      {rSharePct > 0 && (
+                                        <div
+                                          className="h-full bg-[#3B6EB5] dark:bg-[#609BF2]"
+                                          style={{ width: `${Math.min(100, rSharePct)}%` }}
+                                        />
+                                      )}
+                                    </div>
+                                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-[#535E70] dark:text-[#A6B3C6]">
+                                      <span className="inline-flex items-center gap-1">
+                                        <span className="w-2 h-2 rounded-xs bg-[#2F6647] dark:bg-[#57B67D]" />
+                                        Paid
+                                      </span>
+                                      <span className="inline-flex items-center gap-1">
+                                        <span className={`w-2 h-2 rounded-xs ${item.hasLimit ? 'bg-[#B83B3B] dark:bg-[#EA7373]' : 'bg-[#B87914] dark:bg-[#E7A83B]'}`} />
+                                        {item.hasLimit ? 'Over Cap' : 'Unbudgeted'}
+                                      </span>
+                                      <span className="inline-flex items-center gap-1">
+                                        <span className="w-2 h-2 rounded-xs bg-[#3B6EB5] dark:bg-[#609BF2]" />
+                                        Remaining
+                                      </span>
+                                    </div>
+                                  </div>
+                                </div>
+
+                                {/* Tabular Breakdown matching Loan Chart Card */}
+                                <div className="grid grid-cols-2 sm:grid-cols-4 gap-x-3 gap-y-2.5 text-xs">
+                                  <div>
+                                    <div className="text-[10px] text-[#535E70] dark:text-[#A6B3C6]">Budget Limit</div>
+                                    <div className="font-mono-num font-semibold text-[#192231] dark:text-[#EEF2F7] whitespace-nowrap">
+                                      {item.hasLimit ? formatINRShort(item.limit) : 'Not set'}
+                                    </div>
+                                  </div>
+                                  <div>
+                                    <div className="text-[10px] text-[#535E70] dark:text-[#A6B3C6]">Paid</div>
+                                    <div className="font-mono-num font-semibold text-[#2F6647] dark:text-[#57B67D] whitespace-nowrap">
+                                      {formatINRShort(item.spent)}
+                                    </div>
+                                  </div>
+                                  <div>
+                                    <div className="text-[10px] text-[#535E70] dark:text-[#A6B3C6]">
+                                      {item.overOrUncapped > 0 && item.hasLimit ? 'Over Cap' : 'Remaining'}
+                                    </div>
+                                    <div
+                                      className={`font-mono-num font-semibold whitespace-nowrap ${
+                                        item.overOrUncapped > 0 && item.hasLimit
+                                          ? 'text-[#B83B3B] dark:text-[#EA7373]'
+                                          : 'text-[#3B6EB5] dark:text-[#609BF2]'
+                                      }`}
+                                    >
+                                      {item.overOrUncapped > 0 && item.hasLimit
+                                        ? formatINRShort(item.overOrUncapped)
+                                        : formatINRShort(item.remainingCap)}
+                                    </div>
+                                  </div>
+                                  <div>
+                                    <div className="text-[10px] text-[#535E70] dark:text-[#A6B3C6]">Utilization</div>
+                                    <div className="font-mono-num font-semibold text-[#192231] dark:text-[#EEF2F7] whitespace-nowrap">
+                                      {item.hasLimit ? `${item.catPct.toFixed(1)}%` : '—'}
+                                    </div>
+                                  </div>
+                                  <div>
+                                    <div className="text-[10px] text-[#535E70] dark:text-[#A6B3C6]">Due Req.</div>
+                                    <div className="font-mono-num font-semibold text-[#192231] dark:text-[#EEF2F7] whitespace-nowrap">
+                                      {formatINRShort(item.tenureRequired)}
+                                    </div>
+                                  </div>
+                                  <div>
+                                    <div className="text-[10px] text-[#535E70] dark:text-[#A6B3C6]">Paid Due</div>
+                                    <div className="font-mono-num font-semibold text-[#2F6647] dark:text-[#57B67D] whitespace-nowrap">
+                                      {formatINRShort(item.tenurePaid)}
+                                    </div>
+                                  </div>
+                                  <div>
+                                    <div className="text-[10px] text-[#535E70] dark:text-[#A6B3C6]">Still to Pay</div>
+                                    <div className="font-mono-num font-semibold text-[#B87914] dark:text-[#E7A83B] whitespace-nowrap">
+                                      {formatINRShort(item.tenurePending)}
+                                    </div>
+                                  </div>
+                                  <div className="flex items-end gap-2">
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        selectTarget(activeTarget);
+                                        setEditingCat(item.cat);
+                                        setLimitAmount(String(item.limit || item.tenureRequired || ''));
+                                      }}
+                                      className="text-[11px] font-semibold text-[#2F6647] dark:text-[#57B67D] hover:underline"
+                                    >
+                                      {item.hasLimit ? 'Edit Limit' : 'Set Limit'}
+                                    </button>
+                                    {item.hasLimit && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setDeleteTarget({
+                                            scope: activeTarget.scope,
+                                            memberName: activeTarget.scope === 'member' ? activeTarget.memberName : undefined,
+                                            cat: item.cat,
+                                            limit: item.limit,
+                                          })
+                                        }
+                                        aria-label={`Remove ${item.cat} budget`}
+                                        className="p-0.5 rounded text-[#535E70] dark:text-[#A6B3C6] hover:text-[#B83B3B] dark:hover:text-[#EA7373] transition-colors"
+                                        title="Remove budget limit"
+                                      >
+                                        <Trash2 className="w-3.5 h-3.5" />
+                                      </button>
+                                    )}
+                                  </div>
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {filteredChartItems.length === 0 && (
+                <EmptyState
+                  title={`No ${monthLabel(currentMonth)} budget limits or payable expenses yet`}
+                  description={`Set a monthly category limit for ${getTargetLabel(activeTarget)} below or add this month's EMIs, SIPs, and recurring bills.`}
+                />
+              )}
+            </div>
+          </Panel>
+        );
+      })()}
+
+      {/* Due Commitments This Month + Set Category Limit Side-by-Side */}
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 items-start">
+      <Panel className="lg:col-span-2 border-l-4 border-l-[#3B6EB5] dark:border-l-[#609BF2]">
+        <div className="flex flex-wrap items-start justify-between gap-3 pb-3 border-b border-[#EFE9DC] dark:border-[#27354A]">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2">
+              <Clock className="w-4 h-4 text-[#3B6EB5] dark:text-[#609BF2]" />
+              <h2 className="text-sm font-semibold text-[#192231] dark:text-[#EEF2F7]">
+                Due Commitments ({monthLabel(currentMonth)})
+              </h2>
+              <span className="text-[10px] px-2 py-0.5 rounded-full bg-[#3B6EB5]/10 dark:bg-[#609BF2]/20 text-[#3B6EB5] dark:text-[#609BF2] font-semibold">
+                {targetCommitments.length} Active · {getTargetLabel(activeTarget)}
               </span>
-              <div className="grid grid-cols-2 gap-2">
-                <button
-                  type="button"
-                  onClick={() => selectScope('home')}
-                  className={`inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg border text-xs font-semibold transition-colors ${
-                    formScope === 'home'
-                      ? 'border-[#2F6647] bg-[#E9F3ED] dark:bg-[#193326] text-[#2F6647] dark:text-[#57B67D]'
-                      : 'border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-[#535E70] dark:text-[#A6B3C6]'
+            </div>
+            <p className="text-xs text-[#535E70] dark:text-[#A6B3C6]">
+              Loan EMIs, investment SIPs/chits, and recurring bills opted into monthly budget from their entry forms.
+            </p>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setIsTenureExpanded((prev) => !prev)}
+              className="p-1.5 rounded-md text-[#535E70] dark:text-[#A6B3C6] hover:bg-[#EFE9DC] dark:hover:bg-[#27354A] transition-colors"
+              aria-label={isTenureExpanded ? 'Collapse tenure section' : 'Expand tenure section'}
+            >
+              {isTenureExpanded ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+            </button>
+          </div>
+        </div>
+
+        {isTenureExpanded && (
+          <div className="mt-4 space-y-4">
+            {/* Summary Metrics */}
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              <div className="p-2.5 rounded-lg bg-[#FAF8F3] dark:bg-[#1A2538] border border-[#E4DDD0] dark:border-[#27354A]">
+                <span className="block text-[11px] text-[#535E70] dark:text-[#A6B3C6]">Monthly Obligation</span>
+                <span className="font-mono-num text-sm font-semibold text-[#192231] dark:text-[#EEF2F7]">
+                  {formatINR(targetCommitmentTotal)}
+                </span>
+              </div>
+              <div className="p-2.5 rounded-lg bg-[#FAF8F3] dark:bg-[#1A2538] border border-[#E4DDD0] dark:border-[#27354A]">
+                <span className="block text-[11px] text-[#535E70] dark:text-[#A6B3C6]">Paid This Month</span>
+                <span className="font-mono-num text-sm font-semibold text-[#2F6647] dark:text-[#57B67D]">
+                  {formatINR(targetPaidTotal)}
+                </span>
+              </div>
+              <div className="p-2.5 rounded-lg bg-[#FAF8F3] dark:bg-[#1A2538] border border-[#E4DDD0] dark:border-[#27354A]">
+                <span className="block text-[11px] text-[#535E70] dark:text-[#A6B3C6]">Pending to Pay</span>
+                <span className="font-mono-num text-sm font-semibold text-[#B87914] dark:text-[#E7A83B]">
+                  {formatINR(Math.max(0, targetCommitmentTotal - targetPaidTotal))}
+                </span>
+              </div>
+              <div className="p-2.5 rounded-lg bg-[#FAF8F3] dark:bg-[#1A2538] border border-[#E4DDD0] dark:border-[#27354A]">
+                <span className="block text-[11px] text-[#535E70] dark:text-[#A6B3C6]">Payment Status</span>
+                <span
+                  className={`font-mono-num text-sm font-semibold ${
+                    targetCommitments.length > 0 && paidCommitmentCount === targetCommitments.length
+                      ? 'text-[#2F6647] dark:text-[#57B67D]'
+                      : 'text-[#192231] dark:text-[#EEF2F7]'
                   }`}
                 >
-                  <Home className="w-3.5 h-3.5" />
-                  Home
-                </button>
-                <button
-                  type="button"
-                  onClick={() => selectScope('family')}
-                  className={`inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg border text-xs font-semibold transition-colors ${
-                    formScope === 'family'
-                      ? 'border-[#B87914] bg-[#FDF5E6] dark:bg-[#2F2411] text-[#B87914] dark:text-[#E7A83B]'
-                      : 'border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-[#535E70] dark:text-[#A6B3C6]'
-                  }`}
-                >
-                  <Users className="w-3.5 h-3.5" />
-                  Family
-                </button>
+                  {paidCommitmentCount} of {targetCommitments.length} Paid
+                </span>
               </div>
             </div>
+
+            {/* Filter Tabs */}
+            <div className="flex flex-wrap items-center gap-1.5 text-xs">
+              <button
+                type="button"
+                onClick={() => setTenureFilter('all')}
+                className={`px-2.5 py-1 rounded-md font-medium transition-colors ${
+                  tenureFilter === 'all'
+                    ? 'bg-[#3B6EB5] text-white'
+                    : 'bg-[#EFE9DC] dark:bg-[#27354A] text-[#535E70] dark:text-[#A6B3C6] hover:text-[#192231] dark:hover:text-[#EEF2F7]'
+                }`}
+              >
+                All ({targetCommitments.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setTenureFilter('loan')}
+                className={`px-2.5 py-1 rounded-md font-medium transition-colors ${
+                  tenureFilter === 'loan'
+                    ? 'bg-[#3B6EB5] text-white'
+                    : 'bg-[#EFE9DC] dark:bg-[#27354A] text-[#535E70] dark:text-[#A6B3C6] hover:text-[#192231] dark:hover:text-[#EEF2F7]'
+                }`}
+              >
+                Loan EMIs ({targetCommitments.filter((i) => i.kind === 'loan').length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setTenureFilter('invest')}
+                className={`px-2.5 py-1 rounded-md font-medium transition-colors ${
+                  tenureFilter === 'invest'
+                    ? 'bg-[#3B6EB5] text-white'
+                    : 'bg-[#EFE9DC] dark:bg-[#27354A] text-[#535E70] dark:text-[#A6B3C6] hover:text-[#192231] dark:hover:text-[#EEF2F7]'
+                }`}
+              >
+                Investments &amp; Chits ({targetCommitments.filter((i) => i.kind === 'mf_sip' || i.kind === 'etf_sip' || i.kind === 'chit').length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setTenureFilter('renewal')}
+                className={`px-2.5 py-1 rounded-md font-medium transition-colors ${
+                  tenureFilter === 'renewal'
+                    ? 'bg-[#3B6EB5] text-white'
+                    : 'bg-[#EFE9DC] dark:bg-[#27354A] text-[#535E70] dark:text-[#A6B3C6] hover:text-[#192231] dark:hover:text-[#EEF2F7]'
+                }`}
+              >
+                Regular Spends ({targetCommitments.filter((i) => i.kind === 'renewal').length})
+              </button>
+            </div>
+
+            {/* List / Cards */}
+            {filteredCommitments.length === 0 ? (
+              <p className="text-xs text-[#535E70] dark:text-[#A6B3C6] py-3 text-center border border-dashed border-[#E4DDD0] dark:border-[#27354A] rounded-lg">
+                No active commitments under this filter for {getTargetLabel(activeTarget)}.
+              </p>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                {filteredCommitments.map((item) => {
+                  const isBudgeted = (activeBudgetMap[item.category] || 0) >= item.monthlyAmount;
+                  return (
+                    <div
+                      key={item.id}
+                      className="p-3 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3]/70 dark:bg-[#1A2538]/80 space-y-2 text-xs"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5">
+                            <span className="font-semibold text-[#192231] dark:text-[#EEF2F7] truncate">
+                              {item.name}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-[#535E70] dark:text-[#A6B3C6] truncate">
+                            {item.category}
+                            {item.institutionOrOrganizer && ` · ${item.institutionOrOrganizer}`}
+                          </p>
+                        </div>
+                        <div className="text-right shrink-0">
+                          <span className="font-mono-num font-semibold text-sm text-[#192231] dark:text-[#EEF2F7]">
+                            {formatINR(item.monthlyAmount)}
+                          </span>
+                          <span className="block text-[10px] text-[#535E70] dark:text-[#A6B3C6]">/ month</span>
+                        </div>
+                      </div>
+
+                      {/* Tenure Progress Track */}
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between text-[10px] text-[#535E70] dark:text-[#A6B3C6]">
+                          <span>{item.tenureLabel}</span>
+                          <span className="font-mono-num">{Math.round(item.tenureProgressPct)}%</span>
+                        </div>
+                        <div className="w-full h-1.5 rounded-full bg-[#EFE9DC] dark:bg-[#131C2B] overflow-hidden">
+                          <div
+                            className="h-full rounded-full bg-[#3B6EB5] dark:bg-[#609BF2]"
+                            style={{ width: `${Math.min(100, Math.max(2, item.tenureProgressPct))}%` }}
+                          />
+                        </div>
+                      </div>
+
+                      {/* Status Badges & Quick Action */}
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-[#EFE9DC] dark:border-[#27354A]/60 text-[11px]">
+                        <div>
+                          {item.isPaidThisMonth ? (
+                            <span className="inline-flex items-center gap-1 font-semibold text-[#2F6647] dark:text-[#57B67D]">
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                              Paid ({formatINR(item.paidInMonth)})
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 font-medium text-[#B87914] dark:text-[#E7A83B]">
+                              <Clock className="w-3.5 h-3.5" />
+                              Due this month
+                            </span>
+                          )}
+                        </div>
+
+                        <div>
+                          {isBudgeted ? (
+                            <span className="inline-flex items-center gap-1 text-[#2F6647] dark:text-[#57B67D] font-medium">
+                              <Check className="w-3 h-3" />
+                              Budgeted ({formatINRShort(activeBudgetMap[item.category])})
+                            </span>
+                          ) : (
+                            <span className="text-[#535E70] dark:text-[#A6B3C6]">
+                              {item.paidBy}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+      </Panel>
+
+        <Panel>
+          <SectionHeading title="Set Category Limit" subtitle={`${monthLabel(currentMonth)} monthly cap · Set 0 to remove`} />
+          <form onSubmit={handleSave} className="space-y-4">
+            <label className="block">
+              <span className="block text-xs font-semibold text-[#535E70] dark:text-[#A6B3C6] mb-1.5">
+                Member / Budget Scope
+              </span>
+              <select
+                value={formTargetValue}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setFormTargetValue(val);
+                  if (val === 'home') setActiveTarget({ scope: 'home' });
+                  else if (val === 'family') setActiveTarget({ scope: 'family' });
+                  else if (val.startsWith('member:')) {
+                    setActiveTarget({ scope: 'member', memberName: val.slice(7) });
+                  }
+                }}
+                className="w-full px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-sm text-[#192231] dark:text-[#EEF2F7]"
+              >
+                <option value="home">Home · {ownerLabel}</option>
+                {memberEntries.map((m) => (
+                  <option key={`opt:${m.name.toLowerCase()}`} value={`member:${m.name}`}>
+                    Member · {m.name} ({m.roleLabel})
+                  </option>
+                ))}
+                <option value="family">Family (Shared Household)</option>
+                <option value={CUSTOM_MEMBER_SENTINEL}>+ New / Custom Member…</option>
+              </select>
+            </label>
+
+            {formTargetValue === CUSTOM_MEMBER_SENTINEL && (
+              <label className="block">
+                <span className="block text-xs font-semibold text-[#535E70] dark:text-[#A6B3C6] mb-1.5">
+                  Member Name
+                </span>
+                <input
+                  type="text"
+                  required
+                  value={customMemberName}
+                  onChange={(e) => setCustomMemberName(e.target.value)}
+                  placeholder="e.g. Anitha, Suresh"
+                  className="w-full px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-sm text-[#192231] dark:text-[#EEF2F7]"
+                />
+              </label>
+            )}
 
             <label className="block">
               <span className="block text-xs font-semibold text-[#535E70] dark:text-[#A6B3C6] mb-1.5">Category</span>
@@ -372,7 +1497,11 @@ export function BudgetsView({
             </label>
             <label className="block">
               <span className="block text-xs font-semibold text-[#535E70] dark:text-[#A6B3C6] mb-1.5">
-                {formScope === 'home' ? 'Home' : 'Family'} Monthly Limit (INR)
+                {formTarget.scope === 'member'
+                  ? `${formTarget.memberName || 'Member'} Monthly Limit (INR)`
+                  : formTarget.scope === 'home'
+                    ? 'Home Monthly Limit (INR)'
+                    : 'Family Shared Monthly Limit (INR)'}
               </span>
               <input
                 type="number"
@@ -384,13 +1513,44 @@ export function BudgetsView({
                 className="w-full px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num text-sm text-[#192231] dark:text-[#EEF2F7]"
               />
             </label>
+            {Object.keys(commitmentCatTotals).length > 0 && (
+              <div className="space-y-1.5 pt-1">
+                <span className="block text-[11px] font-medium text-[#535E70] dark:text-[#A6B3C6]">
+                  Active Tenure Obligations ({getTargetLabel(activeTarget)}):
+                </span>
+                <div className="flex flex-wrap gap-1.5">
+                  {Object.entries(commitmentCatTotals).map(([c, amt]) => (
+                    <button
+                      key={c}
+                      type="button"
+                      onClick={() => {
+                        setEditingCat(c);
+                        setLimitAmount(String(amt));
+                      }}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#EFE9DC] dark:bg-[#27354A] text-[#192231] dark:text-[#EEF2F7] text-[11px] hover:bg-[#E4DDD0] dark:hover:bg-[#32435E] transition-colors"
+                      title={`Click to set ${c} budget to exact tenure monthly obligation ${formatINR(amt)}`}
+                    >
+                      <Clock className="w-3 h-3 text-[#3B6EB5] dark:text-[#609BF2]" />
+                      <span>{c}:</span>
+                      <span className="font-mono-num font-semibold">{formatINRShort(amt)}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
             {budgetErr && <p className="text-xs font-medium text-[#B83B3B] dark:text-[#EA7373]">{budgetErr}</p>}
             <button
               type="submit"
               disabled={saving}
               className="w-full py-2.5 rounded-lg bg-[#2F6647] text-white text-xs font-semibold hover:bg-[#255239] transition-colors disabled:opacity-60"
             >
-              Save {formScope === 'home' ? 'Home' : 'Family'} Budget Limit
+              Save{' '}
+              {formTarget.scope === 'member'
+                ? formTarget.memberName || 'Member'
+                : formTarget.scope === 'home'
+                  ? 'Home'
+                  : 'Family'}{' '}
+              Budget Limit
             </button>
           </form>
         </Panel>
@@ -402,8 +1562,14 @@ export function BudgetsView({
         message={
           deleteTarget
             ? userRole === 'owner'
-              ? `Please confirm: remove the ${deleteTarget.scope === 'home' ? 'Home' : 'Family'} monthly budget for "${deleteTarget.cat}" (${formatINR(deleteTarget.limit)})?`
-              : `Family accounts require Owner approval before deleting anything. Send delete request for "${deleteTarget.cat}" (${deleteTarget.scope === 'home' ? 'Home' : 'Family'} budget) to the Owner?`
+              ? `Please confirm: remove the ${
+                  deleteTarget.scope === 'member' && deleteTarget.memberName
+                    ? deleteTarget.memberName
+                    : deleteTarget.scope === 'home'
+                      ? 'Home'
+                      : 'Family'
+                } monthly budget for "${deleteTarget.cat}" (${formatINR(deleteTarget.limit)})?`
+              : `Family accounts require Owner approval before deleting anything. Send delete request for "${deleteTarget.cat}" budget to the Owner?`
             : ''
         }
         confirmLabel={userRole === 'owner' ? 'Remove Budget' : 'Send Delete Request'}
@@ -462,18 +1628,64 @@ export function LoansView({
   const [manualEMI, setManualEMI] = useState('');
   const [renewalRate, setRenewalRate] = useState('');
   const [renewalIncrease, setRenewalIncrease] = useState('');
+  const [includeInBudget, setIncludeInBudget] = useState(true);
+  const [budgetScope, setBudgetScope] = useState('home');
+  const [budgetTouched, setBudgetTouched] = useState(false);
   const [loanErr, setLoanErr] = useState('');
   const [saving, setSaving] = useState(false);
+
+  const budgetMemberEntries = useMemo(
+    () => getBudgetMemberNames(settings, transactions),
+    [settings, transactions]
+  );
+  const loanOwnerLabel = ownerDisplayName(settings);
+
+  const inferLoanBudgetScope = (loan?: Loan): string => {
+    if (loan?.budgetScope?.trim()) return loan.budgetScope.trim();
+    const rawPaidBy = loan?._extra?.paidBy?.trim();
+    if (rawPaidBy) {
+      const resolved = resolveBudgetTargetFromPayer(rawPaidBy, settings, transactions);
+      if (resolved.scope === 'member' && resolved.memberName) return `member:${resolved.memberName}`;
+      return resolved.scope;
+    }
+    return 'home';
+  };
 
   const [recordingLoanId, setRecordingLoanId] = useState<string>('');
   const [editingTx, setEditingTx] = useState<{ loanId: string; tx: Transaction } | null>(null);
   const [expandedTallyLoanId, setExpandedTallyLoanId] = useState<string>('');
+  const [expandedTxLoanIds, setExpandedTxLoanIds] = useState<string[]>([]);
+
+  const toggleTxDropdown = (loanId: string) => {
+    setExpandedTxLoanIds((prev) =>
+      prev.includes(loanId) ? prev.filter((id) => id !== loanId) : [...prev, loanId]
+    );
+  };
 
   const [foreclosingLoan, setForeclosingLoan] = useState<Loan | null>(null);
   const [forecloseAmount, setForecloseAmount] = useState('');
   const [forecloseDate, setForecloseDate] = useState(todayISO());
   const [deleteTarget, setDeleteTarget] = useState<Loan | null>(null);
   const [deleteTxTarget, setDeleteTxTarget] = useState<{ loan: Loan; tx: Transaction } | null>(null);
+  const [pendingDuplicateLoan, setPendingDuplicateLoan] = useState<{
+    payload: Loan;
+    matches: string[];
+  } | null>(null);
+
+  const loanDupMatches = useMemo(
+    () =>
+      findDuplicateLoans(
+        {
+          name,
+          lender,
+          principal: Number(principal) || 0,
+          startDate,
+        },
+        loans,
+        editingId || undefined
+      ).map((m) => m.summary),
+    [name, lender, principal, startDate, loans, editingId]
+  );
 
   const orderedLoans = [...loans].sort((a, b) => (a.loanOrder ?? 999) - (b.loanOrder ?? 999));
   const visibleLoans = orderedLoans.filter(
@@ -503,6 +1715,9 @@ export function LoansView({
     setManualEMI('');
     setRenewalRate('');
     setRenewalIncrease('');
+    setIncludeInBudget(true);
+    setBudgetScope('home');
+    setBudgetTouched(false);
     setShowForm(false);
   };
 
@@ -521,7 +1736,33 @@ export function LoansView({
     setManualEMI(loan.manualEMI ? String(loan.manualEMI) : '');
     setRenewalRate(loan.renewalRate !== undefined ? String(loan.renewalRate) : String(loan.rate));
     setRenewalIncrease(loan.renewalIncrease !== undefined ? String(loan.renewalIncrease) : '');
+    setIncludeInBudget(loan.includeInBudget !== false);
+    setBudgetScope(inferLoanBudgetScope(loan));
+    setBudgetTouched(true);
     setShowForm(true);
+  };
+
+  const executeSaveLoan = async (payload: Loan) => {
+    setLoanErr('');
+    setSaving(true);
+    try {
+      if (userRole !== 'owner' && onQueueApproval) {
+        await onQueueApproval(editingId ? 'update_loan' : 'add_loan', payload.id, payload);
+        resetForm();
+        return;
+      }
+
+      if (editingId && onUpdateLoan) {
+        await onUpdateLoan(payload);
+      } else {
+        await onSaveLoan(payload);
+      }
+      resetForm();
+    } catch (err) {
+      setLoanErr(err instanceof Error ? err.message : 'Failed to save loan to Google Sheets.');
+    } finally {
+      setSaving(false);
+    }
   };
 
   const handleSubmitLoan = async (e: React.FormEvent) => {
@@ -559,31 +1800,20 @@ export function LoansView({
       foreclosureDate: existing?.foreclosureDate,
       foreclosureAmount: existing?.foreclosureAmount,
       loanOrder: existing?.loanOrder ?? loans.length + 1,
+      includeInBudget,
+      budgetScope,
+      _extra: existing?._extra,
       status: 'active',
       version: (existing?.version || 0) + 1,
       updatedAt: new Date().toISOString(),
     };
 
-    setLoanErr('');
-    setSaving(true);
-    try {
-      if (userRole !== 'owner' && onQueueApproval) {
-        await onQueueApproval(editingId ? 'update_loan' : 'add_loan', payload.id, payload);
-        resetForm();
-        return;
-      }
-
-      if (editingId && onUpdateLoan) {
-        await onUpdateLoan(payload);
-      } else {
-        await onSaveLoan(payload);
-      }
-      resetForm();
-    } catch (err) {
-      setLoanErr(err instanceof Error ? err.message : 'Failed to save loan to Google Sheets.');
-    } finally {
-      setSaving(false);
+    if (loanDupMatches.length > 0) {
+      setPendingDuplicateLoan({ payload, matches: loanDupMatches });
+      return;
     }
+
+    await executeSaveLoan(payload);
   };
 
   const moveLoan = async (loanId: string, delta: number) => {
@@ -726,7 +1956,13 @@ export function LoansView({
               </span>
               <select
                 value={loanMode}
-                onChange={(e) => setLoanMode(e.target.value as Loan['loanMode'])}
+                onChange={(e) => {
+                  const nextMode = e.target.value as Loan['loanMode'];
+                  setLoanMode(nextMode);
+                  if (!editingId && !budgetTouched) {
+                    setIncludeInBudget(nextMode === 'EMI');
+                  }
+                }}
                 className="w-full px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-sm"
               >
                 <option value="EMI">Monthly EMI</option>
@@ -830,6 +2066,50 @@ export function LoansView({
                 </select>
               </label>
             )}
+            <div className="sm:col-span-3 rounded-xl border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] p-3.5 flex flex-wrap items-center justify-between gap-3">
+              <label className="inline-flex items-center gap-2 text-xs font-semibold text-[#192231] dark:text-[#EEF2F7] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={includeInBudget}
+                  onChange={(e) => {
+                    setBudgetTouched(true);
+                    setIncludeInBudget(e.target.checked);
+                  }}
+                  className="rounded border-[#C8BFAF] text-[#2F6647] focus:ring-[#2F6647]"
+                />
+                <span>Include monthly EMI in Monthly Budget</span>
+              </label>
+              <div className="flex items-center gap-2">
+                <span className="text-[11px] font-semibold text-[#535E70] dark:text-[#A6B3C6]">
+                  Budget Scope:
+                </span>
+                <select
+                  value={budgetScope}
+                  disabled={!includeInBudget}
+                  onChange={(e) => setBudgetScope(e.target.value)}
+                  className="px-2.5 py-1.5 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-white dark:bg-[#131C2B] text-xs disabled:opacity-50"
+                >
+                  <option value="home">Home ({loanOwnerLabel})</option>
+                  {budgetMemberEntries.map((m) => (
+                    <option key={`loan-scope:${m.name}`} value={`member:${m.name}`}>
+                      Member · {m.name}
+                    </option>
+                  ))}
+                  <option value="family">Family (Shared)</option>
+                </select>
+              </div>
+              <p className="w-full text-[11px] text-[#535E70] dark:text-[#A6B3C6]">
+                {includeInBudget
+                  ? 'Automatically updates the Loan EMI budget cap for the selected scope when saved.'
+                  : 'Excluded from Monthly Budget and Due Commitments totals (useful for small or pass-through loans).'}
+              </p>
+            </div>
+            <DuplicateWarningBanner
+              matches={loanDupMatches}
+              title="Possible Duplicate Loan Account"
+              subtitle="A loan with this name or lender & principal already exists:"
+              className="sm:col-span-3"
+            />
             <div className="sm:col-span-3 flex justify-end gap-2">
               <button
                 type="button"
@@ -926,6 +2206,7 @@ export function LoansView({
               const matchingTxs = loanMatchingTransactions(loan, transactions);
               const isRecording = recordingLoanId === loan.id;
               const isTallyOpen = expandedTallyLoanId === loan.id;
+              const isTxOpen = expandedTxLoanIds.includes(loan.id) || editingTx?.loanId === loan.id;
 
               const tallyByPerson = new Map<string, { amount: number; count: number }>();
               const tallyBySource = new Map<string, { amount: number; count: number }>();
@@ -1054,6 +2335,7 @@ export function LoansView({
                       settings={settings}
                       userEmail={userEmail}
                       userRole={userRole}
+                      existingTransactions={transactions}
                       onSubmit={async (details) => {
                         setLoanErr('');
                         await onRecordPayment(loan, details);
@@ -1110,19 +2392,27 @@ export function LoansView({
 
                 <div className="mt-3 pt-3 border-t border-[#EFE9DC] dark:border-[#27354A] space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-xs font-semibold text-[#192231] dark:text-[#EEF2F7]">
-                      Loan Transactions ({matchingTxs.length})
+                    <button
+                      type="button"
+                      onClick={() => toggleTxDropdown(loan.id)}
+                      aria-expanded={isTxOpen}
+                      className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#192231] dark:text-[#EEF2F7] hover:text-[#2F6647] dark:hover:text-[#57B67D] cursor-pointer"
+                    >
+                      <span>Loan Transactions ({matchingTxs.length})</span>
                       {matchingTxs.length > 0 && (
-                        <span className="ml-2 font-mono-num text-[#2F6647] dark:text-[#57B67D]">
+                        <span className="font-mono-num text-[#2F6647] dark:text-[#57B67D]">
                           · {formatINR(sched.totalPaid)}
                         </span>
                       )}
-                    </span>
+                      <span className="p-0.5 rounded bg-[#EFE9DC]/70 dark:bg-[#131C2B] text-[#535E70] dark:text-[#A6B3C6]">
+                        {isTxOpen ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                      </span>
+                    </button>
                     {matchingTxs.length > 0 && (
                       <button
                         type="button"
                         onClick={() => setExpandedTallyLoanId((curr) => (curr === loan.id ? '' : loan.id))}
-                        className="inline-flex items-center gap-1 text-xs font-semibold text-[#2F6647] dark:text-[#57B67D] hover:underline"
+                        className="inline-flex items-center gap-1 text-xs font-semibold text-[#2F6647] dark:text-[#57B67D] hover:underline cursor-pointer"
                       >
                         <span>{isTallyOpen ? 'Hide Tally Breakdown' : 'Tally Breakdown'}</span>
                         {isTallyOpen ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
@@ -1184,113 +2474,118 @@ export function LoansView({
                     </div>
                   )}
 
-                  {editingTx?.loanId === loan.id && (
-                    <LoanPaymentForm
-                      key={editingTx.tx.id}
-                      loan={loan}
-                      schedule={sched}
-                      settings={settings}
-                      userEmail={userEmail}
-                      userRole={userRole}
-                      compact
-                      initialTransaction={editingTx.tx}
-                      onSubmit={async (details) => {
-                        setLoanErr('');
-                        if (onUpdateLoanTransaction) {
-                          await onUpdateLoanTransaction(editingTx.tx, loan, details);
-                        }
-                        setEditingTx(null);
-                      }}
-                      onCancel={() => setEditingTx(null)}
-                    />
-                  )}
+                  {isTxOpen && (
+                    <div className="space-y-3">
+                      {editingTx?.loanId === loan.id && (
+                        <LoanPaymentForm
+                          key={editingTx.tx.id}
+                          loan={loan}
+                          schedule={sched}
+                          settings={settings}
+                          userEmail={userEmail}
+                          userRole={userRole}
+                          compact
+                          initialTransaction={editingTx.tx}
+                          existingTransactions={transactions}
+                          onSubmit={async (details) => {
+                            setLoanErr('');
+                            if (onUpdateLoanTransaction) {
+                              await onUpdateLoanTransaction(editingTx.tx, loan, details);
+                            }
+                            setEditingTx(null);
+                          }}
+                          onCancel={() => setEditingTx(null)}
+                        />
+                      )}
 
-                  {matchingTxs.length === 0 ? (
-                    <p className="text-xs text-[#535E70] dark:text-[#A6B3C6]">
-                      No transactions recorded for this loan yet.
-                    </p>
-                  ) : (
-                    <div className="overflow-x-auto rounded-lg border border-[#E4DDD0] dark:border-[#27354A]">
-                      <table className="w-full text-left text-xs">
-                        <thead className="bg-[#FAF8F3] dark:bg-[#1A2538] text-[11px] text-[#535E70] dark:text-[#A6B3C6]">
-                          <tr>
-                            <th className="px-2.5 py-1.5 font-semibold">Date Paid</th>
-                            <th className="px-2.5 py-1.5 font-semibold">Type</th>
-                            <th className="px-2.5 py-1.5 font-semibold">By Whom</th>
-                            <th className="px-2.5 py-1.5 font-semibold">From Whom</th>
-                            <th className="px-2.5 py-1.5 font-semibold">By Which</th>
-                            <th className="px-2.5 py-1.5 font-semibold">Notes</th>
-                            <th className="px-2.5 py-1.5 font-semibold text-right">Amount</th>
-                            <th className="px-2.5 py-1.5 font-semibold text-right">Actions</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-[#EFE9DC] dark:divide-[#27354A]">
-                          {sortedTxsDesc.map((tx) => {
-                            const meta = parsePaymentMetaNote(tx, settings);
-                            const isRowEditing = editingTx?.tx.id === tx.id;
-                            return (
-                              <tr
-                                key={tx.id}
-                                className={
-                                  isRowEditing
-                                    ? 'bg-[#E9F3ED]/60 dark:bg-[#142A21]/60'
-                                    : undefined
-                                }
-                              >
-                                <td className="px-2.5 py-1.5 font-mono-num whitespace-nowrap text-[#192231] dark:text-[#EEF2F7]">
-                                  {fmtDateHuman(tx.loanInstallmentDate || tx.date)}
-                                </td>
-                                <td className="px-2.5 py-1.5 text-[#192231] dark:text-[#EEF2F7]">{tx.category}</td>
-                                <td className="px-2.5 py-1.5 text-[#192231] dark:text-[#EEF2F7]">{meta.paidBy}</td>
-                                <td className="px-2.5 py-1.5 text-[#535E70] dark:text-[#A6B3C6]">{meta.fromWhom}</td>
-                                <td className="px-2.5 py-1.5 text-[#535E70] dark:text-[#A6B3C6]">{meta.via}</td>
-                                <td className="px-2.5 py-1.5 text-[#535E70] dark:text-[#A6B3C6] max-w-[180px] truncate" title={meta.cleanNotes || ''}>
-                                  {meta.cleanNotes || '—'}
-                                </td>
-                                <td className="px-2.5 py-1.5 font-mono-num font-semibold text-right text-[#2F6647] dark:text-[#57B67D] whitespace-nowrap">
-                                  {formatINR(tx.amount)}
-                                </td>
-                                <td className="px-2.5 py-1.5 text-right whitespace-nowrap">
-                                  <div className="inline-flex items-center justify-end gap-1">
-                                    {onUpdateLoanTransaction && (
-                                      <button
-                                        type="button"
-                                        onClick={() => {
-                                          setLoanErr('');
-                                          setRecordingLoanId('');
-                                          setEditingTx((curr) =>
-                                            curr?.tx.id === tx.id ? null : { loanId: loan.id, tx }
-                                          );
-                                        }}
-                                        aria-label={`Edit ${tx.category} payment on ${fmtDateHuman(tx.loanInstallmentDate || tx.date)}`}
-                                        title="Edit transaction"
-                                        className={`p-1 rounded-md transition-colors ${
-                                          isRowEditing
-                                            ? 'bg-[#2F6647] text-white'
-                                            : 'text-[#535E70] dark:text-[#A6B3C6] hover:text-[#192231] dark:hover:text-white hover:bg-[#FAF8F3] dark:hover:bg-[#1A2538]'
-                                        }`}
-                                      >
-                                        <Edit3 className="w-3.5 h-3.5" />
-                                      </button>
-                                    )}
-                                    {onDeleteLoanTransaction && (
-                                      <button
-                                        type="button"
-                                        onClick={() => setDeleteTxTarget({ loan, tx })}
-                                        aria-label={`Delete ${tx.category} payment on ${fmtDateHuman(tx.loanInstallmentDate || tx.date)}`}
-                                        title="Delete transaction"
-                                        className="p-1 rounded-md text-[#535E70] dark:text-[#A6B3C6] hover:text-[#B83B3B] dark:hover:text-[#EA7373] hover:bg-[#FCEAEA] dark:hover:bg-[#2B171B] transition-colors"
-                                      >
-                                        <Trash2 className="w-3.5 h-3.5" />
-                                      </button>
-                                    )}
-                                  </div>
-                                </td>
+                      {matchingTxs.length === 0 ? (
+                        <p className="text-xs text-[#535E70] dark:text-[#A6B3C6]">
+                          No transactions recorded for this loan yet.
+                        </p>
+                      ) : (
+                        <div className="overflow-x-auto rounded-lg border border-[#E4DDD0] dark:border-[#27354A]">
+                          <table className="w-full text-left text-xs">
+                            <thead className="bg-[#FAF8F3] dark:bg-[#1A2538] text-[11px] text-[#535E70] dark:text-[#A6B3C6]">
+                              <tr>
+                                <th className="px-2.5 py-1.5 font-semibold">Date Paid</th>
+                                <th className="px-2.5 py-1.5 font-semibold">Type</th>
+                                <th className="px-2.5 py-1.5 font-semibold">By Whom</th>
+                                <th className="px-2.5 py-1.5 font-semibold">From Whom</th>
+                                <th className="px-2.5 py-1.5 font-semibold">By Which</th>
+                                <th className="px-2.5 py-1.5 font-semibold">Notes</th>
+                                <th className="px-2.5 py-1.5 font-semibold text-right">Amount</th>
+                                <th className="px-2.5 py-1.5 font-semibold text-right">Actions</th>
                               </tr>
-                            );
-                          })}
-                        </tbody>
-                      </table>
+                            </thead>
+                            <tbody className="divide-y divide-[#EFE9DC] dark:divide-[#27354A]">
+                              {sortedTxsDesc.map((tx) => {
+                                const meta = parsePaymentMetaNote(tx, settings);
+                                const isRowEditing = editingTx?.tx.id === tx.id;
+                                return (
+                                  <tr
+                                    key={tx.id}
+                                    className={
+                                      isRowEditing
+                                        ? 'bg-[#E9F3ED]/60 dark:bg-[#142A21]/60'
+                                        : undefined
+                                    }
+                                  >
+                                    <td className="px-2.5 py-1.5 font-mono-num whitespace-nowrap text-[#192231] dark:text-[#EEF2F7]">
+                                      {fmtDateHuman(tx.loanInstallmentDate || tx.date)}
+                                    </td>
+                                    <td className="px-2.5 py-1.5 text-[#192231] dark:text-[#EEF2F7]">{tx.category}</td>
+                                    <td className="px-2.5 py-1.5 text-[#192231] dark:text-[#EEF2F7]">{meta.paidBy}</td>
+                                    <td className="px-2.5 py-1.5 text-[#535E70] dark:text-[#A6B3C6]">{meta.fromWhom}</td>
+                                    <td className="px-2.5 py-1.5 text-[#535E70] dark:text-[#A6B3C6]">{meta.via}</td>
+                                    <td className="px-2.5 py-1.5 text-[#535E70] dark:text-[#A6B3C6] max-w-[180px] truncate" title={meta.cleanNotes || ''}>
+                                      {meta.cleanNotes || '—'}
+                                    </td>
+                                    <td className="px-2.5 py-1.5 font-mono-num font-semibold text-right text-[#2F6647] dark:text-[#57B67D] whitespace-nowrap">
+                                      {formatINR(tx.amount)}
+                                    </td>
+                                    <td className="px-2.5 py-1.5 text-right whitespace-nowrap">
+                                      <div className="inline-flex items-center justify-end gap-1">
+                                        {onUpdateLoanTransaction && (
+                                          <button
+                                            type="button"
+                                            onClick={() => {
+                                              setLoanErr('');
+                                              setRecordingLoanId('');
+                                              setEditingTx((curr) =>
+                                                curr?.tx.id === tx.id ? null : { loanId: loan.id, tx }
+                                              );
+                                            }}
+                                            aria-label={`Edit ${tx.category} payment on ${fmtDateHuman(tx.loanInstallmentDate || tx.date)}`}
+                                            title="Edit transaction"
+                                            className={`p-1 rounded-md transition-colors ${
+                                              isRowEditing
+                                                ? 'bg-[#2F6647] text-white'
+                                                : 'text-[#535E70] dark:text-[#A6B3C6] hover:text-[#192231] dark:hover:text-white hover:bg-[#FAF8F3] dark:hover:bg-[#1A2538]'
+                                            }`}
+                                          >
+                                            <Edit3 className="w-3.5 h-3.5" />
+                                          </button>
+                                        )}
+                                        {onDeleteLoanTransaction && (
+                                          <button
+                                            type="button"
+                                            onClick={() => setDeleteTxTarget({ loan, tx })}
+                                            aria-label={`Delete ${tx.category} payment on ${fmtDateHuman(tx.loanInstallmentDate || tx.date)}`}
+                                            title="Delete transaction"
+                                            className="p-1 rounded-md text-[#535E70] dark:text-[#A6B3C6] hover:text-[#B83B3B] dark:hover:text-[#EA7373] hover:bg-[#FCEAEA] dark:hover:bg-[#2B171B] transition-colors"
+                                          >
+                                            <Trash2 className="w-3.5 h-3.5" />
+                                          </button>
+                                        )}
+                                      </div>
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
@@ -1361,6 +2656,26 @@ export function LoansView({
         }}
         onCancel={() => setDeleteTxTarget(null)}
       />
+
+      <ConfirmModal
+        open={Boolean(pendingDuplicateLoan)}
+        tone="warn"
+        title="Possible Duplicate Loan Account"
+        message={
+          pendingDuplicateLoan
+            ? `This loan matches an existing record:\n• ${pendingDuplicateLoan.matches.slice(0, 3).join('\n• ')}\n\nSave this duplicate loan account anyway?`
+            : ''
+        }
+        confirmLabel="Save Duplicate Anyway"
+        cancelLabel="Cancel & Review"
+        onCancel={() => setPendingDuplicateLoan(null)}
+        onConfirm={async () => {
+          if (!pendingDuplicateLoan) return;
+          const payload = pendingDuplicateLoan.payload;
+          setPendingDuplicateLoan(null);
+          await executeSaveLoan(payload);
+        }}
+      />
     </div>
   );
 }
@@ -1381,23 +2696,26 @@ export function CardsView({
   const [limit, setLimit] = useState('');
   const [cardErr, setCardErr] = useState('');
   const [saving, setSaving] = useState(false);
+  const [pendingDuplicateCard, setPendingDuplicateCard] = useState<{
+    card: CardConfig;
+    matches: string[];
+  } | null>(null);
   const { start, end } = fyRange(settings.fyStartYear);
   const thisMonth = monthKey(todayISO());
   const calcExpenses = transactions.filter((t) => isCalcTransaction(t) && t.type === 'Expense');
   const monthTx = calcExpenses.filter((t) => monthKey(t.date) === thisMonth);
   const fyTx = calcExpenses.filter((t) => t.date >= start && t.date <= end);
 
-  const handleAddCard = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const numLimit = Number(limit);
-    if (!name.trim() || !Number.isFinite(numLimit) || numLimit <= 0) return;
+  const cardDupMatches = useMemo(
+    () => findDuplicateCards(name, settings.cards).map((m) => m.summary),
+    [name, settings.cards]
+  );
+
+  const executeAddCard = async (card: CardConfig) => {
     setCardErr('');
     setSaving(true);
     try {
-      await onSaveCards([
-        ...settings.cards,
-        { id: uid(), name: name.trim(), creditLimit: numLimit, billingDay: 1, dueDay: 18 },
-      ]);
+      await onSaveCards([...settings.cards, card]);
       setName('');
       setLimit('');
     } catch (err) {
@@ -1405,6 +2723,24 @@ export function CardsView({
     } finally {
       setSaving(false);
     }
+  };
+
+  const handleAddCard = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const numLimit = Number(limit);
+    if (!name.trim() || !Number.isFinite(numLimit) || numLimit <= 0) return;
+    const card: CardConfig = {
+      id: uid(),
+      name: name.trim(),
+      creditLimit: numLimit,
+      billingDay: 1,
+      dueDay: 18,
+    };
+    if (cardDupMatches.length > 0) {
+      setPendingDuplicateCard({ card, matches: cardDupMatches });
+      return;
+    }
+    await executeAddCard(card);
   };
 
   return (
@@ -1487,7 +2823,33 @@ export function CardsView({
           </button>
         </form>
         {cardErr && <p className="mt-2.5 text-xs font-medium text-[#B83B3B] dark:text-[#EA7373]">{cardErr}</p>}
+        <DuplicateWarningBanner
+          matches={cardDupMatches}
+          title="Possible Duplicate Credit Card"
+          subtitle="A card with this name already exists:"
+          className="mt-3"
+        />
       </Panel>
+
+      <ConfirmModal
+        open={Boolean(pendingDuplicateCard)}
+        tone="warn"
+        title="Possible Duplicate Credit Card"
+        message={
+          pendingDuplicateCard
+            ? `A credit card matching "${pendingDuplicateCard.card.name}" already exists:\n• ${pendingDuplicateCard.matches.join('\n• ')}\n\nAdd this duplicate credit card anyway?`
+            : ''
+        }
+        confirmLabel="Add Duplicate Anyway"
+        cancelLabel="Cancel & Review"
+        onCancel={() => setPendingDuplicateCard(null)}
+        onConfirm={async () => {
+          if (!pendingDuplicateCard) return;
+          const card = pendingDuplicateCard.card;
+          setPendingDuplicateCard(null);
+          await executeAddCard(card);
+        }}
+      />
     </div>
   );
 }
@@ -1518,32 +2880,26 @@ export function RemindersView({
   const [deleteTarget, setDeleteTarget] = useState<Reminder | null>(null);
   const [remErr, setRemErr] = useState('');
   const [saving, setSaving] = useState(false);
+  const [pendingDuplicateRem, setPendingDuplicateRem] = useState<{
+    reminder: Reminder;
+    matches: string[];
+  } | null>(null);
+
+  const remDupMatches = useMemo(
+    () => findDuplicateReminders({ title, type, dueDate }, reminders).map((m) => m.summary),
+    [title, type, dueDate, reminders]
+  );
 
   const sorted = [...reminders].sort((a, b) => {
     if (a.completed !== b.completed) return a.completed ? 1 : -1;
     return reminderDaysUntil(a) - reminderDaysUntil(b);
   });
 
-  const handleAdd = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!title.trim()) return;
+  const executeAddReminder = async (reminder: Reminder) => {
     setRemErr('');
     setSaving(true);
     try {
-      await onSaveReminder({
-        id: uid(),
-        title: title.trim(),
-        type,
-        dueDate,
-        frequency,
-        priority,
-        remindDaysBefore: Math.max(0, Number(remindDaysBefore) || 0),
-        notes: notes.trim(),
-        completed: false,
-        status: 'active',
-        version: 1,
-        updatedAt: new Date().toISOString(),
-      });
+      await onSaveReminder(reminder);
       setTitle('');
       setNotes('');
       setRemindDaysBefore('');
@@ -1552,6 +2908,30 @@ export function RemindersView({
     } finally {
       setSaving(false);
     }
+  };
+
+  const handleAdd = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!title.trim()) return;
+    const reminder: Reminder = {
+      id: uid(),
+      title: title.trim(),
+      type,
+      dueDate,
+      frequency,
+      priority,
+      remindDaysBefore: Math.max(0, Number(remindDaysBefore) || 0),
+      notes: notes.trim(),
+      completed: false,
+      status: 'active',
+      version: 1,
+      updatedAt: new Date().toISOString(),
+    };
+    if (remDupMatches.length > 0) {
+      setPendingDuplicateRem({ reminder, matches: remDupMatches });
+      return;
+    }
+    await executeAddReminder(reminder);
   };
 
   return (
@@ -1576,18 +2956,22 @@ export function RemindersView({
               {sorted.map((r) => {
                 const days = reminderDaysUntil(r);
                 const nextDate = reminderDateFor(r);
+                const leadWindow = Math.max(0, Number(r.remindDaysBefore) || 0);
+                const inAlertWindow = !r.completed && days <= leadWindow;
                 const urgencyText = r.completed
                   ? 'Completed'
                   : days < 0
                     ? `Overdue by ${Math.abs(days)}d`
                     : days === 0
                       ? 'Due today'
-                      : `In ${days}d`;
+                      : inAlertWindow
+                        ? `Completing soon · In ${days}d`
+                        : `In ${days}d`;
                 const urgencyColor = r.completed
                   ? 'text-[#535E70] dark:text-[#A6B3C6]'
                   : days <= 0
                     ? 'text-[#B83B3B] dark:text-[#EA7373] font-semibold'
-                    : days <= 3
+                    : inAlertWindow || days <= 3
                       ? 'text-[#B87914] dark:text-[#E7A83B] font-semibold'
                       : 'text-[#2F6647] dark:text-[#57B67D]';
 
@@ -1703,6 +3087,11 @@ export function RemindersView({
               placeholder="Optional notes"
               className="w-full px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-xs"
             />
+            <DuplicateWarningBanner
+              matches={remDupMatches}
+              title="Possible Duplicate Reminder"
+              subtitle="A reminder with a matching title and due date/type already exists:"
+            />
             <button
               type="submit"
               disabled={saving}
@@ -1746,6 +3135,26 @@ export function RemindersView({
         }}
         onCancel={() => setDeleteTarget(null)}
       />
+
+      <ConfirmModal
+        open={Boolean(pendingDuplicateRem)}
+        tone="warn"
+        title="Possible Duplicate Reminder"
+        message={
+          pendingDuplicateRem
+            ? `This reminder matches an existing entry:\n• ${pendingDuplicateRem.matches.slice(0, 3).join('\n• ')}\n\nSave this duplicate reminder anyway?`
+            : ''
+        }
+        confirmLabel="Save Duplicate Anyway"
+        cancelLabel="Cancel & Review"
+        onCancel={() => setPendingDuplicateRem(null)}
+        onConfirm={async () => {
+          if (!pendingDuplicateRem) return;
+          const rem = pendingDuplicateRem.reminder;
+          setPendingDuplicateRem(null);
+          await executeAddReminder(rem);
+        }}
+      />
     </div>
   );
 }
@@ -1777,6 +3186,7 @@ export function InsuranceTransportView({
   const [policyNumber, setPolicyNumber] = useState('');
   const [premium, setPremium] = useState('');
   const [coverage, setCoverage] = useState('');
+  const [paidDate, setPaidDate] = useState('');
   const [startDate, setStartDate] = useState(todayISO());
   const [expiryDate, setExpiryDate] = useState(todayISO());
   const [remindDaysBefore, setRemindDaysBefore] = useState('');
@@ -1798,6 +3208,45 @@ export function InsuranceTransportView({
   const [selectedCalDate, setSelectedCalDate] = useState<string>('');
   const [deletePolicyTarget, setDeletePolicyTarget] = useState<InsurancePolicy | null>(null);
   const [deleteBookingTarget, setDeleteBookingTarget] = useState<TransportBooking | null>(null);
+  const [pendingDuplicatePolicy, setPendingDuplicatePolicy] = useState<{
+    entry: InsurancePolicy;
+    matches: string[];
+  } | null>(null);
+  const [pendingDuplicateBooking, setPendingDuplicateBooking] = useState<{
+    entry: TransportBooking;
+    matches: string[];
+  } | null>(null);
+
+  const policyDupMatches = useMemo(
+    () =>
+      findDuplicatePolicies(
+        {
+          policyNumber,
+          provider,
+          type: insType,
+          ownerName,
+          expiryDate,
+        },
+        policies,
+        editingPolicyId || undefined
+      ).map((m) => m.summary),
+    [policyNumber, provider, insType, ownerName, expiryDate, policies, editingPolicyId]
+  );
+
+  const bookingDupMatches = useMemo(
+    () =>
+      findDuplicateTransport(
+        {
+          mode: trMode,
+          route: trRoute,
+          travelDate: trDate,
+          fare: Number(trFare) || 0,
+        },
+        bookings,
+        editingBookingId || undefined
+      ).map((m) => m.summary),
+    [trMode, trRoute, trDate, trFare, bookings, editingBookingId]
+  );
 
   const resetPolicyForm = () => {
     setEditingPolicyId('');
@@ -1807,6 +3256,7 @@ export function InsuranceTransportView({
     setPolicyNumber('');
     setPremium('');
     setCoverage('');
+    setPaidDate('');
     setStartDate(todayISO());
     setExpiryDate(todayISO());
     setRemindDaysBefore('');
@@ -1822,6 +3272,43 @@ export function InsuranceTransportView({
     setTrDate(selectedCalDate || todayISO());
     setTrFare('');
     setTrNotes('');
+  };
+
+  const executeSavePolicy = async (entry: InsurancePolicy) => {
+    setInsTrErr('');
+    setSaving(true);
+    try {
+      if (editingPolicyId) {
+        await onSavePolicies(policies.map((p) => (p.id === editingPolicyId ? entry : p)));
+      } else {
+        await onSavePolicies([...policies, entry]);
+      }
+      resetPolicyForm();
+    } catch (err) {
+      setInsTrErr(err instanceof Error ? err.message : 'Failed to save insurance policy to Google Sheets.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const executeSaveBooking = async (entry: TransportBooking) => {
+    setInsTrErr('');
+    setSaving(true);
+    try {
+      if (editingBookingId) {
+        await onSaveBookings(bookings.map((b) => (b.id === editingBookingId ? entry : b)));
+      } else {
+        await onSaveBookings([...bookings, entry]);
+        if (alsoLogExpense && onLogTransportExpense && entry.fare > 0) {
+          await onLogTransportExpense(entry);
+        }
+      }
+      resetBookingForm();
+    } catch (err) {
+      setInsTrErr(err instanceof Error ? err.message : 'Failed to save booking to Google Sheets.');
+    } finally {
+      setSaving(false);
+    }
   };
 
   const isVehiclePolicy = insType === 'Car' || insType === 'Bike' || insType === 'Vehicle';
@@ -1853,6 +3340,7 @@ export function InsuranceTransportView({
                       </div>
                       <div className="text-xs text-[#535E70] dark:text-[#A6B3C6]">
                         {p.ownerName} · Policy {p.policyNumber || '—'} · Expires {fmtDateHuman(p.expiryDate)}
+                        {p.paidDate ? ` · Paid ${fmtDateHuman(p.paidDate)}` : ''}
                         {p.coverage ? ` · Cover ${p.coverage}` : ''}
                       </div>
                       {(p.vehicleNumber || p.vehicleModel) && (
@@ -1874,6 +3362,7 @@ export function InsuranceTransportView({
                           setPolicyNumber(p.policyNumber);
                           setPremium(String(p.premium || ''));
                           setCoverage(p.coverage || '');
+                          setPaidDate(p.paidDate || '');
                           setStartDate(p.startDate || todayISO());
                           setExpiryDate(p.expiryDate);
                           setRemindDaysBefore(String(p.remindDaysBefore ?? 15));
@@ -1907,8 +3396,6 @@ export function InsuranceTransportView({
               onSubmit={async (e) => {
                 e.preventDefault();
                 if (!provider.trim()) return;
-                setInsTrErr('');
-                setSaving(true);
                 const entry: InsurancePolicy = {
                   id: editingPolicyId || uid(),
                   type: insType,
@@ -1917,6 +3404,7 @@ export function InsuranceTransportView({
                   policyNumber: policyNumber.trim() || '—',
                   premium: Number(premium) || 0,
                   coverage: coverage.trim() || undefined,
+                  paidDate: paidDate || undefined,
                   startDate,
                   expiryDate,
                   remindDaysBefore: Number(remindDaysBefore) || 0,
@@ -1924,18 +3412,11 @@ export function InsuranceTransportView({
                   vehicleModel: isVehiclePolicy ? vehicleModel.trim() || undefined : undefined,
                   notes: insNotes.trim() || undefined,
                 };
-                try {
-                  if (editingPolicyId) {
-                    await onSavePolicies(policies.map((p) => (p.id === editingPolicyId ? entry : p)));
-                  } else {
-                    await onSavePolicies([...policies, entry]);
-                  }
-                  resetPolicyForm();
-                } catch (err) {
-                  setInsTrErr(err instanceof Error ? err.message : 'Failed to save insurance policy to Google Sheets.');
-                } finally {
-                  setSaving(false);
+                if (policyDupMatches.length > 0) {
+                  setPendingDuplicatePolicy({ entry, matches: policyDupMatches });
+                  return;
                 }
+                await executeSavePolicy(entry);
               }}
               className="space-y-3"
             >
@@ -1952,7 +3433,7 @@ export function InsuranceTransportView({
               <input required value={provider} onChange={(e) => setProvider(e.target.value)} placeholder="Provider (e.g. Star Health, HDFC Ergo)" className="w-full px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-xs" />
               <input value={policyNumber} onChange={(e) => setPolicyNumber(e.target.value)} placeholder="Policy number" className="w-full px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-xs" />
               <div className="grid grid-cols-2 gap-2">
-                <input type="number" value={premium} onChange={(e) => setPremium(e.target.value)} placeholder="Annual premium" className="px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num text-xs" />
+                <input type="number" value={premium} onChange={(e) => setPremium(e.target.value)} placeholder="Paid / Annual premium" className="px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num text-xs" />
                 <input value={coverage} onChange={(e) => setCoverage(e.target.value)} placeholder="Coverage (e.g. 10L)" className="px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-xs" />
               </div>
               {isVehiclePolicy && (
@@ -1961,7 +3442,11 @@ export function InsuranceTransportView({
                   <input value={vehicleModel} onChange={(e) => setVehicleModel(e.target.value)} placeholder="Vehicle model" className="px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-xs" />
                 </div>
               )}
-              <div className="grid grid-cols-2 gap-2 text-[11px]">
+              <div className="grid grid-cols-3 gap-2 text-[11px]">
+                <label>
+                  <span className="text-[#535E70] dark:text-[#A6B3C6] block mb-0.5">Paid Date</span>
+                  <input type="date" value={paidDate} onChange={(e) => setPaidDate(e.target.value)} className="w-full px-2.5 py-1.5 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num text-xs" />
+                </label>
                 <label>
                   <span className="text-[#535E70] dark:text-[#A6B3C6] block mb-0.5">Start Date</span>
                   <input type="date" value={startDate} onChange={(e) => setStartDate(e.target.value)} className="w-full px-2.5 py-1.5 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num text-xs" />
@@ -1973,6 +3458,11 @@ export function InsuranceTransportView({
               </div>
               <input type="number" min="0" value={remindDaysBefore} onChange={(e) => setRemindDaysBefore(e.target.value)} placeholder="Remind days before expiry" className="w-full px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] font-mono-num text-xs" />
               <textarea rows={2} value={insNotes} onChange={(e) => setInsNotes(e.target.value)} placeholder="Policy notes / NCB / agent info" className="w-full px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-xs" />
+              <DuplicateWarningBanner
+                matches={policyDupMatches}
+                title="Possible Duplicate Policy"
+                subtitle="A policy with this policy number or provider/holder already exists:"
+              />
               <div className="flex gap-2">
                 <button type="submit" disabled={saving} className="flex-1 py-2.5 rounded-lg bg-[#2F6647] text-white text-xs font-semibold hover:bg-[#255239] disabled:opacity-60">
                   {editingPolicyId ? 'Update Policy' : 'Save Policy'}
@@ -2020,6 +3510,26 @@ export function InsuranceTransportView({
             setDeletePolicyTarget(null);
           }}
           onCancel={() => setDeletePolicyTarget(null)}
+        />
+
+        <ConfirmModal
+          open={Boolean(pendingDuplicatePolicy)}
+          tone="warn"
+          title="Possible Duplicate Insurance Policy"
+          message={
+            pendingDuplicatePolicy
+              ? `This policy matches an existing entry:\n• ${pendingDuplicatePolicy.matches.slice(0, 3).join('\n• ')}\n\nSave this duplicate policy anyway?`
+              : ''
+          }
+          confirmLabel="Save Duplicate Anyway"
+          cancelLabel="Cancel & Review"
+          onCancel={() => setPendingDuplicatePolicy(null)}
+          onConfirm={async () => {
+            if (!pendingDuplicatePolicy) return;
+            const entry = pendingDuplicatePolicy.entry;
+            setPendingDuplicatePolicy(null);
+            await executeSavePolicy(entry);
+          }}
         />
       </div>
     );
@@ -2200,8 +3710,6 @@ export function InsuranceTransportView({
             onSubmit={async (e) => {
               e.preventDefault();
               if (!trRoute.trim()) return;
-              setInsTrErr('');
-              setSaving(true);
               const entry: TransportBooking = {
                 id: editingBookingId || uid(),
                 mode: trMode,
@@ -2211,21 +3719,11 @@ export function InsuranceTransportView({
                 notes: trNotes.trim() || undefined,
                 createdAt: new Date().toISOString(),
               };
-              try {
-                if (editingBookingId) {
-                  await onSaveBookings(bookings.map((b) => (b.id === editingBookingId ? entry : b)));
-                } else {
-                  await onSaveBookings([...bookings, entry]);
-                  if (alsoLogExpense && onLogTransportExpense && entry.fare > 0) {
-                    await onLogTransportExpense(entry);
-                  }
-                }
-                resetBookingForm();
-              } catch (err) {
-                setInsTrErr(err instanceof Error ? err.message : 'Failed to save booking to Google Sheets.');
-              } finally {
-                setSaving(false);
+              if (bookingDupMatches.length > 0) {
+                setPendingDuplicateBooking({ entry, matches: bookingDupMatches });
+                return;
               }
+              await executeSaveBooking(entry);
             }}
             className="space-y-3"
           >
@@ -2246,6 +3744,11 @@ export function InsuranceTransportView({
                 Also log as Weekend Transport expense
               </label>
             )}
+            <DuplicateWarningBanner
+              matches={bookingDupMatches}
+              title="Possible Duplicate Booking"
+              subtitle="A booking with the same mode, route, travel date, and fare already exists:"
+            />
             <div className="flex gap-2">
               <button type="submit" disabled={saving} className="flex-1 py-2.5 rounded-lg bg-[#2F6647] text-white text-xs font-semibold hover:bg-[#255239] disabled:opacity-60">
                 {editingBookingId ? 'Update Booking' : 'Save Booking'}
@@ -2291,6 +3794,26 @@ export function InsuranceTransportView({
           setDeleteBookingTarget(null);
         }}
         onCancel={() => setDeleteBookingTarget(null)}
+      />
+
+      <ConfirmModal
+        open={Boolean(pendingDuplicateBooking)}
+        tone="warn"
+        title="Possible Duplicate Booking"
+        message={
+          pendingDuplicateBooking
+            ? `This travel booking matches an existing entry:\n• ${pendingDuplicateBooking.matches.slice(0, 3).join('\n• ')}\n\nSave this duplicate booking anyway?`
+            : ''
+        }
+        confirmLabel="Save Duplicate Anyway"
+        cancelLabel="Cancel & Review"
+        onCancel={() => setPendingDuplicateBooking(null)}
+        onConfirm={async () => {
+          if (!pendingDuplicateBooking) return;
+          const entry = pendingDuplicateBooking.entry;
+          setPendingDuplicateBooking(null);
+          await executeSaveBooking(entry);
+        }}
       />
     </div>
   );

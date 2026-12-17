@@ -1,15 +1,16 @@
 import React, { useEffect, useState } from 'react';
 import { Check, Copy, ExternalLink, LogOut, RefreshCw, ShieldCheck } from 'lucide-react';
 import type { LedgerState, MFItem, PortfolioItem } from '../types/ledger';
-import { formatINR, todayISO, uid } from '../lib/ledgerMath';
+import { formatINR, normalizeExchange, todayISO, uid } from '../lib/ledgerMath';
 import { EmptyState, Panel, SectionHeading } from './ui';
-import { RegimeMacroTab } from './itos/RegimeMacroTab';
-import { PortfolioHealthTab } from './itos/PortfolioHealthTab';
-import { PlanningResearchTab } from './itos/PlanningResearchTab';
-import { OptionsHealthTab } from './itos/OptionsHealthTab';
-import { StrategiesExecutionTab } from './itos/StrategiesExecutionTab';
+import { RegimeMacroTab } from './market/RegimeMacroTab';
+import { PortfolioHealthTab } from './market/PortfolioHealthTab';
+import { PlanningResearchTab } from './market/PlanningResearchTab';
+import { OptionsHealthTab } from './market/OptionsHealthTab';
+import { StrategiesExecutionTab } from './market/StrategiesExecutionTab';
+import { apiFetch } from '../lib/apiClient';
 
-export { InvestmentsPanel as InvestmentsView } from './itos/InvestmentsPanel';
+export { InvestmentsPanel as InvestmentsView } from './market/InvestmentsPanel';
 
 interface ScreenerCandidate {
   symbol: string;
@@ -27,7 +28,30 @@ interface BrokerInfo {
   userName?: string;
   callbackUrl?: string;
   hostedCallbackUrl?: string;
+  hostedCallbackAccepted?: boolean;
+  usesLocalRedirect?: boolean;
   note: string;
+}
+
+interface BrokerConnectivityItem {
+  configured: boolean;
+  oauthReachable: boolean;
+  hostedCallbackAccepted?: boolean;
+  oauthNote: string;
+  hostedCallbackUrl: string;
+  activeCallbackUrl: string;
+  sessionValid: boolean;
+  holdingsOk: boolean;
+  secondaryOk: boolean;
+  secondaryLabel: string;
+  userName: string;
+  sessionNote: string;
+}
+
+interface BrokerConnectivityReport {
+  checkedAt: string;
+  zerodha: BrokerConnectivityItem;
+  upstox: BrokerConnectivityItem;
 }
 
 interface LiveHoldingRow {
@@ -74,7 +98,7 @@ interface UpstoxExpiryItem {
   lot_size: number | null;
 }
 
-type ItosSection = 'overview' | 'regime' | 'health' | 'planning' | 'options' | 'strategies';
+type MarketSection = 'overview' | 'health' | 'planning' | 'options' | 'strategies';
 
 export function MarketWorkspaceView({
   state,
@@ -85,7 +109,7 @@ export function MarketWorkspaceView({
   onSyncBrokerHoldings?: (holdings: PortfolioItem[]) => Promise<void> | void;
   onSyncBrokerMFHoldings?: (mfHoldings: MFItem[]) => Promise<void> | void;
 }) {
-  const [section, setSection] = useState<ItosSection>('overview');
+  const [section, setSection] = useState<MarketSection>('health');
   const [brokers, setBrokers] = useState<Record<string, BrokerInfo> | null>(null);
   const [brokersRefreshing, setBrokersRefreshing] = useState(false);
   const [connectingBroker, setConnectingBroker] = useState<'zerodha' | 'upstox' | null>(null);
@@ -95,6 +119,8 @@ export function MarketWorkspaceView({
   const [redirectUrlInput, setRedirectUrlInput] = useState('');
   const [showRedirectHelper, setShowRedirectHelper] = useState(false);
   const [completingRedirect, setCompletingRedirect] = useState(false);
+  const [connectivityChecking, setConnectivityChecking] = useState(false);
+  const [connectivityReport, setConnectivityReport] = useState<BrokerConnectivityReport | null>(null);
   const [liveHoldings, setLiveHoldings] = useState<LiveHoldingRow[]>([]);
   const [liveMfHoldings, setLiveMfHoldings] = useState<LiveMfHoldingRow[]>([]);
   const [upstoxQuotes, setUpstoxQuotes] = useState<UpstoxMarketQuote[]>([]);
@@ -113,17 +139,25 @@ export function MarketWorkspaceView({
   const loadBrokerStatus = async () => {
     setBrokersRefreshing(true);
     try {
-      const r = await fetch('/api/brokers');
+      const r = await apiFetch('/api/brokers');
       if (r.ok) {
         const data = (await r.json()) as Record<string, BrokerInfo>;
         setBrokers(data);
+        if (
+          (data.zerodha?.configured && !data.zerodha?.connected) ||
+          (data.upstox?.configured && !data.upstox?.connected)
+        ) {
+          setShowRedirectHelper(true);
+        } else {
+          setShowRedirectHelper(false);
+        }
         if (data.zerodha?.connected || data.upstox?.connected) {
           const [pr, mfr, uqr, uer] = await Promise.all([
-            fetch('/api/portfolio').catch(() => null),
-            data.zerodha?.connected ? fetch('/api/zerodha/mf-holdings').catch(() => null) : Promise.resolve(null),
-            data.upstox?.connected ? fetch('/api/upstox/analysis').catch(() => null) : Promise.resolve(null),
+            apiFetch('/api/portfolio').catch(() => null),
+            data.zerodha?.connected ? apiFetch('/api/zerodha/mf-holdings').catch(() => null) : Promise.resolve(null),
+            data.upstox?.connected ? apiFetch('/api/upstox/analysis').catch(() => null) : Promise.resolve(null),
             data.upstox?.connected
-              ? fetch('/api/upstox/options-expiries?max_expiry_days=31').catch(() => null)
+              ? apiFetch('/api/upstox/options-expiries?max_expiry_days=31').catch(() => null)
               : Promise.resolve(null),
           ]);
           if (pr?.ok) {
@@ -178,17 +212,39 @@ export function MarketWorkspaceView({
     }
   };
 
+  const handleCheckConnectivity = async () => {
+    setConnectivityChecking(true);
+    setBrokerMessage(null);
+    try {
+      const r = await apiFetch('/api/brokers/check');
+      const data = (await r.json().catch(() => null)) as BrokerConnectivityReport | null;
+      if (!r.ok || !data) {
+        throw new Error(`Connectivity check failed (${r.status})`);
+      }
+      setConnectivityReport(data);
+      await loadBrokerStatus();
+    } catch (err) {
+      setBrokerMessage({
+        text: err instanceof Error ? err.message : 'Unable to run broker connectivity check.',
+        tone: 'err',
+      });
+    } finally {
+      setConnectivityChecking(false);
+    }
+  };
+
   const handleConnectBroker = async (broker: 'zerodha' | 'upstox') => {
     setConnectingBroker(broker);
     setBrokerMessage(null);
     setManualBroker(broker);
     try {
-      const res = await fetch(`/api/${broker}/auth-url`);
+      const res = await apiFetch(`/api/${broker}/auth-url`);
       const data = (await res.json().catch(() => ({}))) as {
         url?: string;
         error?: string;
         usesLocalRedirect?: boolean;
         callbackUrl?: string;
+        hostedCallbackUrl?: string;
       };
       if (!res.ok || !data.url) {
         throw new Error(data.error || `Could not start ${broker} authorization.`);
@@ -205,7 +261,7 @@ export function MarketWorkspaceView({
         setShowRedirectHelper(true);
         if (data.usesLocalRedirect) {
           setBrokerMessage({
-            text: `After signing in to ${broker === 'upstox' ? 'Upstox' : 'Zerodha'} in the popup, copy its final address bar URL (${data.callbackUrl}) or code/token and paste it below to finish connecting.`,
+            text: `Your ${broker === 'upstox' ? 'Upstox' : 'Zerodha'} app currently redirects to ${data.callbackUrl}. After signing in inside the popup, copy the popup address bar URL (or code/token) and paste it below—or register the Hosted Callback URL for 1-click sign-in.`,
             tone: 'ok',
           });
         } else {
@@ -235,7 +291,7 @@ export function MarketWorkspaceView({
   const handleDisconnectBroker = async (broker: 'zerodha' | 'upstox') => {
     setBrokerMessage(null);
     try {
-      const res = await fetch(`/api/brokers/${broker}/disconnect`, { method: 'POST' });
+      const res = await apiFetch(`/api/brokers/${broker}/disconnect`, { method: 'POST' });
       if (!res.ok) throw new Error(`Disconnect failed (${res.status})`);
       setBrokerMessage({
         text: `Disconnected ${broker === 'zerodha' ? 'Zerodha Kite' : 'Upstox'} for this session.`,
@@ -255,8 +311,8 @@ export function MarketWorkspaceView({
     setBrokerMessage(null);
     try {
       const [res, mfRes] = await Promise.all([
-        fetch('/api/portfolio'),
-        brokers?.zerodha?.connected ? fetch('/api/zerodha/mf-holdings').catch(() => null) : Promise.resolve(null),
+        apiFetch('/api/portfolio'),
+        brokers?.zerodha?.connected ? apiFetch('/api/zerodha/mf-holdings').catch(() => null) : Promise.resolve(null),
       ]);
       const data = (await res.json()) as { holdings?: LiveHoldingRow[]; notes?: string[] };
       const rows = Array.isArray(data.holdings) ? data.holdings : [];
@@ -276,15 +332,18 @@ export function MarketWorkspaceView({
         });
         return;
       }
-      if (onSyncBrokerHoldings && rows.length > 0) {
-        const mapped: PortfolioItem[] = rows.map((h) => ({
+      const equityRows = rows.filter(
+        (h) => String(h.assetType || 'Stock').trim().toLowerCase() !== 'bond'
+      );
+      if (onSyncBrokerHoldings && equityRows.length > 0) {
+        const mapped: PortfolioItem[] = equityRows.map((h) => ({
           id: uid(),
-          symbol: h.symbol,
+          symbol: String(h.symbol || '').trim().toUpperCase(),
           name: h.name || h.symbol,
           assetType: h.assetType || 'Stock',
           quantity: h.quantity,
           avgCost: h.avgCost,
-          exchange: h.exchange || 'NSE',
+          exchange: normalizeExchange(h.exchange),
           livePrice: h.livePrice,
           marketValue: h.marketValue,
           pnl: h.pnl,
@@ -343,25 +402,37 @@ export function MarketWorkspaceView({
     }
   };
 
-  const handleCompleteRedirect = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!redirectUrlInput.trim()) return;
+  const submitRedirectUrl = async (rawInput: string) => {
+    const raw = rawInput.trim();
+    if (!raw) return;
+    const targetBroker: 'zerodha' | 'upstox' = raw.includes('request_token=')
+      ? 'zerodha'
+      : raw.includes('code=')
+        ? 'upstox'
+        : manualBroker;
+    if (targetBroker !== manualBroker) setManualBroker(targetBroker);
+
     setCompletingRedirect(true);
     setBrokerMessage(null);
     try {
-      const res = await fetch(`/api/brokers/${manualBroker}/complete-redirect`, {
+      const res = await apiFetch(`/api/brokers/${targetBroker}/complete-redirect`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ redirectedUrl: redirectUrlInput.trim() }),
+        body: JSON.stringify({ redirectedUrl: raw }),
       });
-      const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        broker?: 'zerodha' | 'upstox';
+        userName?: string;
+        error?: string;
+      };
       if (!res.ok || !data.ok) {
-        throw new Error(data.error || `Could not complete ${manualBroker} sign-in.`);
+        throw new Error(data.error || `Could not complete ${targetBroker} sign-in.`);
       }
+      const doneBroker = data.broker || targetBroker;
       setRedirectUrlInput('');
-      setShowRedirectHelper(false);
       setBrokerMessage({
-        text: `${manualBroker === 'zerodha' ? 'Zerodha Kite' : 'Upstox'} connected! Loading holdings...`,
+        text: `${doneBroker === 'zerodha' ? 'Zerodha Kite' : 'Upstox'} connected${data.userName ? ` as ${data.userName}` : ''}! Loading holdings...`,
         tone: 'ok',
       });
       await loadBrokerStatus();
@@ -375,14 +446,37 @@ export function MarketWorkspaceView({
     }
   };
 
+  const handleCompleteRedirect = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await submitRedirectUrl(redirectUrlInput);
+  };
+
+  const handlePasteAndConnect = async () => {
+    try {
+      const text = (await navigator.clipboard.readText()).trim();
+      if (!text) {
+        setBrokerMessage({
+          text: 'Clipboard is empty. Copy the 127.0.0.1:8787 address bar URL from the popup first.',
+          tone: 'err',
+        });
+        return;
+      }
+      setRedirectUrlInput(text);
+      await submitRedirectUrl(text);
+    } catch {
+      setBrokerMessage({
+        text: 'Clipboard access blocked by browser—press Ctrl+V (or Paste) inside the URL input box below to connect.',
+        tone: 'ok',
+      });
+    }
+  };
+
   useEffect(() => {
     const handleOAuthMessage = (event: MessageEvent) => {
       const origin = event.origin || '';
       if (
         origin !== window.location.origin &&
-        !origin.endsWith('.run.app') &&
-        !origin.startsWith('http://localhost') &&
-        !origin.startsWith('http://127.0.0.1')
+        !/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin)
       ) {
         return;
       }
@@ -407,7 +501,7 @@ export function MarketWorkspaceView({
   useEffect(() => {
     loadBrokerStatus();
 
-    fetch('/api/screener/evaluate', {
+    apiFetch('/api/screener/evaluate', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ stockData: state.stockData, limit: 50 }),
@@ -432,13 +526,12 @@ export function MarketWorkspaceView({
     return true;
   });
 
-  const tabs: Array<[ItosSection, string]> = [
-    ['overview', 'Screener & Brokers'],
-    ['regime', 'Regime & Macro'],
+  const tabs: Array<[MarketSection, string]> = [
     ['health', 'Portfolio & Health'],
-    ['planning', 'Planning & Research'],
     ['options', 'Options & Butterfly'],
     ['strategies', 'Strategies & Execution'],
+    ['overview', 'Screener & Brokers'],
+    ['planning', 'Planning & Research'],
   ];
 
   return (
@@ -449,7 +542,7 @@ export function MarketWorkspaceView({
             Research-Only Quantitative Portfolio, Options, Strategy & Three-AI Workspace
           </p>
           <h1 className="font-display text-3xl font-semibold text-[#192231] dark:text-[#EEF2F7] mt-1">
-            ITOS Market Workspace
+            Market Workspace
           </h1>
         </div>
         <div className="flex flex-wrap p-1 bg-[#F3EEE3] dark:bg-[#1A2538] rounded-lg gap-1">
@@ -547,17 +640,25 @@ export function MarketWorkspaceView({
               title="Broker Connections"
               subtitle="Sign in directly with Zerodha Kite or Upstox"
               action={
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={handleCheckConnectivity}
+                    disabled={connectivityChecking}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-[11px] font-semibold text-[#2F6647] dark:text-[#57B67D] whitespace-nowrap disabled:opacity-60"
+                  >
+                    <ShieldCheck className={`w-3 h-3 ${connectivityChecking ? 'animate-pulse' : ''}`} />
+                    {connectivityChecking ? 'Checking...' : 'Check Connectivity'}
+                  </button>
                   <button
                     type="button"
                     onClick={loadBrokerStatus}
                     disabled={brokersRefreshing}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-[11px] font-semibold text-[#192231] dark:text-[#EEF2F7] disabled:opacity-60"
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-[11px] font-semibold text-[#192231] dark:text-[#EEF2F7] whitespace-nowrap disabled:opacity-60"
                   >
                     <RefreshCw className={`w-3 h-3 ${brokersRefreshing ? 'animate-spin' : ''}`} />
                     Refresh
                   </button>
-                  <ShieldCheck className="w-4 h-4 text-[#2F6647] dark:text-[#57B67D]" />
                 </div>
               }
             />
@@ -571,6 +672,62 @@ export function MarketWorkspaceView({
                 }`}
               >
                 {brokerMessage.text}
+              </div>
+            )}
+
+            {connectivityReport && (
+              <div className="mb-3 p-3 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] space-y-2.5 text-[11px]">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-[#192231] dark:text-[#EEF2F7]">Connectivity Diagnostics</span>
+                  <button
+                    type="button"
+                    onClick={() => setConnectivityReport(null)}
+                    className="text-[10px] font-semibold text-[#535E70] dark:text-[#A6B3C6] hover:underline"
+                  >
+                    Dismiss
+                  </button>
+                </div>
+                {(['zerodha', 'upstox'] as const).map((k) => {
+                  const rep = connectivityReport[k];
+                  const title = k === 'zerodha' ? 'Zerodha Kite' : 'Upstox';
+                  return (
+                    <div key={k} className="pt-2 border-t border-[#EFE9DC] dark:border-[#243247] space-y-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold text-[#192231] dark:text-[#EEF2F7]">{title}</span>
+                        <span
+                          className={`font-semibold ${
+                            rep.sessionValid
+                              ? 'text-[#2F6647] dark:text-[#57B67D]'
+                              : rep.oauthReachable
+                                ? 'text-[#B87914] dark:text-[#E7A83B]'
+                                : 'text-[#B83B3B] dark:text-[#EA7373]'
+                          }`}
+                        >
+                          {rep.sessionValid
+                            ? 'Live Session OK'
+                            : rep.oauthReachable
+                              ? 'Gateway OK · Sign-in Needed'
+                              : 'Redirect / Config Issue'}
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-2 gap-x-2 gap-y-0.5 text-[10px] text-[#535E70] dark:text-[#A6B3C6]">
+                        <span>Secrets: {rep.configured ? 'Configured' : 'Missing'}</span>
+                        <span>OAuth Gateway: {rep.oauthReachable ? 'Reachable' : 'Blocked'}</span>
+                        <span>Session API: {rep.sessionValid ? 'Verified' : 'Expired / Signed Out'}</span>
+                        <span>
+                          Holdings / {rep.secondaryLabel}:{' '}
+                          {rep.holdingsOk && rep.secondaryOk
+                            ? 'OK'
+                            : rep.sessionValid
+                              ? 'Partial'
+                              : 'Requires Sign-in'}
+                        </span>
+                      </div>
+                      <p className="text-[10px] text-[#535E70] dark:text-[#A6B3C6] leading-relaxed">{rep.oauthNote}</p>
+                      <p className="text-[10px] text-[#535E70] dark:text-[#A6B3C6] leading-relaxed">{rep.sessionNote}</p>
+                    </div>
+                  );
+                })}
               </div>
             )}
 
@@ -589,12 +746,17 @@ export function MarketWorkspaceView({
                         </span>
                       </div>
                       <p className="text-[#535E70] dark:text-[#A6B3C6] leading-relaxed">{info.note}</p>
+                      {!info.connected && info.usesLocalRedirect && (
+                        <p className="text-[11px] text-[#B87914] dark:text-[#E7A83B] leading-relaxed">
+                          Currently using local callback ({info.callbackUrl}). Update {label} Redirect URI to the Hosted Callback URL below for 1-click sign-in, or paste the redirected URL after login.
+                        </p>
+                      )}
                       <div className="flex flex-wrap items-center gap-2 pt-0.5">
                         <button
                           type="button"
                           onClick={() => handleConnectBroker(key)}
                           disabled={!info.configured || connectingBroker === key}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#192231] dark:bg-[#2F6647] text-white font-semibold hover:opacity-90 disabled:opacity-50"
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#192231] dark:bg-[#2F6647] text-white font-semibold hover:opacity-90 whitespace-nowrap disabled:opacity-50"
                         >
                           <ExternalLink className="w-3 h-3" />
                           {connectingBroker === key
@@ -607,7 +769,7 @@ export function MarketWorkspaceView({
                           <button
                             type="button"
                             onClick={() => handleDisconnectBroker(key)}
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-[#535E70] dark:text-[#A6B3C6] hover:text-[#B83B3B] dark:hover:text-[#EA7373] font-semibold"
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-[#535E70] dark:text-[#A6B3C6] hover:text-[#B83B3B] dark:hover:text-[#EA7373] font-semibold whitespace-nowrap"
                           >
                             <LogOut className="w-3 h-3" />
                             Disconnect
@@ -693,7 +855,62 @@ export function MarketWorkspaceView({
                   </button>
                   {showRedirectHelper && (
                     <div className="mt-2.5 space-y-3">
+                      <form onSubmit={handleCompleteRedirect} className="p-2.5 rounded-lg bg-[#FAF8F3] dark:bg-[#1A2538] border border-[#E4DDD0] dark:border-[#27354A] space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold text-[11px] text-[#192231] dark:text-[#EEF2F7]">
+                            Finish Sign-In from Redirect URL
+                          </span>
+                          <button
+                            type="button"
+                            onClick={handlePasteAndConnect}
+                            disabled={completingRedirect}
+                            className="px-2 py-1 rounded-md bg-[#192231] dark:bg-[#2F6647] text-white text-[10px] font-semibold hover:opacity-90 whitespace-nowrap disabled:opacity-60"
+                          >
+                            Paste &amp; Connect
+                          </button>
+                        </div>
+                        <p className="text-[11px] text-[#535E70] dark:text-[#A6B3C6] leading-relaxed">
+                          If the popup lands on <span className="font-mono-num">127.0.0.1:8787</span> (&ldquo;refused to connect&rdquo;), copy that address bar URL and paste it below to connect immediately—or update your broker developer Redirect URL to the Hosted Callback URL below for 1-click auto-close.
+                        </p>
+                        <div className="flex gap-1.5">
+                          <select
+                            value={manualBroker}
+                            onChange={(e) => setManualBroker(e.target.value as 'zerodha' | 'upstox')}
+                            className="px-2 py-1.5 rounded-md border border-[#E4DDD0] dark:border-[#27354A] bg-white dark:bg-[#131C2B] text-[11px] font-semibold"
+                          >
+                            <option value="zerodha">Zerodha</option>
+                            <option value="upstox">Upstox</option>
+                          </select>
+                          <input
+                            type="text"
+                            required
+                            value={redirectUrlInput}
+                            onChange={(e) => setRedirectUrlInput(e.target.value)}
+                            onPaste={(e) => {
+                              const pasted = e.clipboardData.getData('text').trim();
+                              if (pasted && (pasted.includes('request_token=') || pasted.includes('code='))) {
+                                e.preventDefault();
+                                setRedirectUrlInput(pasted);
+                                void submitRedirectUrl(pasted);
+                              }
+                            }}
+                            placeholder="Paste 127.0.0.1:8787/api/...?request_token=... or code=..."
+                            className="flex-1 min-w-0 px-2.5 py-1.5 rounded-md border border-[#E4DDD0] dark:border-[#27354A] bg-white dark:bg-[#131C2B] font-mono-num text-[11px]"
+                          />
+                        </div>
+                        <button
+                          type="submit"
+                          disabled={completingRedirect}
+                          className="w-full py-1.5 rounded-md bg-[#2F6647] text-white text-[11px] font-semibold hover:bg-[#255239] disabled:opacity-60"
+                        >
+                          {completingRedirect ? 'Connecting...' : 'Complete Broker Connection'}
+                        </button>
+                      </form>
+
                       <div className="p-2.5 rounded-lg bg-[#FAF8F3] dark:bg-[#1A2538] border border-[#E4DDD0] dark:border-[#27354A] space-y-2 text-[11px]">
+                        <div className="text-[10px] font-semibold text-[#535E70] dark:text-[#A6B3C6]">
+                          Permanent 1-Click Fix: paste these into Kite / Upstox Developer Redirect URL
+                        </div>
                         {(['zerodha', 'upstox'] as const).map((k) => {
                           const cb = brokers[k]?.hostedCallbackUrl || brokers[k]?.callbackUrl;
                           const activeCb = brokers[k]?.callbackUrl;
@@ -723,37 +940,6 @@ export function MarketWorkspaceView({
                           );
                         })}
                       </div>
-
-                      <form onSubmit={handleCompleteRedirect} className="p-2.5 rounded-lg bg-[#FAF8F3] dark:bg-[#1A2538] border border-[#E4DDD0] dark:border-[#27354A] space-y-2">
-                        <p className="text-[11px] text-[#535E70] dark:text-[#A6B3C6] leading-relaxed">
-                          If your broker redirected the popup to <span className="font-mono-num">127.0.0.1:8787</span>, paste that full popup address bar URL (or just the <span className="font-mono-num">request_token</span> / <span className="font-mono-num">code</span>):
-                        </p>
-                        <div className="flex gap-1.5">
-                          <select
-                            value={manualBroker}
-                            onChange={(e) => setManualBroker(e.target.value as 'zerodha' | 'upstox')}
-                            className="px-2 py-1.5 rounded-md border border-[#E4DDD0] dark:border-[#27354A] bg-white dark:bg-[#131C2B] text-[11px] font-semibold"
-                          >
-                            <option value="zerodha">Zerodha</option>
-                            <option value="upstox">Upstox</option>
-                          </select>
-                          <input
-                            type="text"
-                            required
-                            value={redirectUrlInput}
-                            onChange={(e) => setRedirectUrlInput(e.target.value)}
-                            placeholder="http://127.0.0.1:8787/api/.../callback?request_token=..."
-                            className="flex-1 min-w-0 px-2.5 py-1.5 rounded-md border border-[#E4DDD0] dark:border-[#27354A] bg-white dark:bg-[#131C2B] font-mono-num text-[11px]"
-                          />
-                        </div>
-                        <button
-                          type="submit"
-                          disabled={completingRedirect}
-                          className="w-full py-1.5 rounded-md bg-[#2F6647] text-white text-[11px] font-semibold hover:bg-[#255239] disabled:opacity-60"
-                        >
-                          {completingRedirect ? 'Connecting...' : 'Complete Broker Connection'}
-                        </button>
-                      </form>
                     </div>
                   )}
                 </div>
@@ -761,14 +947,6 @@ export function MarketWorkspaceView({
             </div>
           </Panel>
         </div>
-      )}
-
-      {section === 'regime' && (
-        <RegimeMacroTab
-          stockData={state.stockData}
-          upstoxQuotes={upstoxQuotes}
-          upstoxConnected={Boolean(brokers?.upstox?.connected)}
-        />
       )}
 
       {section === 'health' && (
@@ -781,16 +959,33 @@ export function MarketWorkspaceView({
       {section === 'planning' && <PlanningResearchTab stockData={state.stockData} />}
 
       {section === 'options' && (
-        <OptionsHealthTab
-          upstoxConnected={Boolean(brokers?.upstox?.connected)}
-          upstoxExpiries={upstoxExpiries}
-          selectedExpiry={selectedExpiry}
-          setSelectedExpiry={setSelectedExpiry}
-          liveLotSize={liveLotSize}
-          setLiveLotSize={setLiveLotSize}
-          spot={spot}
-          setSpot={setSpot}
-        />
+        <div className="space-y-8">
+          <OptionsHealthTab
+            upstoxConnected={Boolean(brokers?.upstox?.connected)}
+            upstoxExpiries={upstoxExpiries}
+            selectedExpiry={selectedExpiry}
+            setSelectedExpiry={setSelectedExpiry}
+            liveLotSize={liveLotSize}
+            setLiveLotSize={setLiveLotSize}
+            spot={spot}
+            setSpot={setSpot}
+          />
+          <div className="pt-6 border-t border-[#E4DDD0] dark:border-[#27354A] space-y-4">
+            <div>
+              <h2 className="font-display text-2xl font-semibold text-[#192231] dark:text-[#EEF2F7]">
+                Regime &amp; Macro Context
+              </h2>
+              <p className="text-xs text-[#535E70] dark:text-[#A6B3C6] mt-0.5">
+                Nifty 50 spot, India VIX, sector breadth, AI macro readout &amp; central bank watchpoints
+              </p>
+            </div>
+            <RegimeMacroTab
+              stockData={state.stockData}
+              upstoxQuotes={upstoxQuotes}
+              upstoxConnected={Boolean(brokers?.upstox?.connected)}
+            />
+          </div>
+        </div>
       )}
 
       {section === 'strategies' && <StrategiesExecutionTab stockData={state.stockData} />}

@@ -17,7 +17,7 @@ export type TabKey =
   | 'planner'
   | 'import'
   | 'investments'
-  | 'itos'
+  | 'market'
   | 'more'
   | 'notifications'
   | 'ownerExpenses'
@@ -25,7 +25,9 @@ export type TabKey =
   | 'familyMembers'
   | 'insurance'
   | 'transport'
-  | 'deletedRecords';
+  | 'deletedRecords'
+  | 'autoTracker'
+  | 'settings';
 
 export type TransactionType = 'Income' | 'Expense' | 'Investment' | 'Loan Payment' | 'Transfer';
 export type RecordVisibility = 'Household' | 'Only me';
@@ -60,7 +62,24 @@ export interface Transaction extends VersionFields {
   loanInstallmentDate?: string;
   mfId?: string;
   mfInstallmentDate?: string;
+  chitId?: string;
+  chitInstallmentDate?: string;
+  bondId?: string;
+  bondPayoutDate?: string;
+  renewalPeriodLabel?: string;
+  renewalPeriodDays?: number;
+  renewalEndDate?: string;
+  renewalRemindDaysBefore?: number;
+  reminderId?: string;
+  includeInBudget?: boolean;
   _extra?: Record<string, string>;
+}
+
+export interface TransactionBudgetOption {
+  includeInBudget: boolean;
+  category: string;
+  monthlyLimit: number;
+  paidBy: string;
 }
 
 export interface LoanPaymentDetails {
@@ -85,6 +104,95 @@ export interface MFSipPaymentDetails {
   notes?: string;
 }
 
+export interface BulkMFPaymentEntry {
+  mf: MFItem;
+  details: MFSipPaymentDetails;
+}
+
+export interface ChitPaymentDetails {
+  amount: number;
+  dividend?: number;
+  date: string; // YYYY-MM-DD
+  category: 'Chit Fund' | 'Chit Fund Payout';
+  paymentMethod: string;
+  paidBy: string;
+  fromWhom: string;
+  notes?: string;
+}
+
+export interface ChitFundItem {
+  id: string;
+  name: string;
+  organizer: string;
+  chitValue: number;
+  monthlyAmount: number;
+  tenureMonths: number;
+  dueDay: number;
+  startMonth: string;
+  startDate: string; // YYYY-MM-DD
+  remindDaysBefore: number;
+  paidBy?: string;
+  paymentMethod?: string;
+  visibility?: RecordVisibility;
+  chitStatus?: 'Active' | 'Prized' | 'Paused' | 'Closed';
+  prizedMonth?: string;
+  prizedAmount?: number;
+  prizedDate?: string;
+  includeInBudget?: boolean;
+  notes: string;
+  updatedAt: string;
+  _extra?: Record<string, string>;
+}
+
+export type BondPayoutFrequency = 'Monthly' | 'Quarterly' | 'Half-Yearly' | 'Yearly' | 'At Maturity';
+
+export type BondCategoryType =
+  | 'Government / G-Sec'
+  | 'Corporate Bond'
+  | 'Tax-Free Bond'
+  | 'Sovereign Gold Bond'
+  | 'NCD / Debenture'
+  | 'RBI Savings Bond'
+  | 'Other';
+
+export interface BondPaymentDetails {
+  amount: number;
+  tds?: number;
+  date: string; // YYYY-MM-DD
+  category: 'Bond Interest' | 'Bond Redemption' | 'Bond Purchase';
+  paymentMethod: string;
+  paidBy: string;
+  fromWhom: string;
+  notes?: string;
+}
+
+export interface BondItem {
+  id: string;
+  name: string;
+  issuer: string;
+  isin?: string;
+  bondType: BondCategoryType;
+  units: number;
+  faceValuePerUnit: number;
+  purchasePricePerUnit: number;
+  couponRate: number; // % per annum on Face Value
+  payoutFrequency: BondPayoutFrequency;
+  tdsRatePct?: number;
+  purchaseDate: string; // YYYY-MM-DD
+  maturityDate: string; // YYYY-MM-DD
+  dueDay: number;
+  remindDaysBefore: number;
+  paidBy?: string;
+  paymentMethod?: string;
+  visibility?: RecordVisibility;
+  bondStatus?: 'Active' | 'Matured' | 'Sold';
+  soldAmount?: number;
+  soldDate?: string;
+  notes: string;
+  updatedAt: string;
+  _extra?: Record<string, string>;
+}
+
 export type LoanMode = 'EMI' | 'Renewable - interest only';
 
 export interface Loan extends VersionFields {
@@ -106,6 +214,8 @@ export interface Loan extends VersionFields {
   foreclosureDate?: string;
   foreclosureAmount?: number;
   loanOrder?: number;
+  includeInBudget?: boolean;
+  budgetScope?: string;
   _extra?: Record<string, string>;
 }
 
@@ -161,10 +271,21 @@ export interface HatchingRecord extends VersionFields {
 }
 
 export interface BankAccountInfo {
+  id?: string;
   bankName: string;
   accountNumber: string;
   ifsc: string;
   accountType: string;
+}
+
+export interface AutoExpenseAccess {
+  gmailEnabled: boolean;
+  messagesEnabled: boolean;
+}
+
+export interface AutoExpenseConfig {
+  userAccess: Record<string, AutoExpenseAccess>;
+  autoScanGmailOnOpen?: boolean;
 }
 
 export interface FamilyMemberProfile {
@@ -177,6 +298,7 @@ export interface FamilyMemberProfile {
   mobile2?: string;
   bankAccounts: BankAccountInfo[];
   allowedModules?: TabKey[];
+  autoExpenseAccess?: AutoExpenseAccess;
 }
 
 export interface CardConfig {
@@ -185,21 +307,60 @@ export interface CardConfig {
   creditLimit: number;
   billingDay: number;
   dueDay: number;
+  ownerEmail?: string;
+  ownerName?: string;
+  bankName?: string;
+  last4?: string;
+  network?: string;
 }
 
 export interface InsurancePolicy {
   id: string;
   type: 'Person' | 'Car' | 'Bike' | 'Health' | 'Life' | 'Vehicle' | 'Property' | 'Other';
   ownerName: string;
+  ownerEmail?: string;
   provider: string;
   policyNumber: string;
   premium: number;
   coverage?: string;
+  paidDate?: string;
   startDate?: string;
   expiryDate: string;
   remindDaysBefore?: number;
   vehicleNumber?: string;
   vehicleModel?: string;
+  notes?: string;
+}
+
+export interface VehicleServiceRecord {
+  id: string;
+  date: string;
+  serviceType: string;
+  odometerKm?: number;
+  amount?: number;
+  serviceCenter?: string;
+  notes?: string;
+}
+
+export interface VehicleInfo {
+  id: string;
+  vehicleType: 'Car' | 'Bike' | 'Scooter' | 'EV' | 'Tractor' | 'Commercial' | 'Other';
+  name: string;
+  registrationNumber: string;
+  fuelType?: string;
+  purchaseYear?: string;
+  insuranceProvider?: string;
+  insurancePaidDate?: string;
+  insurancePaidAmount?: number;
+  insuranceExpiry?: string;
+  pucExpiry?: string;
+  fastagProvider?: string;
+  fastagExpiry?: string;
+  fastagBalance?: number;
+  serviceDueDate?: string;
+  serviceHistory?: VehicleServiceRecord[];
+  ownerEmail?: string;
+  ownerName?: string;
   notes?: string;
 }
 
@@ -261,16 +422,21 @@ export interface LedgerSettings {
   };
   familyMembers: FamilyMemberProfile[];
   insurancePolicies: InsurancePolicy[];
+  vehicles?: VehicleInfo[];
   transportBookings: TransportBooking[];
   groceryLists?: Record<string, GroceryItem[]>;
   weeklyDietPlan: WeeklyPlanDay[];
   weeklyWorkPlan: WeeklyPlanDay[];
   dailyTasks: DailyTask[];
   familyBudgets?: BudgetMap;
+  memberBudgets?: Record<string, BudgetMap>;
+  customCategories?: Partial<Record<TransactionType, string[]>>;
+  autoExpenseConfig?: AutoExpenseConfig;
+  workspaceRevision?: number;
   extraKeys?: Record<string, string>;
 }
 
-export type BudgetScope = 'home' | 'family';
+export type BudgetScope = 'home' | 'family' | 'member';
 export type BudgetMap = Record<string, number>;
 
 export interface PortfolioItem {
@@ -321,6 +487,7 @@ export interface MFItem {
   paymentMethod?: string;
   visibility?: RecordVisibility;
   mfStatus?: 'Active' | 'Paused' | 'Closed';
+  includeInBudget?: boolean;
   _extra?: Record<string, string>;
 }
 
@@ -344,6 +511,8 @@ export interface ETFItem {
   remindDaysBefore: number;
   monthlyAmount?: number;
   contributions?: string;
+  includeInBudget?: boolean;
+  paidBy?: string;
   _formulas?: Record<string, string>;
   _extra?: Record<string, string>;
 }
@@ -417,6 +586,8 @@ export interface PendingApproval {
 
 export interface AnimalEntry {
   sourceTransactionId: string;
+  sourceAnimalKey?: string;
+  groupSize?: number;
   animalType: 'Cow' | 'Goat' | 'Hen';
   batchName: string;
   animalId: string;
@@ -474,6 +645,8 @@ export interface LedgerState {
   portfolio: PortfolioItem[];
   mfPortfolio: MFItem[];
   etfPortfolio: ETFItem[];
+  chitFunds: ChitFundItem[];
+  bonds: BondItem[];
   marketData?: MarketDataRow[];
   stockData: StockDataRow[];
   deletedRecords: DeletedRecord[];

@@ -1,4 +1,5 @@
 import type {
+  BudgetMap,
   LedgerSettings,
   LedgerState,
   Loan,
@@ -16,6 +17,7 @@ export const INCOME_CATEGORIES = [
   'Cow Milk Sale',
   'Farm Income',
   'Dividend / Interest',
+  'Bond Interest',
   'Freelance / Bonus',
   'Other Income',
 ];
@@ -31,6 +33,7 @@ export const EXPENSE_CATEGORIES = [
   'Vegetables',
   'Food',
   'Farm Expense',
+  'Animal Expense',
   'Cosmetic',
   'Medical',
   'Subscriptions',
@@ -51,6 +54,11 @@ export const EXPENSE_CATEGORIES = [
 export const INVESTMENT_TYPES = [
   'Mutual Fund',
   'Mutual Fund SIP',
+  'Chit Fund',
+  'Chit Fund Payout',
+  'Bonds',
+  'Bond Purchase',
+  'Bond Redemption',
   'Stocks / Share Market',
   'Fixed Deposit',
   'Provident Fund (PF)',
@@ -98,6 +106,7 @@ export const DEFAULT_FAMILY_MODULES: TabKey[] = [
   'animals',
   'hatching',
   'more',
+  'settings',
 ];
 
 export const FAMILY_MODULE_OPTIONS: Array<{ key: TabKey; label: string; group: 'Standard' | 'Extended' }> = [
@@ -107,17 +116,15 @@ export const FAMILY_MODULE_OPTIONS: Array<{ key: TabKey; label: string; group: '
   { key: 'groceryList', label: 'Grocery List', group: 'Standard' },
   { key: 'loans', label: 'Household Loans', group: 'Standard' },
   { key: 'transport', label: 'Transportation', group: 'Standard' },
-  { key: 'farm', label: 'Farm Entry & Milk', group: 'Standard' },
-  { key: 'animals', label: 'Animal Register', group: 'Standard' },
-  { key: 'hatching', label: 'Hatching Tracker', group: 'Standard' },
+  { key: 'farm', label: 'Farm Register (Operations, Animals & Hatching)', group: 'Standard' },
   { key: 'more', label: 'More & Sync', group: 'Standard' },
+  { key: 'settings', label: 'Settings & Cloud Sync', group: 'Standard' },
   { key: 'budgets', label: 'Budgets (View/Edit)', group: 'Extended' },
   { key: 'reminders', label: 'Reminders', group: 'Extended' },
-  { key: 'cards', label: 'Credit Cards', group: 'Extended' },
-  { key: 'insurance', label: 'Insurance Policies', group: 'Extended' },
   { key: 'dailyWork', label: 'Daily Work', group: 'Extended' },
-  { key: 'planner', label: 'Weekly Planner', group: 'Extended' },
+  { key: 'planner', label: 'Weekly Diet & Workout', group: 'Extended' },
   { key: 'transactions', label: 'Full Transaction Log', group: 'Extended' },
+  { key: 'autoTracker', label: 'Messages & Gmail Auto-Tracker', group: 'Extended' },
 ];
 
 export const STRICT_OWNER_TABS: Set<TabKey> = new Set([
@@ -127,7 +134,7 @@ export const STRICT_OWNER_TABS: Set<TabKey> = new Set([
   'notifications',
   'import',
   'investments',
-  'itos',
+  'market',
 ]);
 
 export function normalizeAccessEmails(emails: Array<string | undefined | null>): string[] {
@@ -162,6 +169,40 @@ export function ownerDisplayName(settings?: Partial<LedgerSettings> | null): str
   return email || 'Primary Account';
 }
 
+export function getUserAutoExpenseAccess(
+  email: string,
+  role: UserRole,
+  settings: LedgerSettings
+): { gmailEnabled: boolean; messagesEnabled: boolean; tabEnabled: boolean } {
+  const clean = email.trim().toLowerCase();
+  const ownerLower = (settings.ownerEmail || '').trim().toLowerCase();
+  const explicitMap = settings.autoExpenseConfig?.userAccess || {};
+  const mapEntry = (clean && explicitMap[clean]) || (role === 'owner' && ownerLower ? explicitMap[ownerLower] : undefined);
+
+  if (role === 'owner') {
+    const gmailEnabled = mapEntry ? Boolean(mapEntry.gmailEnabled) : true;
+    const messagesEnabled = mapEntry ? Boolean(mapEntry.messagesEnabled) : true;
+    return {
+      gmailEnabled,
+      messagesEnabled,
+      tabEnabled: true,
+    };
+  }
+
+  const member = (settings.familyMembers || []).find(
+    (m) => m.email.trim().toLowerCase() === clean
+  );
+  const access = mapEntry || member?.autoExpenseAccess;
+  const gmailEnabled = Boolean(access?.gmailEnabled);
+  const messagesEnabled = Boolean(access?.messagesEnabled);
+  const hasTabPermission = Boolean(member?.allowedModules?.includes('autoTracker'));
+  return {
+    gmailEnabled,
+    messagesEnabled,
+    tabEnabled: gmailEnabled || messagesEnabled || hasTabPermission,
+  };
+}
+
 export function getEffectiveAllowedModules(
   email: string,
   role: UserRole,
@@ -181,6 +222,10 @@ export function getEffectiveAllowedModules(
     if (!STRICT_OWNER_TABS.has(mod)) {
       set.add(mod);
     }
+  }
+  const autoAccess = getUserAutoExpenseAccess(email, role, settings);
+  if (autoAccess.gmailEnabled || autoAccess.messagesEnabled) {
+    set.add('autoTracker');
   }
   return set;
 }
@@ -207,6 +252,32 @@ export function filterStateForUser(
     : [];
 
   const canSeeBudgets = canSeeTab('budgets');
+  const canSeeInsurance = canSeeTab('insurance');
+  const canSeeTransport = canSeeTab('transport');
+  const scopedAutoAccess = state.settings.autoExpenseConfig?.userAccess?.[emailLower];
+
+  const scopedSettings: LedgerSettings = {
+    ...state.settings,
+    accessEmails: emailLower ? [emailLower] : [],
+    ownerProfile: {
+      ...state.settings.ownerProfile,
+      mobile: '',
+      bankAccounts: [],
+    },
+    insurancePolicies: canSeeInsurance
+      ? (state.settings.insurancePolicies || []).filter((p) => (p as { visibility?: string }).visibility !== 'Only me')
+      : (state.settings.insurancePolicies || []).filter((p) => Boolean(emailLower && p.ownerEmail?.trim().toLowerCase() === emailLower)),
+    vehicles: (state.settings.vehicles || []).filter(
+      (v) => !v.ownerEmail || (Boolean(emailLower) && v.ownerEmail.trim().toLowerCase() === emailLower)
+    ),
+    transportBookings: canSeeTransport ? state.settings.transportBookings || [] : [],
+    familyBudgets: canSeeBudgets ? state.settings.familyBudgets : {},
+    memberBudgets: canSeeBudgets ? state.settings.memberBudgets : {},
+    autoExpenseConfig: {
+      autoScanGmailOnOpen: state.settings.autoExpenseConfig?.autoScanGmailOnOpen ?? false,
+      userAccess: emailLower && scopedAutoAccess ? { [emailLower]: scopedAutoAccess } : {},
+    },
+  };
 
   return {
     ...state,
@@ -214,10 +285,12 @@ export function filterStateForUser(
     loans: visibleLoans,
     reminders: canSeeTab('reminders') ? state.reminders : [],
     budgets: canSeeBudgets ? state.budgets : {},
-    settings: canSeeBudgets ? state.settings : { ...state.settings, familyBudgets: {} },
+    settings: scopedSettings,
     portfolio: [],
     mfPortfolio: [],
     etfPortfolio: [],
+    chitFunds: [],
+    bonds: [],
     stockData: [],
     deletedRecords: [],
     pendingApprovals: [],
@@ -342,6 +415,10 @@ export function mergeLedgerStates(
       remote.settings.insurancePolicies,
       local.settings.insurancePolicies
     ),
+    vehicles: mergeSettingsListById(
+      remote.settings.vehicles || [],
+      local.settings.vehicles || []
+    ),
     transportBookings: mergeSettingsListById(
       remote.settings.transportBookings,
       local.settings.transportBookings
@@ -351,6 +428,57 @@ export function mergeLedgerStates(
     familyBudgets: {
       ...(remote.settings.familyBudgets || {}),
       ...(hasUnsyncedLocal ? local.settings.familyBudgets || {} : {}),
+    },
+    memberBudgets: (() => {
+      const merged: Record<string, BudgetMap> = {};
+      for (const [m, bMap] of Object.entries(remote.settings.memberBudgets || {})) {
+        if (bMap && typeof bMap === 'object') merged[m] = { ...bMap };
+      }
+      if (hasUnsyncedLocal) {
+        for (const [m, bMap] of Object.entries(local.settings.memberBudgets || {})) {
+          if (bMap && typeof bMap === 'object') {
+            merged[m] = { ...(merged[m] || {}), ...bMap };
+          }
+        }
+      }
+      return merged;
+    })(),
+    customCategories: (() => {
+      const types: Array<'Income' | 'Expense' | 'Investment' | 'Loan Payment' | 'Transfer'> = [
+        'Income',
+        'Expense',
+        'Investment',
+        'Loan Payment',
+        'Transfer',
+      ];
+      const merged: NonNullable<LedgerSettings['customCategories']> = {};
+      for (const tp of types) {
+        const seen = new Set<string>();
+        const list: string[] = [];
+        const add = (val: string) => {
+          const clean = String(val || '').trim();
+          if (!clean) return;
+          const lower = clean.toLowerCase();
+          if (seen.has(lower)) return;
+          seen.add(lower);
+          list.push(clean);
+        };
+        (remote.settings.customCategories?.[tp] || []).forEach(add);
+        if (hasUnsyncedLocal) {
+          (local.settings.customCategories?.[tp] || []).forEach(add);
+        }
+        if (list.length > 0) merged[tp] = list;
+      }
+      return merged;
+    })(),
+    autoExpenseConfig: {
+      autoScanGmailOnOpen: hasUnsyncedLocal
+        ? (local.settings.autoExpenseConfig?.autoScanGmailOnOpen ?? remote.settings.autoExpenseConfig?.autoScanGmailOnOpen ?? false)
+        : (remote.settings.autoExpenseConfig?.autoScanGmailOnOpen ?? false),
+      userAccess: {
+        ...(remote.settings.autoExpenseConfig?.userAccess || {}),
+        ...(hasUnsyncedLocal ? local.settings.autoExpenseConfig?.userAccess || {} : {}),
+      },
     },
     extraKeys: {
       ...(remote.settings.extraKeys || {}),
@@ -387,6 +515,8 @@ export function mergeLedgerStates(
     portfolio: mergeById(remote.portfolio, local.portfolio, deletedTargetIds, hasUnsyncedLocal),
     mfPortfolio: mergeById(remote.mfPortfolio, local.mfPortfolio, deletedTargetIds, hasUnsyncedLocal),
     etfPortfolio: mergeById(remote.etfPortfolio, local.etfPortfolio, deletedTargetIds, hasUnsyncedLocal),
+    chitFunds: mergeById(remote.chitFunds || [], local.chitFunds || [], deletedTargetIds, hasUnsyncedLocal),
+    bonds: mergeById(remote.bonds || [], local.bonds || [], deletedTargetIds, hasUnsyncedLocal),
     marketData: Array.from(marketBySymbol.values()),
     stockData: Array.from(stockBySymbol.values()),
     deletedRecords: mergedDeleted,
@@ -410,9 +540,13 @@ export const DEFAULT_SETTINGS: LedgerSettings = {
   },
   familyMembers: [],
   insurancePolicies: [],
+  vehicles: [],
   transportBookings: [],
   groceryLists: {},
   familyBudgets: {},
+  memberBudgets: {},
+  customCategories: {},
+  autoExpenseConfig: { userAccess: {}, autoScanGmailOnOpen: false },
   weeklyDietPlan: [],
   weeklyWorkPlan: [],
   dailyTasks: [],
@@ -438,6 +572,8 @@ export const INITIAL_LEDGER_STATE: LedgerState = {
   portfolio: [],
   mfPortfolio: [],
   etfPortfolio: [],
+  chitFunds: [],
+  bonds: [],
   marketData: [],
   stockData: [],
   deletedRecords: [],

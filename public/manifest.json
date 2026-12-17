@@ -1,7 +1,7 @@
 {
   "name": "Ledger — Household Finance & Farm",
   "short_name": "Ledger",
-  "description": "Private household finance, farm management, loan tracker, and ITOS market workspace.",
+  "description": "Private household finance, farm management, loan tracker, and market workspace.",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#FAF8F3",

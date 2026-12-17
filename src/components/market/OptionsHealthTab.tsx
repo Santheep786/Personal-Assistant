@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { Bot, RefreshCw } from 'lucide-react';
 import { formatINR } from '../../lib/ledgerMath';
 import { EmptyState, MetricTile, Panel, ProgressTrack, SectionHeading } from '../ui';
+import { apiFetch } from '../../lib/apiClient';
 
 interface UpstoxExpiryItem {
   expiry: string;
@@ -135,7 +136,7 @@ export function OptionsHealthTab({
       if (maxLossInr.trim() && Number(maxLossInr) > 0) qs.set('maximum_loss', String(Number(maxLossInr)));
       if (minOi.trim() && Number(minOi) >= 0) qs.set('minimum_open_interest', String(Number(minOi)));
       if (selectedExpiry) qs.set('expiry_date', selectedExpiry);
-      const r = await fetch(`/api/upstox/options-health?${qs.toString()}`);
+      const r = await apiFetch(`/api/upstox/options-health?${qs.toString()}`);
       const json = (await r.json()) as OptionsHealthPayload & { error?: string };
       if (!r.ok) throw new Error(json.error || `Failed (${r.status})`);
       setHealthData(json);
@@ -178,7 +179,7 @@ export function OptionsHealthTab({
             expiry: selectedExpiry || 'unspecified',
           };
       const callAi = async (system: string, prompt: string) => {
-        const res = await fetch('/api/ai', {
+        const res = await apiFetch('/api/ai', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ system, prompt }),

@@ -50,7 +50,10 @@ const WORKSPACE_SCOPES = [
   'https://www.googleapis.com/auth/spreadsheets',
   'https://www.googleapis.com/auth/drive.file',
   'https://www.googleapis.com/auth/userinfo.email',
+  'https://www.googleapis.com/auth/gmail.readonly',
 ] as const;
+
+export const GMAIL_READONLY_SCOPE = 'https://www.googleapis.com/auth/gmail.readonly';
 
 interface GisTokenResponse {
   access_token?: string;
@@ -105,6 +108,7 @@ export interface AuthSession {
 // Strict in-memory token cache — never persisted to localStorage or sessionStorage
 let cachedAccessToken: string | null = null;
 let cachedUserEmail: string | null = null;
+let cachedGrantedScopeStr = '';
 let tokenExpiresAt = 0;
 let needsConsentRetry = false;
 let gisTokenClient: GisTokenClient | null = null;
@@ -326,6 +330,7 @@ async function verifyGrantedSheetsScope(
   responseScope?: string
 ): Promise<boolean> {
   if (responseScope && responseScope.trim()) {
+    cachedGrantedScopeStr = responseScope.trim();
     return responseScope.includes('https://www.googleapis.com/auth/spreadsheets');
   }
   const controller = new AbortController();
@@ -338,10 +343,36 @@ async function verifyGrantedSheetsScope(
     if (!res.ok) return true;
     const info = (await res.json()) as { scope?: string };
     const granted = String(info.scope || '');
+    if (granted) cachedGrantedScopeStr = granted;
     if (!granted) return true;
     return granted.includes('https://www.googleapis.com/auth/spreadsheets');
   } catch {
     return true;
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+export async function hasGrantedGmailScope(accessToken?: string | null): Promise<boolean> {
+  const token = accessToken ?? cachedAccessToken;
+  if (!token) return false;
+  if (cachedGrantedScopeStr) {
+    return cachedGrantedScopeStr.includes(GMAIL_READONLY_SCOPE);
+  }
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 4000);
+  try {
+    const res = await fetch(
+      `https://oauth2.googleapis.com/tokeninfo?access_token=${encodeURIComponent(token)}`,
+      { signal: controller.signal }
+    );
+    if (!res.ok) return false;
+    const info = (await res.json()) as { scope?: string };
+    const granted = String(info.scope || '');
+    if (granted) cachedGrantedScopeStr = granted;
+    return granted.includes(GMAIL_READONLY_SCOPE);
+  } catch {
+    return false;
   } finally {
     window.clearTimeout(timer);
   }
@@ -544,6 +575,7 @@ export function getWorkspaceAccessToken(): string | null {
 
 export function clearWorkspaceAccessToken(requireConsent = false): void {
   cachedAccessToken = null;
+  cachedGrantedScopeStr = '';
   tokenExpiresAt = 0;
   if (requireConsent) {
     needsConsentRetry = true;
@@ -554,6 +586,7 @@ export async function signOutGoogleWorkspace(): Promise<void> {
   const tokenToRevoke = cachedAccessToken;
   cachedAccessToken = null;
   cachedUserEmail = null;
+  cachedGrantedScopeStr = '';
   tokenExpiresAt = 0;
   needsConsentRetry = false;
 

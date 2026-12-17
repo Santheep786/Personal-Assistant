@@ -3,6 +3,7 @@ import { Bot, Check, Play, Plus, ShieldCheck, Sparkles, Trash2 } from 'lucide-re
 import type { StockDataRow } from '../../types/ledger';
 import { formatINR, uid } from '../../lib/ledgerMath';
 import { ConfirmModal, EmptyState, Panel, SectionHeading } from '../ui';
+import { apiFetch } from '../../lib/apiClient';
 
 interface StrategyItem {
   name: string;
@@ -108,7 +109,7 @@ export function StrategiesExecutionTab({
   const [dailyNote, setDailyNote] = useState('');
   const [confirmQueue, setConfirmQueue] = useState<TradeConfirmItem[]>(() => {
     try {
-      const raw = localStorage.getItem('itos.tradeConfirmQueue.v1');
+      const raw = localStorage.getItem('market.tradeConfirmQueue.v1');
       return raw ? JSON.parse(raw) : [];
     } catch {
       return [];
@@ -129,7 +130,7 @@ export function StrategiesExecutionTab({
   const [btError, setBtError] = useState('');
 
   // 5. Three-AI Bot with Cache & Top-5 Batch
-  const [debateSymbol, setDebateSymbol] = useState(() => localStorage.getItem('ledger.itos.lastSymbol') || stockData[0]?.symbol || '');
+  const [debateSymbol, setDebateSymbol] = useState(() => localStorage.getItem('ledger.market.lastSymbol') || stockData[0]?.symbol || '');
   const [debateLoading, setDebateLoading] = useState(false);
   const [debateError, setDebateError] = useState('');
   const [debateResult, setDebateResult] = useState<CachedDebate | null>(null);
@@ -138,12 +139,12 @@ export function StrategiesExecutionTab({
 
   const persistQueue = (next: TradeConfirmItem[]) => {
     setConfirmQueue(next);
-    localStorage.setItem('itos.tradeConfirmQueue.v1', JSON.stringify(next));
+    localStorage.setItem('market.tradeConfirmQueue.v1', JSON.stringify(next));
   };
 
   const loadStrategies = async () => {
     try {
-      const r = await fetch('/api/strategies');
+      const r = await apiFetch('/api/strategies');
       if (r.ok) {
         const d = (await r.json()) as { strategies?: StrategyItem[] };
         const list = Array.isArray(d.strategies) ? d.strategies : [];
@@ -159,7 +160,7 @@ export function StrategiesExecutionTab({
 
   const loadConditions = async () => {
     try {
-      const r = await fetch('/api/conditions');
+      const r = await apiFetch('/api/conditions');
       if (r.ok) {
         const d = (await r.json()) as { conditions?: ConditionDef[] };
         setConditions(Array.isArray(d.conditions) ? d.conditions : []);
@@ -199,14 +200,14 @@ export function StrategiesExecutionTab({
   const runThreeAIDebate = async (symInput: string, forceFresh = false) => {
     const sym = symInput.trim().toUpperCase();
     if (!sym) return;
-    localStorage.setItem('ledger.itos.lastSymbol', sym);
+    localStorage.setItem('ledger.market.lastSymbol', sym);
     const stockRow = stockData.find((r) => r.symbol.toUpperCase() === sym) || null;
     const research = JSON.stringify({ symbol: sym, stock_data_row: stockRow });
     const sig = `${sym}:${stockRow?.updatedAt || 'none'}:${stockRow?.price || 0}`;
 
     if (!forceFresh) {
       try {
-        const cacheRaw = localStorage.getItem('itos.debateCache.v1');
+        const cacheRaw = localStorage.getItem('market.debateCache.v1');
         const cache: CachedDebate[] = cacheRaw ? JSON.parse(cacheRaw) : [];
         const hit = cache.find((c) => c.signature === sig);
         if (hit) {
@@ -222,7 +223,7 @@ export function StrategiesExecutionTab({
     setDebateError('');
     try {
       const callRole = async (system: string, prompt: string) => {
-        const res = await fetch('/api/ai', {
+        const res = await apiFetch('/api/ai', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ system, prompt }),
@@ -251,10 +252,10 @@ export function StrategiesExecutionTab({
       setDebateResult(fresh);
 
       try {
-        const cacheRaw = localStorage.getItem('itos.debateCache.v1');
+        const cacheRaw = localStorage.getItem('market.debateCache.v1');
         const prev: CachedDebate[] = cacheRaw ? JSON.parse(cacheRaw) : [];
         const nextCache = [fresh, ...prev.filter((c) => c.signature !== sig)].slice(0, 10);
-        localStorage.setItem('itos.debateCache.v1', JSON.stringify(nextCache));
+        localStorage.setItem('market.debateCache.v1', JSON.stringify(nextCache));
       } catch {
         // ignore storage quota
       }
@@ -342,7 +343,7 @@ export function StrategiesExecutionTab({
               <button
                 type="button"
                 onClick={async () => {
-                  const res = await fetch('/api/strategies/draft', {
+                  const res = await apiFetch('/api/strategies/draft', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ strategy_name: sName || 'Draft Strategy', request: draftPrompt || 'Stage 2 pullback' }),
@@ -402,7 +403,7 @@ export function StrategiesExecutionTab({
               <button
                 type="button"
                 onClick={async () => {
-                  const res = await fetch('/api/strategies/validate', {
+                  const res = await apiFetch('/api/strategies/validate', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ strategy: buildStrategyPayload() }),
@@ -417,7 +418,7 @@ export function StrategiesExecutionTab({
               <button
                 type="button"
                 onClick={async () => {
-                  const res = await fetch('/api/strategies/version', {
+                  const res = await apiFetch('/api/strategies/version', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ strategy: buildStrategyPayload() }),
@@ -437,7 +438,7 @@ export function StrategiesExecutionTab({
               <button
                 type="button"
                 onClick={async () => {
-                  const res = await fetch('/api/swing/live-screen', {
+                  const res = await apiFetch('/api/swing/live-screen', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ strategy_name: sName, strategy_version: 1, stockData }),
@@ -530,7 +531,7 @@ export function StrategiesExecutionTab({
                 onClick={async () => {
                   try {
                     const parsed = JSON.parse(cJson);
-                    const res = await fetch('/api/conditions/validate', {
+                    const res = await apiFetch('/api/conditions/validate', {
                       method: 'POST',
                       headers: { 'Content-Type': 'application/json' },
                       body: JSON.stringify({ condition: parsed }),
@@ -550,7 +551,7 @@ export function StrategiesExecutionTab({
                 onClick={async () => {
                   try {
                     const parsed = JSON.parse(cJson);
-                    const res = await fetch('/api/conditions', {
+                    const res = await apiFetch('/api/conditions', {
                       method: 'POST',
                       headers: { 'Content-Type': 'application/json' },
                       body: JSON.stringify({ name: cName, description: cDesc, condition: parsed }),
@@ -582,7 +583,7 @@ export function StrategiesExecutionTab({
                       setCMsg('Enter at least 2 real closing prices to evaluate.');
                       return;
                     }
-                    const res = await fetch('/api/conditions/evaluate', {
+                    const res = await apiFetch('/api/conditions/evaluate', {
                       method: 'POST',
                       headers: { 'Content-Type': 'application/json' },
                       body: JSON.stringify({ condition: parsed, series: { closes } }),
@@ -624,7 +625,7 @@ export function StrategiesExecutionTab({
                   for (const row of stockData) {
                     stocks[row.symbol] = { price: row.price, rsi: row.rsi, score: row.rs };
                   }
-                  const res = await fetch('/api/swing/daily', {
+                  const res = await apiFetch('/api/swing/daily', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({
@@ -824,7 +825,7 @@ export function StrategiesExecutionTab({
                     return;
                   }
                   try {
-                    const res = await fetch('/api/swing/backtest', {
+                    const res = await apiFetch('/api/swing/backtest', {
                       method: 'POST',
                       headers: { 'Content-Type': 'application/json' },
                       body: JSON.stringify({
@@ -922,7 +923,7 @@ export function StrategiesExecutionTab({
                 setBatchLoading(true);
                 const top5 = [...stockData].sort((a, b) => (b.rs || 0) - (a.rs || 0)).slice(0, 5);
                 try {
-                  const res = await fetch('/api/ai', {
+                  const res = await apiFetch('/api/ai', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({
@@ -986,7 +987,7 @@ export function StrategiesExecutionTab({
         destructive
         onConfirm={async () => {
           if (deleteStrategyTarget) {
-            await fetch(
+            await apiFetch(
               `/api/strategies/${encodeURIComponent(deleteStrategyTarget.slug)}?version=${deleteStrategyTarget.version}`,
               { method: 'DELETE' }
             );
@@ -1009,7 +1010,7 @@ export function StrategiesExecutionTab({
         destructive
         onConfirm={async () => {
           if (deleteConditionTarget) {
-            await fetch(`/api/conditions/${encodeURIComponent(deleteConditionTarget.name)}`, {
+            await apiFetch(`/api/conditions/${encodeURIComponent(deleteConditionTarget.name)}`, {
               method: 'DELETE',
             });
             await loadConditions();

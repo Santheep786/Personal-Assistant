@@ -3,6 +3,7 @@ import { Calculator, Compass, Layers, ShieldCheck, Sparkles } from 'lucide-react
 import type { StockDataRow } from '../../types/ledger';
 import { formatINR, formatINRShort } from '../../lib/ledgerMath';
 import { Panel, SectionHeading } from '../ui';
+import { apiFetch } from '../../lib/apiClient';
 
 const REFERENCE_ETFS = [
   { symbol: 'NIFTYBEES', name: 'Nippon India ETF Nifty 50 BeES', category: 'Large Cap Core', er: '0.04%', liquidity: 'High', role: 'Core market beta' },
@@ -132,7 +133,7 @@ export function PlanningResearchTab({ stockData }: { stockData: StockDataRow[] }
             onClick={async () => {
               setAllocLoading(true);
               try {
-                const res = await fetch('/api/ai', {
+                const res = await apiFetch('/api/ai', {
                   method: 'POST',
                   headers: { 'Content-Type': 'application/json' },
                   body: JSON.stringify({
@@ -315,7 +316,7 @@ export function PlanningResearchTab({ stockData }: { stockData: StockDataRow[] }
                 setSmcLoading(true);
                 const snap = stockData.find((s) => s.symbol.toUpperCase() === smcSymbol.trim().toUpperCase()) || null;
                 try {
-                  const res = await fetch('/api/ai', {
+                  const res = await apiFetch('/api/ai', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({

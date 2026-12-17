@@ -1,8 +1,9 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { ArrowDown, ArrowUp, Check, ShoppingBasket, Trash2 } from 'lucide-react';
 import type { DailyTask, GroceryItem, LedgerSettings, UserRole } from '../types/ledger';
 import { calcGroceryLineTotal, formatINR, isDailyTaskDoneOn, todayISO, uid } from '../lib/ledgerMath';
-import { ConfirmModal, EmptyState, MetricTile, Panel, SectionHeading } from './ui';
+import { ConfirmModal, DuplicateWarningBanner, EmptyState, MetricTile, Panel, SectionHeading } from './ui';
+import { findDuplicateDailyTask, findDuplicateGrocery } from '../lib/duplicateCheck';
 
 const GROCERY_CATEGORIES: GroceryItem['category'][] = ['Grocery', 'Cosmetic', 'Healthy'];
 const WORK_DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
@@ -29,10 +30,19 @@ export function GroceryListView({
   const [activeCategory, setActiveCategory] = useState<'All' | GroceryItem['category']>('All');
   const [deleteItemTarget, setDeleteItemTarget] = useState<GroceryItem | null>(null);
   const [errorMsg, setErrorMsg] = useState('');
+  const [pendingDuplicateItem, setPendingDuplicateItem] = useState<{
+    entry: GroceryItem;
+    matches: string[];
+  } | null>(null);
 
   const lists = settings.groceryLists && typeof settings.groceryLists === 'object' ? settings.groceryLists : {};
   const items: GroceryItem[] = Array.isArray(lists[month]) ? lists[month] : [];
   const visibleItems = activeCategory === 'All' ? items : items.filter((i) => (i.category || 'Grocery') === activeCategory);
+
+  const groceryDupMatches = useMemo(
+    () => findDuplicateGrocery(itemName, items).map((m) => m.summary),
+    [itemName, items]
+  );
 
   const monthlyTotal = items.reduce(
     (sum, item) => sum + calcGroceryLineTotal(item.price, item.quantity),
@@ -48,29 +58,35 @@ export function GroceryListView({
     });
   };
 
-  const addItem = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!itemName.trim()) return;
+  const executeAddItem = async (entry: GroceryItem) => {
     setErrorMsg('');
     try {
-      await updateItems([
-        ...items,
-        {
-          id: uid(),
-          name: itemName.trim(),
-          category,
-          price: price.trim(),
-          quantity: quantity.trim(),
-          bought: false,
-          addedBy: userEmail || 'Household',
-        },
-      ]);
+      await updateItems([...items, entry]);
       setItemName('');
       setPrice('');
       setQuantity('');
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to save grocery item to Google Sheets.');
     }
+  };
+
+  const addItem = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!itemName.trim()) return;
+    const entry: GroceryItem = {
+      id: uid(),
+      name: itemName.trim(),
+      category,
+      price: price.trim(),
+      quantity: quantity.trim(),
+      bought: false,
+      addedBy: userEmail || 'Household',
+    };
+    if (groceryDupMatches.length > 0) {
+      setPendingDuplicateItem({ entry, matches: groceryDupMatches });
+      return;
+    }
+    await executeAddItem(entry);
   };
 
   return (
@@ -141,6 +157,12 @@ export function GroceryListView({
           </div>
         </form>
         {errorMsg && <p className="text-xs font-medium text-[#B83B3B] dark:text-[#EA7373] mt-3">{errorMsg}</p>}
+        <DuplicateWarningBanner
+          matches={groceryDupMatches}
+          title="Possible Duplicate Grocery Item"
+          subtitle={`"${itemName.trim()}" is already listed for ${month}:`}
+          className="mt-3"
+        />
       </Panel>
 
       <Panel>
@@ -254,6 +276,26 @@ export function GroceryListView({
         }}
         onCancel={() => setDeleteItemTarget(null)}
       />
+
+      <ConfirmModal
+        open={Boolean(pendingDuplicateItem)}
+        tone="warn"
+        title="Possible Duplicate Grocery Item"
+        message={
+          pendingDuplicateItem
+            ? `This product is already in ${month}'s list:\n• ${pendingDuplicateItem.matches.slice(0, 3).join('\n• ')}\n\nAdd it again anyway?`
+            : ''
+        }
+        confirmLabel="Add Duplicate Anyway"
+        cancelLabel="Cancel & Review"
+        onCancel={() => setPendingDuplicateItem(null)}
+        onConfirm={async () => {
+          if (!pendingDuplicateItem) return;
+          const entry = pendingDuplicateItem.entry;
+          setPendingDuplicateItem(null);
+          await executeAddItem(entry);
+        }}
+      />
     </div>
   );
 }
@@ -277,12 +319,20 @@ export function DailyWorkView({
   const [editingId, setEditingId] = useState('');
   const [err, setErr] = useState('');
   const [deleteTaskTarget, setDeleteTaskTarget] = useState<DailyTask | null>(null);
+  const [pendingDuplicateTask, setPendingDuplicateTask] = useState<{
+    matches: string[];
+  } | null>(null);
 
   const today = todayISO();
   const todayDayName = WORK_DAYS[new Date(`${today}T00:00:00`).getDay()];
   const ordered = [...tasks].sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
   const openTasks = ordered.filter((t) => !isDailyTaskDoneOn(t, today));
   const doneTasks = ordered.filter((t) => isDailyTaskDoneOn(t, today));
+
+  const taskDupMatches = useMemo(
+    () => findDuplicateDailyTask(title, ordered, editingId || undefined).map((m) => m.summary),
+    [title, ordered, editingId]
+  );
 
   const resetForm = () => {
     setTitle('');
@@ -294,16 +344,7 @@ export function DailyWorkView({
     setErr('');
   };
 
-  const handleSave = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!title.trim()) {
-      setErr('Enter a title for this work item.');
-      return;
-    }
-    if (days.length === 0) {
-      setErr('Select at least one day of the week.');
-      return;
-    }
+  const executeSaveTask = async () => {
     setErr('');
     try {
       if (editingId) {
@@ -334,6 +375,23 @@ export function DailyWorkView({
     } catch (error) {
       setErr(error instanceof Error ? error.message : 'Failed to save work item to Google Sheets.');
     }
+  };
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!title.trim()) {
+      setErr('Enter a title for this work item.');
+      return;
+    }
+    if (days.length === 0) {
+      setErr('Select at least one day of the week.');
+      return;
+    }
+    if (taskDupMatches.length > 0) {
+      setPendingDuplicateTask({ matches: taskDupMatches });
+      return;
+    }
+    await executeSaveTask();
   };
 
   const toggleDay = (d: string) => {
@@ -547,6 +605,11 @@ export function DailyWorkView({
               className="w-full px-3 py-2 rounded-lg border border-[#E4DDD0] bg-[#FAF8F3] dark:bg-[#1A2538] dark:border-[#27354A] text-xs"
             />
             {err && <p className="text-xs text-[#B83B3B] dark:text-[#EA7373]">{err}</p>}
+            <DuplicateWarningBanner
+              matches={taskDupMatches}
+              title="Possible Duplicate Daily Task"
+              subtitle="A daily work task with this title already exists:"
+            />
             <div className="flex gap-2">
               <button type="submit" className="flex-1 py-2.5 rounded-lg bg-[#2F6647] text-white text-xs font-semibold hover:bg-[#255239]">
                 {editingId ? 'Save Changes' : 'Add to Daily Assist'}
@@ -593,6 +656,24 @@ export function DailyWorkView({
           setDeleteTaskTarget(null);
         }}
         onCancel={() => setDeleteTaskTarget(null)}
+      />
+
+      <ConfirmModal
+        open={Boolean(pendingDuplicateTask)}
+        tone="warn"
+        title="Possible Duplicate Daily Task"
+        message={
+          pendingDuplicateTask
+            ? `A daily work task with this title already exists:\n• ${pendingDuplicateTask.matches.slice(0, 3).join('\n• ')}\n\nSave this duplicate work item anyway?`
+            : ''
+        }
+        confirmLabel="Save Duplicate Anyway"
+        cancelLabel="Cancel & Review"
+        onCancel={() => setPendingDuplicateTask(null)}
+        onConfirm={async () => {
+          setPendingDuplicateTask(null);
+          await executeSaveTask();
+        }}
       />
     </div>
   );

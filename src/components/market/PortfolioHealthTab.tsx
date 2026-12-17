@@ -1,8 +1,9 @@
 import React, { useEffect, useState } from 'react';
 import { Activity, Bot, Plus, RefreshCw, ShieldAlert, Trash2 } from 'lucide-react';
 import type { LedgerState } from '../../types/ledger';
-import { etfValuation, formatINR, formatINRShort, mfValuation, stockValuation } from '../../lib/ledgerMath';
+import { bondValuation, chitValuation, dedupePortfolioHoldings, etfValuation, formatINR, formatINRShort, mfValuation, stockValuation } from '../../lib/ledgerMath';
 import { ConfirmModal, EmptyState, MetricTile, Panel, SectionHeading } from '../ui';
+import { apiFetch } from '../../lib/apiClient';
 
 interface QuantHolding {
   id: string;
@@ -56,7 +57,7 @@ export function PortfolioHealthTab({
   const [deleteHoldingTarget, setDeleteHoldingTarget] = useState<QuantHolding | null>(null);
   const [healthRows, setHealthRows] = useState<StockHealthRow[]>([]);
   const [swingMultiplier, setSwingMultiplier] = useState<number>(() => {
-    const saved = Number(localStorage.getItem('itos.swingVolMultiplier'));
+    const saved = Number(localStorage.getItem('market.swingVolMultiplier'));
     return Number.isFinite(saved) && saved >= 1.3 && saved <= 1.6 ? saved : 1.45;
   });
   const [healthSubTab, setHealthSubTab] = useState<'trend' | 'drawdown'>('trend');
@@ -67,7 +68,7 @@ export function PortfolioHealthTab({
 
   const loadQuantPortfolio = async () => {
     try {
-      const r = await fetch('/api/quant-portfolio');
+      const r = await apiFetch('/api/quant-portfolio');
       if (r.ok) {
         const d = (await r.json()) as { holdings?: QuantHolding[] };
         setQuantHoldings(Array.isArray(d.holdings) ? d.holdings : []);
@@ -94,7 +95,7 @@ export function PortfolioHealthTab({
           average_cost: h.average_cost,
           current_price: h.current_price,
         })),
-        ...state.portfolio.map((p) => ({
+        ...dedupePortfolioHoldings(state.portfolio).map((p) => ({
           symbol: p.symbol,
           name: p.name,
           asset_type: 'stock',
@@ -122,7 +123,7 @@ export function PortfolioHealthTab({
         return true;
       });
 
-      const r = await fetch('/api/quant-portfolio/stock-health', {
+      const r = await apiFetch('/api/quant-portfolio/stock-health', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ positions: uniquePositions, swingMultiplier }),
@@ -137,20 +138,29 @@ export function PortfolioHealthTab({
     }
   };
 
+  const cleanStocks = dedupePortfolioHoldings(state.portfolio);
   const unifiedRows = [
-    ...state.portfolio.map((p) => {
+    ...cleanStocks.map((p) => {
       const v = stockValuation(p);
       return { kind: 'Equity', name: p.symbol, invested: v.invested, value: v.marketValue, pnl: v.pnl };
     }),
     ...state.mfPortfolio.map((m) => {
-      const v = mfValuation(m);
+      const v = mfValuation(m, state.transactions);
       return { kind: 'Mutual Fund', name: m.name, invested: v.invested, value: v.marketValue, pnl: v.pnl };
     }),
     ...state.etfPortfolio.map((e) => {
       const v = etfValuation(e);
       return { kind: 'ETF', name: e.symbol, invested: v.invested, value: v.marketValue, pnl: v.pnl };
     }),
-  ];
+    ...(state.bonds || []).map((b) => {
+      const v = bondValuation(b, state.transactions);
+      return { kind: 'Bond', name: b.name, invested: v.invested, value: v.marketValue, pnl: v.pnl };
+    }),
+    ...(state.chitFunds || []).map((c) => {
+      const v = chitValuation(c, state.transactions);
+      return { kind: 'Chit Fund', name: c.name, invested: v.invested, value: v.marketValue, pnl: v.pnl };
+    }),
+  ].sort((a, b) => b.value - a.value);
   const totalInv = unifiedRows.reduce((s, r) => s + r.invested, 0);
   const totalVal = unifiedRows.reduce((s, r) => s + r.value, 0);
   const totalPnl = totalVal - totalInv;
@@ -210,7 +220,7 @@ export function PortfolioHealthTab({
         healthRows: healthRows.slice(0, 10),
         radarScores: axes,
       };
-      const res = await fetch('/api/ai', {
+      const res = await apiFetch('/api/ai', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -347,7 +357,7 @@ export function PortfolioHealthTab({
               onChange={(e) => {
                 const v = Number(e.target.value);
                 setSwingMultiplier(v);
-                localStorage.setItem('itos.swingVolMultiplier', String(v));
+                localStorage.setItem('market.swingVolMultiplier', String(v));
               }}
               className="w-48 accent-[#2F6647]"
             />
@@ -441,7 +451,7 @@ export function PortfolioHealthTab({
             onSubmit={async (e) => {
               e.preventDefault();
               if (!qSym.trim()) return;
-              const r = await fetch('/api/quant-portfolio/holdings', {
+              const r = await apiFetch('/api/quant-portfolio/holdings', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
@@ -495,7 +505,7 @@ export function PortfolioHealthTab({
         <Panel>
           <SectionHeading
             title="Custom AI Portfolio Analyser"
-            subtitle="Reviews unified Equities + MF + ETF concentration & risk"
+            subtitle="Reviews unified Equities + MF + ETF + Bonds concentration & risk"
             action={<Bot className="w-4 h-4 text-[#2F6647] dark:text-[#57B67D]" />}
           />
           <form onSubmit={runCustomPortfolioAI} className="space-y-3">
@@ -518,7 +528,7 @@ export function PortfolioHealthTab({
       </div>
 
       <Panel>
-        <SectionHeading title={`Unified Household Holdings (${unifiedRows.length})`} subtitle="Combined view of Stocks, Mutual Funds & ETFs" />
+        <SectionHeading title={`Unified Household Holdings (${unifiedRows.length})`} subtitle="Combined view of Stocks, Mutual Funds, ETFs, Bonds & Chit Funds" />
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse text-xs">
             <thead>
@@ -564,7 +574,7 @@ export function PortfolioHealthTab({
         destructive
         onConfirm={async () => {
           if (deleteHoldingTarget) {
-            await fetch(`/api/quant-portfolio/holdings/${encodeURIComponent(deleteHoldingTarget.id)}`, {
+            await apiFetch(`/api/quant-portfolio/holdings/${encodeURIComponent(deleteHoldingTarget.id)}`, {
               method: 'DELETE',
             });
             await loadQuantPortfolio();

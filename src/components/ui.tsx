@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useRef } from 'react';
 import { AlertTriangle, X } from 'lucide-react';
 
 export function Panel({
@@ -132,7 +132,9 @@ export function ConfirmModal({
   title,
   message,
   confirmLabel = 'Confirm',
+  cancelLabel = 'Cancel',
   destructive = false,
+  tone,
   onConfirm,
   onCancel,
 }: {
@@ -140,11 +142,61 @@ export function ConfirmModal({
   title: string;
   message: string;
   confirmLabel?: string;
+  cancelLabel?: string;
   destructive?: boolean;
+  tone?: 'default' | 'destructive' | 'warn';
   onConfirm: () => void;
   onCancel: () => void;
 }) {
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const cancelBtnRef = useRef<HTMLButtonElement | null>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    previousFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const raf = window.requestAnimationFrame(() => {
+      cancelBtnRef.current?.focus();
+    });
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onCancel();
+        return;
+      }
+      if (e.key === 'Tab' && dialogRef.current) {
+        const focusables = Array.from(
+          dialogRef.current.querySelectorAll<HTMLElement>(
+            'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+          )
+        );
+        if (focusables.length === 0) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.cancelAnimationFrame(raf);
+      window.removeEventListener('keydown', onKeyDown);
+      if (previousFocusRef.current && document.contains(previousFocusRef.current)) {
+        previousFocusRef.current.focus();
+      }
+    };
+  }, [open, onCancel]);
+
   if (!open) return null;
+
+  const resolvedTone = tone || (destructive ? 'destructive' : 'default');
 
   return (
     <div
@@ -152,11 +204,22 @@ export function ConfirmModal({
       role="dialog"
       aria-modal="true"
       aria-labelledby="confirm-modal-title"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onCancel();
+      }}
     >
-      <div className="w-full max-w-md bg-white dark:bg-[#131C2B] border border-[#E4DDD0] dark:border-[#27354A] rounded-xl p-5 shadow-lg">
+      <div
+        ref={dialogRef}
+        className="w-full max-w-md bg-white dark:bg-[#131C2B] border border-[#E4DDD0] dark:border-[#27354A] rounded-xl p-5 shadow-lg"
+      >
         <div className="flex items-start justify-between gap-3">
           <div className="flex items-center gap-2.5">
-            {destructive && <AlertTriangle className="w-5 h-5 text-[#B83B3B] dark:text-[#EA7373] shrink-0" />}
+            {resolvedTone === 'destructive' && (
+              <AlertTriangle className="w-5 h-5 text-[#B83B3B] dark:text-[#EA7373] shrink-0" />
+            )}
+            {resolvedTone === 'warn' && (
+              <AlertTriangle className="w-5 h-5 text-[#7A4E0B] dark:text-[#F4C46D] shrink-0" />
+            )}
             <h3 id="confirm-modal-title" className="font-display text-lg font-semibold text-[#192231] dark:text-[#EEF2F7]">
               {title}
             </h3>
@@ -170,26 +233,90 @@ export function ConfirmModal({
             <X className="w-4 h-4" />
           </button>
         </div>
-        <p className="text-sm text-[#535E70] dark:text-[#A6B3C6] mt-2 leading-relaxed">{message}</p>
+        <p className="text-sm text-[#535E70] dark:text-[#A6B3C6] mt-2 leading-relaxed whitespace-pre-line">{message}</p>
         <div className="flex items-center justify-end gap-2.5 mt-5">
           <button
+            ref={cancelBtnRef}
             type="button"
             onClick={onCancel}
             className="px-4 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] text-[#192231] dark:text-[#EEF2F7] text-xs font-semibold hover:bg-[#EFE9DC] dark:hover:bg-[#223047] transition-colors whitespace-nowrap shrink-0"
           >
-            Cancel
+            {cancelLabel}
           </button>
           <button
             type="button"
             onClick={onConfirm}
             className={`px-4 py-2 rounded-lg text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
-              destructive
+              resolvedTone === 'destructive'
                 ? 'bg-[#B83B3B] hover:bg-[#9C2F2F]'
-                : 'bg-[#2F6647] hover:bg-[#255239]'
+                : resolvedTone === 'warn'
+                  ? 'bg-[#8F5B09] hover:bg-[#7A4E0B]'
+                  : 'bg-[#2F6647] hover:bg-[#255239]'
             }`}
           >
             {confirmLabel}
           </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export function PanelSkeleton() {
+  return (
+    <div
+      role="status"
+      aria-label="Loading workspace view"
+      className="space-y-4 animate-pulse"
+    >
+      <div className="h-7 w-48 rounded-lg bg-[#E4DDD0]/70 dark:bg-[#1A2538]" />
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+        <div className="h-24 rounded-xl bg-white dark:bg-[#131C2B] border border-[#E4DDD0] dark:border-[#27354A]" />
+        <div className="h-24 rounded-xl bg-white dark:bg-[#131C2B] border border-[#E4DDD0] dark:border-[#27354A]" />
+        <div className="h-24 rounded-xl bg-white dark:bg-[#131C2B] border border-[#E4DDD0] dark:border-[#27354A]" />
+      </div>
+      <div className="h-56 rounded-xl bg-white dark:bg-[#131C2B] border border-[#E4DDD0] dark:border-[#27354A]" />
+    </div>
+  );
+}
+
+export function DuplicateWarningBanner({
+  matches,
+  title = 'Possible Duplicate Entry Detected',
+  subtitle = 'An existing record already matches what you entered. Review before saving to avoid double counting:',
+  className = '',
+}: {
+  matches: string[];
+  title?: string;
+  subtitle?: string;
+  className?: string;
+}) {
+  if (!matches || matches.length === 0) return null;
+
+  return (
+    <div
+      role="alert"
+      className={`rounded-xl border border-[#B87914]/45 bg-[#FDF5E6] dark:bg-[#2C2212] px-3.5 py-2.5 text-[#7A4E0B] dark:text-[#F4C46D] ${className}`}
+    >
+      <div className="flex items-start gap-2.5">
+        <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-[#B87914] dark:text-[#F4C46D]" />
+        <div className="min-w-0 flex-1 space-y-1">
+          <div className="text-xs font-semibold">
+            {title} ({matches.length} {matches.length === 1 ? 'match' : 'matches'})
+          </div>
+          <p className="text-[11px] opacity-90 leading-snug">{subtitle}</p>
+          <ul className="space-y-0.5 pt-0.5">
+            {matches.slice(0, 3).map((m, idx) => (
+              <li key={idx} className="text-[11px] font-medium truncate">
+                • {m}
+              </li>
+            ))}
+            {matches.length > 3 && (
+              <li className="text-[11px] opacity-80">
+                • +{matches.length - 3} more matching {matches.length - 3 === 1 ? 'entry' : 'entries'}
+              </li>
+            )}
+          </ul>
         </div>
       </div>
     </div>

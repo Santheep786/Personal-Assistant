@@ -1,13 +1,14 @@
-import React, { Component, useEffect, useRef, useState } from 'react';
+import React, { Component, Suspense, lazy, useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Bell,
   Check,
   Compass,
-  CreditCard,
   Eye,
   Home,
   Landmark,
   List,
+  Mail,
   Menu,
   Moon,
   PiggyBank,
@@ -17,8 +18,14 @@ import {
   Sprout,
   Sun,
   TrendingUp,
+  Settings,
 } from 'lucide-react';
 import type {
+  BondItem,
+  BondPaymentDetails,
+  BulkMFPaymentEntry,
+  ChitFundItem,
+  ChitPaymentDetails,
   DeletedRecord,
   ETFItem,
   InsurancePolicy,
@@ -34,6 +41,8 @@ import type {
   SyncAuditReport,
   TabKey,
   Transaction,
+  TransactionBudgetOption,
+  TransactionType,
   TransportBooking,
   UserRole,
 } from './types/ledger';
@@ -45,10 +54,28 @@ import {
   INCOME_CATEGORIES,
   INITIAL_LEDGER_STATE,
   isAuthorizedUserEmail,
+  mergeLedgerStates,
   ownerDisplayName,
 } from './lib/defaults';
-import { fmtDateHuman, formatINR, formatPaymentMetaNote, todayISO, uid } from './lib/ledgerMath';
-import { clearOfflineCache } from './lib/offlineCache';
+import {
+  applyBudgetLimitToState,
+  dedupePortfolioHoldings,
+  fmtDateHuman,
+  formatINR,
+  formatPaymentMetaNote,
+  mergeCustomCategoryIntoSettings,
+  normalizeExchange,
+  reconcileTenureBudgetCategories,
+  todayISO,
+  uid,
+} from './lib/ledgerMath';
+import {
+  clearOfflineMutationQueue,
+  enqueueOfflineMutation,
+  getOfflineMutationCount,
+  loadCachedLedgerState,
+  saveCachedLedgerState,
+} from './lib/offlineCache';
 import {
   clearWorkspaceAccessToken,
   getAuthDiagnostics,
@@ -69,28 +96,82 @@ import {
   syncLedgerToGoogleSheet,
   uploadBackupToGoogleDrive,
   type DriveSpreadsheetInfo,
+  type SheetTabName,
 } from './lib/googleSheets';
-import { DashboardView } from './components/DashboardView';
-import { AddTransactionView } from './components/AddTransactionView';
-import { TransactionsView } from './components/TransactionsView';
-import {
-  BudgetsView,
-  CardsView,
-  InsuranceTransportView,
-  LoansView,
-  RemindersView,
-} from './components/MoneyToolsViews';
-import { AnimalRegisterView, FarmView, HatchingView } from './components/FarmViews';
-import { AssistView, ImportStatementView, WeeklyPlannerView } from './components/AssistAndImportViews';
-import { GroceryListView, DailyWorkView } from './components/HouseholdExtrasViews';
-import { InvestmentsView, MarketWorkspaceView } from './components/MarketWorkspaceView';
-import {
-  DeletedRecordsView,
-  FamilyMembersView,
-  MoreHubView,
-  NotificationsView,
-} from './components/MoreAndSettingsView';
-import { GoogleSignInButton } from './components/ui';
+import { collectExistingAutoFingerprints, extractAutoDetectTag } from './lib/gmailExpenseScanner';
+import { describeTransactionMatch, findDuplicateTransactions } from './lib/duplicateCheck';
+import { GoogleSignInButton, PanelSkeleton } from './components/ui';
+
+const DashboardView = lazy(() => import('./components/DashboardView').then((m) => ({ default: m.DashboardView })));
+const HouseholdMoneyView = lazy(() =>
+  import('./components/HouseholdMoneyView').then((m) => ({ default: m.HouseholdMoneyView }))
+);
+const LoansView = lazy(() => import('./components/MoneyToolsViews').then((m) => ({ default: m.LoansView })));
+const CardsView = lazy(() => import('./components/MoneyToolsViews').then((m) => ({ default: m.CardsView })));
+const RemindersView = lazy(() => import('./components/MoneyToolsViews').then((m) => ({ default: m.RemindersView })));
+const InsuranceTransportView = lazy(() =>
+  import('./components/MoneyToolsViews').then((m) => ({ default: m.InsuranceTransportView }))
+);
+const FarmRegisterView = lazy(() => import('./components/FarmViews').then((m) => ({ default: m.FarmRegisterView })));
+const AssistView = lazy(() => import('./components/AssistAndImportViews').then((m) => ({ default: m.AssistView })));
+const ImportStatementView = lazy(() =>
+  import('./components/AssistAndImportViews').then((m) => ({ default: m.ImportStatementView }))
+);
+const WeeklyPlannerView = lazy(() =>
+  import('./components/AssistAndImportViews').then((m) => ({ default: m.WeeklyPlannerView }))
+);
+const GroceryListView = lazy(() =>
+  import('./components/HouseholdExtrasViews').then((m) => ({ default: m.GroceryListView }))
+);
+const DailyWorkView = lazy(() => import('./components/HouseholdExtrasViews').then((m) => ({ default: m.DailyWorkView })));
+const InvestmentsView = lazy(() =>
+  import('./components/MarketWorkspaceView').then((m) => ({ default: m.InvestmentsView }))
+);
+const MarketWorkspaceView = lazy(() =>
+  import('./components/MarketWorkspaceView').then((m) => ({ default: m.MarketWorkspaceView }))
+);
+const DeletedRecordsView = lazy(() =>
+  import('./components/MoreAndSettingsView').then((m) => ({ default: m.DeletedRecordsView }))
+);
+const FamilyMembersView = lazy(() =>
+  import('./components/MoreAndSettingsView').then((m) => ({ default: m.FamilyMembersView }))
+);
+const MoreHubView = lazy(() => import('./components/MoreAndSettingsView').then((m) => ({ default: m.MoreHubView })));
+const SettingsView = lazy(() => import('./components/MoreAndSettingsView').then((m) => ({ default: m.SettingsView })));
+const NotificationsView = lazy(() =>
+  import('./components/MoreAndSettingsView').then((m) => ({ default: m.NotificationsView }))
+);
+const AutoExpenseTrackerView = lazy(() =>
+  import('./components/AutoExpenseTrackerView').then((m) => ({ default: m.AutoExpenseTrackerView }))
+);
+
+function computeChangedSheetTabs(prev: LedgerState, next: LedgerState): SheetTabName[] {
+  const changed: SheetTabName[] = [];
+  if (prev.transactions !== next.transactions) changed.push('Transactions');
+  if (prev.loans !== next.loans) changed.push('Loans');
+  if (prev.reminders !== next.reminders) changed.push('Reminders');
+  if (
+    prev.budgets !== next.budgets ||
+    prev.settings.familyBudgets !== next.settings.familyBudgets ||
+    prev.settings.memberBudgets !== next.settings.memberBudgets
+  ) {
+    changed.push('Budgets');
+  }
+  if (prev.settings !== next.settings) changed.push('Settings');
+  if (prev.milkUsers !== next.milkUsers) changed.push('MilkUsers');
+  if (prev.animalLogs !== next.animalLogs) changed.push('AnimalLogs');
+  if (prev.hatchingTracker !== next.hatchingTracker) changed.push('HatchingTracker');
+  if (prev.portfolio !== next.portfolio) changed.push('Portfolio');
+  if (prev.mfPortfolio !== next.mfPortfolio) changed.push('MFPortfolio');
+  if (prev.etfPortfolio !== next.etfPortfolio) changed.push('ETFPortfolio');
+  if (prev.chitFunds !== next.chitFunds) changed.push('ChitFunds');
+  if (prev.bonds !== next.bonds) changed.push('Bonds');
+  if (prev.marketData !== next.marketData) changed.push('MarketData');
+  if (prev.stockData !== next.stockData) changed.push('StockData');
+  if (prev.deletedRecords !== next.deletedRecords) changed.push('DeletedRecords');
+  if (prev.pendingApprovals !== next.pendingApprovals) changed.push('PendingApproval');
+  return changed.length > 0 ? changed : ['Settings'];
+}
 
 class WorkspaceErrorBoundary extends Component<
   { children: React.ReactNode; onReset: () => void },
@@ -130,57 +211,6 @@ class WorkspaceErrorBoundary extends Component<
   }
 }
 
-function parseQuickEntryText(text: string, settings: LedgerSettings, userEmail: string, userRole: UserRole): Transaction | null {
-  const cleaned = text.trim();
-  if (!cleaned) return null;
-  const amountMatch = cleaned.match(/(\d+(?:\.\d{1,2})?)/);
-  if (!amountMatch) return null;
-  const amount = Number(amountMatch[1]);
-  if (!Number.isFinite(amount) || amount <= 0) return null;
-
-  const rest = cleaned.replace(amountMatch[0], ' ').replace(/\s+/g, ' ').trim();
-  const lower = rest.toLowerCase();
-
-  let type: Transaction['type'] = 'Expense';
-  if (/(salary|income|received|dividend|refund|milk sale|egg sale)/.test(lower)) type = 'Income';
-  else if (/(sip|mutual fund|etf|stock|invest)/.test(lower)) type = 'Investment';
-  else if (/(emi|loan)/.test(lower)) type = 'Loan Payment';
-  else if (/transfer/.test(lower)) type = 'Transfer';
-
-  const catList = type === 'Income' ? INCOME_CATEGORIES : EXPENSE_CATEGORIES;
-  const matchedCat = catList.find((c) => lower.includes(c.toLowerCase()));
-  const category =
-    matchedCat ||
-    (lower.includes('grocer') || lower.includes('veg') || lower.includes('milk')
-      ? 'Groceries'
-      : lower.includes('fuel') || lower.includes('petrol') || lower.includes('diesel')
-        ? 'Fuel'
-        : catList[0] || 'Other');
-
-  const allMethods = [...settings.banks, ...settings.cards.map((c) => c.name), 'Cash', 'UPI'];
-  const matchedMethod = allMethods.find((m) => lower.includes(m.toLowerCase().replace(' credit card', '')));
-  const paymentMethod = matchedMethod || (lower.includes('upi') ? 'UPI' : lower.includes('card') ? (settings.cards[0]?.name || 'Cash') : 'Cash');
-
-  return {
-    id: uid(),
-    date: todayISO(),
-    type,
-    category,
-    subcategory: rest || category,
-    paymentMethod,
-    amount,
-    notes: `Quick entry: "${cleaned}"`,
-    addedBy: userEmail || settings.ownerEmail,
-    timestamp: new Date().toISOString(),
-    approvalStatus: userRole === 'owner' ? 'approved' : 'pending',
-    visibility: 'Household',
-    loanId: '',
-    status: 'active',
-    version: 1,
-    updatedAt: new Date().toISOString(),
-  };
-}
-
 export default function App() {
   const [state, setState] = useState<LedgerState>(() => {
     const savedSheetId = extractSpreadsheetId(localStorage.getItem('ledger-spreadsheet-id-v1') || '');
@@ -193,6 +223,8 @@ export default function App() {
     return INITIAL_LEDGER_STATE;
   });
   const [tab, setTab] = useState<TabKey>('dashboard');
+  const [addInitialType, setAddInitialType] = useState<TransactionType>('Expense');
+  const [addDraft, setAddDraft] = useState<Transaction | null>(null);
   const [cardFilter, setCardFilter] = useState('');
   const [userEmail, setUserEmail] = useState<string>('');
   const [previewUserEmail, setPreviewUserEmail] = useState<string>('');
@@ -206,7 +238,13 @@ export default function App() {
   const [theme, setTheme] = useState<'light' | 'dark'>(() =>
     localStorage.getItem('ledger-theme-v2') === 'dark' ? 'dark' : 'light'
   );
-  const [toast, setToast] = useState<{ text: string; tone: 'ok' | 'err' } | null>(null);
+  const [offlineQueueCount, setOfflineQueueCount] = useState(0);
+  const [toast, setToast] = useState<{
+    text: string;
+    tone: 'ok' | 'err' | 'warn';
+    actionLabel?: string;
+    onAction?: () => void;
+  } | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const latestStateRef = useRef<LedgerState>(state);
 
@@ -219,20 +257,44 @@ export default function App() {
     localStorage.setItem('ledger-theme-v2', theme);
   }, [theme]);
 
-  const showToast = (text: string, tone: 'ok' | 'err' = 'ok') => {
-    setToast({ text, tone });
+  const showToast = (
+    text: string,
+    tone: 'ok' | 'err' | 'warn' = 'ok',
+    action?: { label: string; onAction: () => void }
+  ) => {
+    setToast({
+      text,
+      tone,
+      actionLabel: action?.label,
+      onAction: action?.onAction,
+    });
     if (toastTimerRef.current !== null) {
       window.clearTimeout(toastTimerRef.current);
     }
     toastTimerRef.current = window.setTimeout(() => {
       setToast(null);
       toastTimerRef.current = null;
-    }, 4500);
+    }, action ? 6000 : 4500);
   };
 
   useEffect(() => {
     localStorage.removeItem('ledger-access-seeded-v1');
-    void clearOfflineCache();
+    const savedId = extractSpreadsheetId(localStorage.getItem('ledger-spreadsheet-id-v1') || '');
+    void (async () => {
+      try {
+        const count = await getOfflineMutationCount();
+        setOfflineQueueCount(count);
+        if (savedId) {
+          const cached = await loadCachedLedgerState(savedId);
+          if (cached && latestStateRef.current === INITIAL_LEDGER_STATE) {
+            latestStateRef.current = cached;
+            setState(cached);
+          }
+        }
+      } catch {
+        // Ignore IndexedDB unavailability in private mode
+      }
+    })();
     return () => {
       if (toastTimerRef.current !== null) {
         window.clearTimeout(toastTimerRef.current);
@@ -281,8 +343,34 @@ export default function App() {
       setTab('dashboard');
       return;
     }
+    if (next === 'add') {
+      setAddInitialType('Expense');
+      setAddDraft(null);
+    }
     if (next !== 'transactions') setCardFilter('');
     setTab(next);
+  };
+
+  const goToAddWithType = (initialType: TransactionType) => {
+    if (!canAccessTab('add')) {
+      setTab('dashboard');
+      return;
+    }
+    setAddInitialType(initialType);
+    setAddDraft(null);
+    setCardFilter('');
+    setTab('add');
+  };
+
+  const goToRenewExpense = (tx: Transaction) => {
+    if (!canAccessTab('add')) {
+      setTab('dashboard');
+      return;
+    }
+    setAddInitialType('Expense');
+    setAddDraft(tx);
+    setCardFilter('');
+    setTab('add');
   };
 
   const handleWorkspaceApiError = (err: unknown): boolean => {
@@ -317,39 +405,121 @@ export default function App() {
     }
   };
 
+  const flushOfflineQueue = async (tokenOverride?: string): Promise<boolean> => {
+    const token = tokenOverride || getWorkspaceAccessToken();
+    const targetSheetId = extractSpreadsheetId(latestStateRef.current.settings.spreadsheetId);
+    const pendingCountNow = await getOfflineMutationCount().catch(() => 0);
+    if (!token || !targetSheetId || pendingCountNow === 0 || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+      return false;
+    }
+    try {
+      const reconciled = await reconcileGoogleSheetSync(token, targetSheetId, latestStateRef.current);
+      await clearOfflineMutationQueue();
+      setOfflineQueueCount(0);
+      latestStateRef.current = reconciled.state;
+      setState(reconciled.state);
+      setSyncAudit(reconciled.audit);
+      void saveCachedLedgerState(reconciled.state, targetSheetId);
+      showToast(
+        `Synced ${pendingCountNow} queued offline change${pendingCountNow === 1 ? '' : 's'} to Google Sheets`
+      );
+      return true;
+    } catch (err) {
+      handleWorkspaceApiError(err);
+      return false;
+    }
+  };
+
+  useEffect(() => {
+    const onOnline = () => {
+      void flushOfflineQueue();
+    };
+    window.addEventListener('online', onOnline);
+    return () => window.removeEventListener('online', onOnline);
+  }, [googleTokenReady]);
+
   const commitState = async (updater: (prev: LedgerState) => LedgerState): Promise<void> => {
     const token = getWorkspaceAccessToken();
-    const targetSheetId = extractSpreadsheetId(latestStateRef.current.settings.spreadsheetId);
-    if (!token) {
-      setGoogleTokenReady(false);
-      const msg = 'Google Sheets is not connected. Sign in with Google Sheets first.';
-      showToast(`Error: ${msg}`, 'err');
-      throw new Error(msg);
-    }
+    const prevSnapshot = latestStateRef.current;
+    const targetSheetId = extractSpreadsheetId(prevSnapshot.settings.spreadsheetId);
     if (!targetSheetId) {
       const msg = 'No Google Spreadsheet ID linked. Create a new Google Sheet or link an existing Spreadsheet ID in More & Sync.';
       showToast(`Error: ${msg}`, 'err');
       throw new Error(msg);
     }
-    const next = updater(latestStateRef.current);
-    try {
-      await syncLedgerToGoogleSheet(token, targetSheetId, next);
+
+    const next = updater(prevSnapshot);
+    const changedTabs = computeChangedSheetTabs(prevSnapshot, next);
+    void saveCachedLedgerState(next, targetSheetId);
+
+    const saveToOfflineQueue = async (reasonText: string) => {
       latestStateRef.current = next;
       setState(next);
-      showToast('Saved directly to Google Sheets');
+      await enqueueOfflineMutation({
+        id: uid(),
+        createdAt: new Date().toISOString(),
+        spreadsheetId: targetSheetId,
+        description: changedTabs.join(', ') || 'Workspace update',
+      });
+      const count = await getOfflineMutationCount().catch(() => offlineQueueCount + 1);
+      setOfflineQueueCount(count);
+      showToast(
+        `${reasonText} — saved offline (${count} queued). Sync when reconnected.`,
+        'warn',
+        { label: 'Reconnect', onAction: () => void handleGoogleSignIn('auto') }
+      );
+    };
+
+    if (!token) {
+      setGoogleTokenReady(false);
+      await saveToOfflineQueue('Session paused');
+      return;
+    }
+
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      await saveToOfflineQueue('You are offline');
+      return;
+    }
+
+    try {
+      const expectedRevision = Math.max(0, Math.floor(Number(prevSnapshot.settings.workspaceRevision) || 0));
+      const syncResult = await syncLedgerToGoogleSheet(token, targetSheetId, next, {
+        changedTabs,
+        expectedRevision,
+        onConflictState: (remoteState) => mergeLedgerStates(remoteState, next, true),
+      });
+      latestStateRef.current = syncResult.syncedState;
+      setState(syncResult.syncedState);
+      void saveCachedLedgerState(syncResult.syncedState, targetSheetId);
+      if (offlineQueueCount > 0) {
+        await clearOfflineMutationQueue();
+        setOfflineQueueCount(0);
+      }
+      if (syncResult.mergedConflict) {
+        showToast('Merged newer teammate edits from Google Sheets before saving', 'warn');
+      } else {
+        showToast('Saved directly to Google Sheets');
+      }
     } catch (err) {
-      handleWorkspaceApiError(err);
+      const isAuthFailure = handleWorkspaceApiError(err);
+      const isNetworkFailure =
+        err instanceof TypeError ||
+        (err instanceof Error && /network|fetch|offline|timeout/i.test(err.message));
+      if (isAuthFailure || isNetworkFailure) {
+        await saveToOfflineQueue(isAuthFailure ? 'Google session expired' : 'Network issue');
+        return;
+      }
       const msg = err instanceof Error ? err.message : 'Google Sheets write failed';
       showToast(`Error: ${msg}. Entry was not saved.`, 'err');
       throw err instanceof Error ? err : new Error(msg);
     }
   };
 
-  const handleGoogleSignIn = async (mode: 'auto' | 'gis' | 'firebase' = 'auto') => {
+  const handleGoogleSignIn = async (mode: 'auto' | 'gis' | 'firebase' = 'auto', forceConsent = false) => {
     setAuthLoading(true);
     setSheetConnectError('');
     try {
-      const session = await signInWithGoogleWorkspace(false, mode);
+      const session = await signInWithGoogleWorkspace(forceConsent, mode);
       const signedEmail = (session.user.email || '').trim().toLowerCase();
       const signedName = (session.user.displayName || '').trim();
       const isGenericName = (val?: string) => {
@@ -408,15 +578,19 @@ export default function App() {
           setSyncAudit(audit);
           setSheetConnectError('');
           localStorage.setItem('ledger-spreadsheet-id-v1', targetSheetId);
+          void saveCachedLedgerState(nextState, targetSheetId);
+          const flushed = await flushOfflineQueue(session.accessToken);
           const skippedSum = audit.tabs.reduce((s, t) => s + t.skippedRows, 0);
           const extraNote = skippedSum > 0 || audit.extraTabs.some((e) => e.nonEmptyRows > 0)
             ? ` (Check More & Sync for ${skippedSum} skipped rows / extra sheet tabs)`
             : '';
-          showToast(
-            autoDiscovered
-              ? `Connected as ${session.user.email || 'Google user'} and loaded your Drive sheet${extraNote}`
-              : `Connected as ${session.user.email || 'Google user'} and synced Google Sheet${extraNote}`
-          );
+          if (!flushed) {
+            showToast(
+              autoDiscovered
+                ? `Connected as ${session.user.email || 'Google user'} and loaded your Drive sheet${extraNote}`
+                : `Connected as ${session.user.email || 'Google user'} and synced Google Sheet${extraNote}`
+            );
+          }
         } catch (sheetErr) {
           handleWorkspaceApiError(sheetErr);
           const isMissingOrDenied =
@@ -578,9 +752,12 @@ export default function App() {
     setSheetBusy(true);
     try {
       const result = await reconcileGoogleSheetSync(token, targetSheetId, latestStateRef.current);
+      await clearOfflineMutationQueue();
+      setOfflineQueueCount(0);
       latestStateRef.current = result.state;
       setState(result.state);
       setSyncAudit(result.audit);
+      void saveCachedLedgerState(result.state, targetSheetId);
       showToast(
         `Synced all data cleanly (pulled ${result.pulledMissing} from Sheet, pushed ${result.pushedMissing} from app)`
       );
@@ -702,11 +879,28 @@ export default function App() {
     deltaUnits: number,
     navOverride?: number
   ): MFItem => {
-    if (mf.valuationMode === 'actual') return mf;
-    const nextUnits = Math.max(0, (Number(mf.units) || 0) + deltaUnits);
-    const nextInvested = Math.max(0, (Number(mf.invested) || 0) + deltaInvested);
+    const prevUnits = Math.max(0, Number(mf.units) || 0);
+    const prevInvested = Math.max(0, Number(mf.invested) || 0);
+    const knownLive =
+      navOverride && navOverride > 0
+        ? navOverride
+        : mf.livePrice > 0
+          ? mf.livePrice
+          : mf.avgCost > 0
+            ? mf.avgCost
+            : 0;
+    const baseUnits =
+      prevUnits > 0 ? prevUnits : prevInvested > 0 && knownLive > 0 ? prevInvested / knownLive : 0;
+    const effectiveDeltaUnits =
+      deltaUnits !== 0
+        ? deltaUnits
+        : deltaInvested !== 0 && knownLive > 0
+          ? deltaInvested / knownLive
+          : 0;
+    const nextUnits = Math.max(0, baseUnits + effectiveDeltaUnits);
+    const nextInvested = Math.max(0, prevInvested + deltaInvested);
     const nextAvg = nextUnits > 0 ? nextInvested / nextUnits : mf.avgCost || navOverride || 0;
-    const live = navOverride && navOverride > 0 ? navOverride : mf.livePrice > 0 ? mf.livePrice : nextAvg;
+    const live = mf.livePrice > 0 ? mf.livePrice : navOverride && navOverride > 0 ? navOverride : nextAvg;
     const nextMv = nextUnits > 0 && live > 0 ? nextUnits * live : nextInvested;
     const pnl = nextMv - nextInvested;
     return {
@@ -718,29 +912,152 @@ export default function App() {
       marketValue: nextMv,
       pnl,
       pnlPct: nextInvested > 0 ? (pnl / nextInvested) * 100 : 0,
+      valuationDate: mf.valuationMode === 'actual' ? todayISO() : mf.valuationDate,
       updatedAt: todayISO(),
     };
   };
 
-  const addTransaction = (tx: Transaction) =>
-    commitState((prev) => {
+  const saveTransactionCore = async (
+    tx: Transaction,
+    autoReminder?: Reminder,
+    budgetOption?: TransactionBudgetOption
+  ): Promise<Transaction[]> => {
+    const dupMatches = findDuplicateTransactions(
+      {
+        date: tx.date,
+        type: tx.type,
+        category: tx.category,
+        subcategory: tx.subcategory,
+        amount: tx.amount,
+        loanId: tx.loanId,
+        mfId: tx.mfId,
+        chitId: tx.chitId,
+        bondId: tx.bondId,
+        paymentMethod: tx.paymentMethod,
+      },
+      latestStateRef.current.transactions,
+      { excludeId: tx.id, dateWindowDays: 0 }
+    );
+    await commitState((prev) => {
+      const catSync = mergeCustomCategoryIntoSettings(prev.settings, tx.type, tx.category, prev.transactions);
+      const savedTx: Transaction =
+        catSync.resolvedCategory && catSync.resolvedCategory !== tx.category
+          ? { ...tx, category: catSync.resolvedCategory }
+          : tx;
       let nextMf = prev.mfPortfolio;
-      if (tx.mfId && tx.approvalStatus === 'approved') {
-        const isSwp = String(tx.category || '').trim().toLowerCase() === 'mutual fund swp';
+      if (savedTx.mfId && savedTx.approvalStatus === 'approved') {
+        const isSwp = String(savedTx.category || '').trim().toLowerCase() === 'mutual fund swp';
         const sign = isSwp ? -1 : 1;
         nextMf = prev.mfPortfolio.map((m) => {
-          if (m.id !== tx.mfId) return m;
+          if (m.id !== savedTx.mfId) return m;
           const nav = m.livePrice > 0 ? m.livePrice : m.avgCost;
-          const units = nav > 0 ? (Number(tx.amount) || 0) / nav : 0;
-          return applyMfDelta(m, sign * (Number(tx.amount) || 0), sign * units, nav);
+          const units = nav > 0 ? (Number(savedTx.amount) || 0) / nav : 0;
+          return applyMfDelta(m, sign * (Number(savedTx.amount) || 0), sign * units, nav);
         });
       }
+      const nextTxs = [savedTx, ...prev.transactions];
+      const baseSettings = catSync.changed ? catSync.nextSettings : prev.settings;
+      const syncedBudget =
+        budgetOption && budgetOption.includeInBudget && budgetOption.monthlyLimit > 0
+          ? applyBudgetLimitToState(
+              { budgets: prev.budgets, settings: baseSettings },
+              budgetOption.paidBy,
+              budgetOption.category || savedTx.category,
+              budgetOption.monthlyLimit,
+              nextTxs
+            )
+          : { budgets: prev.budgets, settings: baseSettings };
       return {
         ...prev,
-        transactions: [tx, ...prev.transactions],
+        budgets: syncedBudget.budgets,
+        settings: syncedBudget.settings,
+        transactions: nextTxs,
+        reminders: autoReminder ? [autoReminder, ...prev.reminders] : prev.reminders,
         mfPortfolio: nextMf,
       };
     });
+    if (dupMatches.length > 0) {
+      showToast(
+        `Saved — possible duplicate detected (${describeTransactionMatch(dupMatches[0])})`,
+        'warn'
+      );
+    }
+    return dupMatches;
+  };
+
+  const addTransaction = async (
+    tx: Transaction,
+    autoReminder?: Reminder,
+    budgetOption?: TransactionBudgetOption
+  ): Promise<void> => {
+    await saveTransactionCore(tx, autoReminder, budgetOption);
+  };
+
+  const addDetectedTransactions = async (incoming: Transaction[]) => {
+    if (!incoming.length) return;
+    let addedCount = 0;
+    let dupCount = 0;
+    await commitState((prev) => {
+      const seenFp = collectExistingAutoFingerprints(prev.transactions);
+      let nextSettings = prev.settings;
+      const toInsert: Transaction[] = [];
+      for (const rawTx of incoming) {
+        const tag = extractAutoDetectTag(rawTx);
+        if (tag.fingerprint && seenFp.has(tag.fingerprint)) continue;
+        if (tag.fingerprint) seenFp.add(tag.fingerprint);
+        if (
+          findDuplicateTransactions(
+            {
+              date: rawTx.date,
+              type: rawTx.type,
+              category: rawTx.category,
+              subcategory: rawTx.subcategory,
+              amount: rawTx.amount,
+              paymentMethod: rawTx.paymentMethod,
+            },
+            prev.transactions,
+            { excludeId: rawTx.id, dateWindowDays: 1, looseCategoryMatch: true }
+          ).length > 0
+        ) {
+          dupCount += 1;
+        }
+        const catSync = mergeCustomCategoryIntoSettings(
+          nextSettings,
+          rawTx.type,
+          rawTx.category,
+          prev.transactions
+        );
+        if (catSync.changed) nextSettings = catSync.nextSettings;
+        toInsert.push({
+          ...rawTx,
+          category: catSync.resolvedCategory || rawTx.category,
+          approvalStatus: 'pending',
+          pendingAction: rawTx.pendingAction || 'auto_detected_message',
+        });
+      }
+      addedCount = toInsert.length;
+      if (addedCount === 0) return prev;
+      return {
+        ...prev,
+        settings: nextSettings,
+        transactions: [...toInsert, ...prev.transactions],
+      };
+    });
+    if (addedCount > 0) {
+      if (dupCount > 0) {
+        showToast(
+          `Queued ${addedCount} auto-detected entr${addedCount === 1 ? 'y' : 'ies'} (${dupCount} possible duplicate${dupCount === 1 ? '' : 's'} flagged) for ${ownerDisplayName(state.settings)} review`,
+          'warn'
+        );
+      } else {
+        showToast(
+          `Queued ${addedCount} auto-detected entr${addedCount === 1 ? 'y' : 'ies'} for ${ownerDisplayName(state.settings)} confirmation`
+        );
+      }
+    } else {
+      showToast('All selected alerts are already in the ledger');
+    }
+  };
 
   const deleteTransaction = async (tx: Transaction) => {
     if (userRole !== 'owner') {
@@ -776,12 +1093,156 @@ export default function App() {
         deletedRecords: [archive, ...prev.deletedRecords],
       };
     });
-    showToast('Transaction moved to Deleted Records archive');
+    showToast('Transaction moved to Deleted Records', 'ok', {
+      label: 'Undo',
+      onAction: () => {
+        void restoreDeletedRecord(archive);
+      },
+    });
+  };
+
+  const updateTransaction = async (updatedTx: Transaction) => {
+    await commitState((prev) => {
+      const prevTx = prev.transactions.find((t) => t.id === updatedTx.id);
+      if (!prevTx) return prev;
+      const catSync = mergeCustomCategoryIntoSettings(
+        prev.settings,
+        updatedTx.type,
+        updatedTx.category,
+        prev.transactions
+      );
+      const nextTx: Transaction = {
+        ...prevTx,
+        ...updatedTx,
+        category: catSync.resolvedCategory || updatedTx.category,
+        version: (Number(prevTx.version) || 1) + 1,
+        updatedAt: new Date().toISOString(),
+      };
+      let nextMf = prev.mfPortfolio;
+      if (prevTx.mfId && prevTx.approvalStatus === 'approved') {
+        const wasSwp = String(prevTx.category || '').trim().toLowerCase() === 'mutual fund swp';
+        const wasSign = wasSwp ? -1 : 1;
+        nextMf = nextMf.map((m) => {
+          if (m.id !== prevTx.mfId) return m;
+          const nav = m.livePrice > 0 ? m.livePrice : m.avgCost;
+          const units = nav > 0 ? (Number(prevTx.amount) || 0) / nav : 0;
+          return applyMfDelta(m, -wasSign * (Number(prevTx.amount) || 0), -wasSign * units, nav);
+        });
+      }
+      if (nextTx.mfId && nextTx.approvalStatus === 'approved') {
+        const isSwp = String(nextTx.category || '').trim().toLowerCase() === 'mutual fund swp';
+        const sign = isSwp ? -1 : 1;
+        nextMf = nextMf.map((m) => {
+          if (m.id !== nextTx.mfId) return m;
+          const nav = m.livePrice > 0 ? m.livePrice : m.avgCost;
+          const units = nav > 0 ? (Number(nextTx.amount) || 0) / nav : 0;
+          return applyMfDelta(m, sign * (Number(nextTx.amount) || 0), sign * units, nav);
+        });
+      }
+      return {
+        ...prev,
+        settings: catSync.changed ? catSync.nextSettings : prev.settings,
+        transactions: prev.transactions.map((t) => (t.id === updatedTx.id ? nextTx : t)),
+        mfPortfolio: nextMf,
+      };
+    });
+    showToast('Transaction updated');
+  };
+
+  const bulkDeleteTransactions = async (txs: Transaction[]) => {
+    if (txs.length === 0) return;
+    if (userRole !== 'owner') {
+      for (const tx of txs) {
+        await queueApprovalRequest('delete_transaction', tx.id, {
+          txId: tx.id,
+          name: `${tx.category} (${formatINR(tx.amount)} · ${tx.date})`,
+        });
+      }
+      return;
+    }
+    const idSet = new Set(txs.map((t) => t.id));
+    const archives: DeletedRecord[] = txs.map((tx) => ({
+      id: uid(),
+      entityType: 'Transaction',
+      deletedAt: todayISO(),
+      deletedBy: userEmail || state.settings.ownerEmail,
+      recordSnapshot: JSON.stringify(tx),
+    }));
+    await commitState((prev) => ({
+      ...prev,
+      transactions: prev.transactions.filter((t) => !idSet.has(t.id)),
+      deletedRecords: [...archives, ...prev.deletedRecords],
+    }));
+    showToast(`Moved ${txs.length} transactions to Deleted Records`);
+  };
+
+  const bulkApproveTransactions = async (txIds: string[], approved: boolean) => {
+    if (txIds.length === 0) return;
+    const idSet = new Set(txIds);
+    await commitState((prev) => {
+      let nextSettings = prev.settings;
+      let nextMf = prev.mfPortfolio;
+      const nextTransactions = prev.transactions.map((t) => {
+        if (!idSet.has(t.id)) return t;
+        const catSync = approved
+          ? mergeCustomCategoryIntoSettings(nextSettings, t.type, t.category, prev.transactions)
+          : null;
+        if (catSync?.changed) nextSettings = catSync.nextSettings;
+        if (approved && t.mfId && t.approvalStatus !== 'approved') {
+          const isSwp = String(t.category || '').trim().toLowerCase() === 'mutual fund swp';
+          const sign = isSwp ? -1 : 1;
+          nextMf = nextMf.map((m) => {
+            if (m.id !== t.mfId) return m;
+            const nav = m.livePrice > 0 ? m.livePrice : m.avgCost;
+            const units = nav > 0 ? (Number(t.amount) || 0) / nav : 0;
+            return applyMfDelta(m, sign * (Number(t.amount) || 0), sign * units, nav);
+          });
+        }
+        return {
+          ...t,
+          ...(catSync?.resolvedCategory ? { category: catSync.resolvedCategory } : {}),
+          approvalStatus: (approved ? 'approved' : 'rejected') as Transaction['approvalStatus'],
+          reviewedBy: userEmail || prev.settings.ownerEmail,
+          reviewedAt: new Date().toISOString(),
+        };
+      });
+      return {
+        ...prev,
+        settings: nextSettings,
+        transactions: nextTransactions,
+        mfPortfolio: nextMf,
+      };
+    });
+    showToast(`${approved ? 'Approved' : 'Rejected'} ${txIds.length} transactions`);
+  };
+
+  const bulkUpdateCategoryTransactions = async (txIds: string[], category: string) => {
+    const clean = category.trim();
+    if (txIds.length === 0 || !clean) return;
+    const idSet = new Set(txIds);
+    await commitState((prev) => ({
+      ...prev,
+      transactions: prev.transactions.map((t) =>
+        idSet.has(t.id)
+          ? {
+              ...t,
+              category: clean,
+              version: (Number(t.version) || 1) + 1,
+              updatedAt: new Date().toISOString(),
+            }
+          : t
+      ),
+    }));
+    showToast(`Updated category to "${clean}" for ${txIds.length} entries`);
   };
 
   const approveTransaction = (txId: string, approved: boolean) =>
     commitState((prev) => {
       const target = prev.transactions.find((t) => t.id === txId);
+      const catSync =
+        approved && target
+          ? mergeCustomCategoryIntoSettings(prev.settings, target.type, target.category, prev.transactions)
+          : null;
       let nextMf = prev.mfPortfolio;
       if (approved && target && target.mfId && target.approvalStatus !== 'approved') {
         const isSwp = String(target.category || '').trim().toLowerCase() === 'mutual fund swp';
@@ -795,6 +1256,7 @@ export default function App() {
       }
       return {
         ...prev,
+        settings: catSync?.changed ? catSync.nextSettings : prev.settings,
         transactions: prev.transactions.map((t) =>
           t.id === txId
             ? {
@@ -810,9 +1272,32 @@ export default function App() {
     });
 
   const updateAndApproveTx = async (txId: string, patch: Partial<Transaction>) => {
+    const existingTarget = latestStateRef.current.transactions.find((t) => t.id === txId);
+    const previewTx = existingTarget ? { ...existingTarget, ...patch } : null;
+    const dupMatches = previewTx
+      ? findDuplicateTransactions(
+          {
+            date: previewTx.date,
+            type: previewTx.type,
+            category: previewTx.category,
+            subcategory: previewTx.subcategory,
+            amount: previewTx.amount,
+            loanId: previewTx.loanId,
+            mfId: previewTx.mfId,
+            chitId: previewTx.chitId,
+            bondId: previewTx.bondId,
+            paymentMethod: previewTx.paymentMethod,
+          },
+          latestStateRef.current.transactions,
+          { excludeId: txId, dateWindowDays: 1, looseCategoryMatch: true }
+        )
+      : [];
     await commitState((prev) => {
       const target = prev.transactions.find((t) => t.id === txId);
       const nextTx = target ? { ...target, ...patch } : null;
+      const catSync = nextTx
+        ? mergeCustomCategoryIntoSettings(prev.settings, nextTx.type, nextTx.category, prev.transactions)
+        : null;
       let nextMf = prev.mfPortfolio;
       if (nextTx && nextTx.mfId && target?.approvalStatus !== 'approved') {
         const isSwp = String(nextTx.category || '').trim().toLowerCase() === 'mutual fund swp';
@@ -826,11 +1311,13 @@ export default function App() {
       }
       return {
         ...prev,
+        settings: catSync?.changed ? catSync.nextSettings : prev.settings,
         transactions: prev.transactions.map((t) =>
           t.id === txId
             ? {
                 ...t,
                 ...patch,
+                ...(catSync?.resolvedCategory ? { category: catSync.resolvedCategory } : {}),
                 approvalStatus: 'approved',
                 reviewedBy: userEmail || prev.settings.ownerEmail,
                 reviewedAt: new Date().toISOString(),
@@ -840,7 +1327,14 @@ export default function App() {
         mfPortfolio: nextMf,
       };
     });
-    showToast('Family transaction approved');
+    if (dupMatches.length > 0) {
+      showToast(
+        `Approved — possible duplicate in ledger (${describeTransactionMatch(dupMatches[0])})`,
+        'warn'
+      );
+    } else {
+      showToast('Family transaction approved');
+    }
   };
 
   const queueApprovalRequest = async (action: string, targetId: string, payload: unknown) => {
@@ -883,15 +1377,29 @@ export default function App() {
       let nextPortfolio = prev.portfolio;
       let nextMf = prev.mfPortfolio;
       let nextEtf = prev.etfPortfolio;
+      let nextChit = prev.chitFunds || [];
+      let nextBonds = prev.bonds || [];
       let nextDeleted = prev.deletedRecords;
       let nextSettings = prev.settings;
 
       if (approve) {
         if (action === 'add_loan') {
           nextLoans = [...prev.loans, parsed as unknown as Loan];
+          const synced = reconcileTenureBudgetCategories(
+            { ...prev, loans: nextLoans, transactions: nextTransactions, settings: nextSettings, budgets: nextBudgets },
+            ['Loan EMI']
+          );
+          nextBudgets = synced.budgets;
+          nextSettings = synced.settings;
         } else if (action === 'update_loan') {
           const upd = parsed as unknown as Loan;
           nextLoans = prev.loans.map((l) => (l.id === upd.id ? upd : l));
+          const synced = reconcileTenureBudgetCategories(
+            { ...prev, loans: nextLoans, transactions: nextTransactions, settings: nextSettings, budgets: nextBudgets },
+            ['Loan EMI']
+          );
+          nextBudgets = synced.budgets;
+          nextSettings = synced.settings;
         } else if (action === 'foreclose_loan') {
           const id = String(parsed.loanId || item.target_id);
           nextLoans = prev.loans.map((l) =>
@@ -904,6 +1412,12 @@ export default function App() {
                 }
               : l
           );
+          const synced = reconcileTenureBudgetCategories(
+            { ...prev, loans: nextLoans, transactions: nextTransactions, settings: nextSettings, budgets: nextBudgets },
+            ['Loan EMI']
+          );
+          nextBudgets = synced.budgets;
+          nextSettings = synced.settings;
         } else if (action === 'edit_transaction') {
           const id = String(parsed.txId || item.target_id);
           const patch = (parsed.patch && typeof parsed.patch === 'object' ? parsed.patch : {}) as Partial<Transaction>;
@@ -962,11 +1476,28 @@ export default function App() {
             ];
           }
           nextLoans = prev.loans.filter((l) => l.id !== id);
+          const synced = reconcileTenureBudgetCategories(
+            { ...prev, loans: nextLoans, transactions: nextTransactions, settings: nextSettings, budgets: nextBudgets },
+            ['Loan EMI']
+          );
+          nextBudgets = synced.budgets;
+          nextSettings = synced.settings;
         } else if (action === 'delete_budget') {
           const scope = String(parsed.scope || 'home');
           const cat = String(parsed.category || '');
+          const memberName = String(parsed.memberName || '').trim();
           if (cat) {
-            if (scope === 'family') {
+            if (scope === 'member' && memberName) {
+              const prevMembers = { ...(nextSettings.memberBudgets || {}) };
+              const prevMap = { ...(prevMembers[memberName] || {}) };
+              delete prevMap[cat];
+              if (Object.keys(prevMap).length === 0) {
+                delete prevMembers[memberName];
+              } else {
+                prevMembers[memberName] = prevMap;
+              }
+              nextSettings = { ...nextSettings, memberBudgets: prevMembers };
+            } else if (scope === 'family') {
               const nextFamily = { ...(nextSettings.familyBudgets || {}) };
               delete nextFamily[cat];
               nextSettings = { ...nextSettings, familyBudgets: nextFamily };
@@ -1096,6 +1627,10 @@ export default function App() {
               loanId: String(parsed.loanId || ''),
               mfId: String(parsed.mfId || ''),
               mfInstallmentDate: String(parsed.mfInstallmentDate || ''),
+              chitId: String(parsed.chitId || ''),
+              chitInstallmentDate: String(parsed.chitInstallmentDate || ''),
+              bondId: String(parsed.bondId || ''),
+              bondPayoutDate: String(parsed.bondPayoutDate || ''),
               status: 'active',
               version: Number(parsed.version) || 1,
               updatedAt: new Date().toISOString(),
@@ -1128,6 +1663,8 @@ export default function App() {
         portfolio: nextPortfolio,
         mfPortfolio: nextMf,
         etfPortfolio: nextEtf,
+        chitFunds: nextChit,
+        bonds: nextBonds,
         deletedRecords: nextDeleted,
         settings: nextSettings,
         pendingApprovals: prev.pendingApprovals.map((p) =>
@@ -1163,7 +1700,7 @@ export default function App() {
     const method = details.paymentMethod || state.settings.banks[0] || 'Cash';
     const category = details.category || 'Loan EMI';
 
-    await addTransaction({
+    const dups = await saveTransactionCore({
       id: uid(),
       date: paymentDate,
       loanInstallmentDate: paymentDate,
@@ -1187,11 +1724,13 @@ export default function App() {
       version: 1,
       updatedAt: new Date().toISOString(),
     });
-    showToast(
-      userRole === 'owner'
-        ? `Recorded ${category} (${formatINR(details.amount)}) on ${fmtDateHuman(paymentDate)} for ${loan.name}`
-        : `Submitted ${category} (${formatINR(details.amount)}) for ${ownerDisplayName(state.settings)} approval`
-    );
+    if (dups.length === 0) {
+      showToast(
+        userRole === 'owner'
+          ? `Recorded ${category} (${formatINR(details.amount)}) on ${fmtDateHuman(paymentDate)} for ${loan.name}`
+          : `Submitted ${category} (${formatINR(details.amount)}) for ${ownerDisplayName(state.settings)} approval`
+      );
+    }
   };
 
   const updateLoanTransaction = async (
@@ -1285,6 +1824,20 @@ export default function App() {
       updatedAt: new Date().toISOString(),
     };
 
+    const dupMatches = findDuplicateTransactions(
+      {
+        date: paymentDate,
+        type: 'Investment',
+        category,
+        subcategory: mf.name,
+        amount: details.amount,
+        mfId: mf.id,
+        paymentMethod: method,
+      },
+      latestStateRef.current.transactions,
+      { excludeId: newTx.id, dateWindowDays: 0 }
+    );
+
     await commitState((prev) => ({
       ...prev,
       transactions: [newTx, ...prev.transactions],
@@ -1298,10 +1851,101 @@ export default function App() {
           : prev.mfPortfolio,
     }));
 
+    if (dupMatches.length > 0) {
+      showToast(
+        `Saved — possible duplicate detected (${describeTransactionMatch(dupMatches[0])})`,
+        'warn'
+      );
+    } else {
+      showToast(
+        userRole === 'owner'
+          ? `Recorded ${category} (${formatINR(details.amount)}) on ${fmtDateHuman(paymentDate)} for ${mf.name}`
+          : `Submitted ${category} (${formatINR(details.amount)}) for ${ownerDisplayName(state.settings)} approval`
+      );
+    }
+  };
+
+  const recordBulkMFPayments = async (entries: BulkMFPaymentEntry[]) => {
+    if (entries.length === 0) return;
+    const nowIso = new Date().toISOString();
+    const newTxs: Transaction[] = [];
+    const perMfDeltas = new Map<string, Array<{ deltaInvested: number; deltaUnits: number; nav: number }>>();
+    const fundIds = new Set<string>();
+
+    for (const { mf, details } of entries) {
+      const paymentDate = details.date || todayISO();
+      const method = details.paymentMethod || mf.paymentMethod || state.settings.banks[0] || 'UPI';
+      const category = details.category || 'Mutual Fund SIP';
+      const isSwp = category === 'Mutual Fund SWP';
+      const sign = isSwp ? -1 : 1;
+      const baseNote = formatPaymentMetaNote({
+        paidBy: details.paidBy || mf.paidBy || effectiveUserEmail,
+        fromWhom: details.fromWhom,
+        paymentMethod: method,
+        notes: details.notes,
+      });
+      const fullNote = `${baseNote}${baseNote ? ' ' : ''}[MF: ${mf.name}]`.trim();
+
+      const nav = details.nav && details.nav > 0 ? details.nav : mf.livePrice > 0 ? mf.livePrice : mf.avgCost;
+      const units =
+        details.units && details.units > 0
+          ? details.units
+          : nav > 0
+            ? details.amount / nav
+            : 0;
+
+      newTxs.push({
+        id: uid(),
+        date: paymentDate,
+        mfInstallmentDate: paymentDate,
+        type: 'Investment',
+        category,
+        subcategory: mf.name,
+        paymentMethod: method,
+        amount: details.amount,
+        notes: fullNote,
+        addedBy: effectiveUserEmail,
+        timestamp: nowIso,
+        approvalStatus: userRole === 'owner' ? 'approved' : 'pending',
+        visibility: mf.visibility || 'Household',
+        mfId: mf.id,
+        status: 'active',
+        version: 1,
+        updatedAt: nowIso,
+      });
+
+      fundIds.add(mf.id);
+      const list = perMfDeltas.get(mf.id) || [];
+      list.push({
+        deltaInvested: sign * details.amount,
+        deltaUnits: sign * units,
+        nav,
+      });
+      perMfDeltas.set(mf.id, list);
+    }
+
+    await commitState((prev) => ({
+      ...prev,
+      transactions: [...newTxs, ...prev.transactions],
+      mfPortfolio:
+        userRole === 'owner'
+          ? prev.mfPortfolio.map((m) => {
+              const deltas = perMfDeltas.get(m.id);
+              if (!deltas || deltas.length === 0) return m;
+              let nextM = m;
+              for (const d of deltas) {
+                nextM = applyMfDelta(nextM, d.deltaInvested, d.deltaUnits, d.nav);
+              }
+              return nextM;
+            })
+          : prev.mfPortfolio,
+    }));
+
+    const fundCount = fundIds.size;
     showToast(
       userRole === 'owner'
-        ? `Recorded ${category} (${formatINR(details.amount)}) on ${fmtDateHuman(paymentDate)} for ${mf.name}`
-        : `Submitted ${category} (${formatINR(details.amount)}) for ${ownerDisplayName(state.settings)} approval`
+        ? `Recorded ${newTxs.length} payment${newTxs.length === 1 ? '' : 's'} across ${fundCount} mutual fund${fundCount === 1 ? '' : 's'}`
+        : `Submitted ${newTxs.length} payment${newTxs.length === 1 ? '' : 's'} for ${ownerDisplayName(state.settings)} approval`
     );
   };
 
@@ -1412,6 +2056,351 @@ export default function App() {
     showToast(`Removed ${tx.category} payment from ${mf.name}`);
   };
 
+  const recordChitPayment = async (chit: ChitFundItem, details: ChitPaymentDetails) => {
+    const paymentDate = details.date || todayISO();
+    const method = details.paymentMethod || chit.paymentMethod || state.settings.banks[0] || 'UPI';
+    const category = details.category || 'Chit Fund';
+    const baseNote = formatPaymentMetaNote({
+      paidBy: details.paidBy || chit.paidBy || effectiveUserEmail,
+      fromWhom: details.fromWhom,
+      paymentMethod: method,
+      notes: details.notes,
+    });
+    const divVal = Number(details.dividend) || 0;
+    const divTag = divVal > 0 ? `[Dividend: ${divVal}]` : '';
+    const fullNote = [baseNote, divTag, `[Chit: ${chit.name}]`].filter(Boolean).join(' ').trim();
+
+    const newTx: Transaction = {
+      id: uid(),
+      date: paymentDate,
+      chitInstallmentDate: paymentDate,
+      type: 'Investment',
+      category,
+      subcategory: chit.name,
+      paymentMethod: method,
+      amount: details.amount,
+      notes: fullNote,
+      addedBy: effectiveUserEmail,
+      timestamp: new Date().toISOString(),
+      approvalStatus: userRole === 'owner' ? 'approved' : 'pending',
+      visibility: chit.visibility || 'Household',
+      chitId: chit.id,
+      status: 'active',
+      version: 1,
+      updatedAt: new Date().toISOString(),
+    };
+
+    const dupMatches = findDuplicateTransactions(
+      {
+        date: paymentDate,
+        type: 'Investment',
+        category,
+        subcategory: chit.name,
+        amount: details.amount,
+        chitId: chit.id,
+        paymentMethod: method,
+      },
+      latestStateRef.current.transactions,
+      { excludeId: newTx.id, dateWindowDays: 0 }
+    );
+
+    await commitState((prev) => ({
+      ...prev,
+      transactions: [newTx, ...prev.transactions],
+      chitFunds:
+        userRole === 'owner' && category === 'Chit Fund Payout'
+          ? (prev.chitFunds || []).map((c) =>
+              c.id === chit.id
+                ? {
+                    ...c,
+                    chitStatus: c.chitStatus === 'Closed' ? 'Closed' : 'Prized',
+                    prizedAmount: (c.prizedAmount || 0) > 0 ? c.prizedAmount : details.amount,
+                    prizedDate: c.prizedDate || paymentDate,
+                    updatedAt: new Date().toISOString(),
+                  }
+                : c
+            )
+          : prev.chitFunds || [],
+    }));
+
+    if (dupMatches.length > 0) {
+      showToast(
+        `Saved — possible duplicate detected (${describeTransactionMatch(dupMatches[0])})`,
+        'warn'
+      );
+    } else {
+      showToast(
+        userRole === 'owner'
+          ? `Recorded ${category} (${formatINR(details.amount)}) on ${fmtDateHuman(paymentDate)} for ${chit.name}`
+          : `Submitted ${category} (${formatINR(details.amount)}) for ${ownerDisplayName(state.settings)} approval`
+      );
+    }
+  };
+
+  const updateChitTransaction = async (
+    tx: Transaction,
+    chit: ChitFundItem,
+    details: ChitPaymentDetails
+  ) => {
+    const paymentDate = details.date || tx.date || todayISO();
+    const method = details.paymentMethod || tx.paymentMethod || state.settings.banks[0] || 'UPI';
+    const category = details.category || (tx.category === 'Chit Fund Payout' ? 'Chit Fund Payout' : 'Chit Fund');
+    const baseNote = formatPaymentMetaNote({
+      paidBy: details.paidBy || effectiveUserEmail,
+      fromWhom: details.fromWhom,
+      paymentMethod: method,
+      notes: details.notes,
+    });
+    const divVal = Number(details.dividend) || 0;
+    const divTag = divVal > 0 ? `[Dividend: ${divVal}]` : '';
+    const fullNote = [baseNote, divTag, `[Chit: ${chit.name}]`].filter(Boolean).join(' ').trim();
+
+    const patch: Partial<Transaction> = {
+      date: paymentDate,
+      chitInstallmentDate: paymentDate,
+      category,
+      subcategory: tx.subcategory || chit.name,
+      paymentMethod: method,
+      amount: details.amount,
+      notes: fullNote,
+      chitId: tx.chitId || chit.id,
+    };
+
+    if (userRole !== 'owner') {
+      await queueApprovalRequest('edit_transaction', tx.id, {
+        txId: tx.id,
+        name: `${chit.name} · ${category} (${formatINR(details.amount)} · ${paymentDate})`,
+        patch,
+      });
+      return;
+    }
+
+    await commitState((prev) => ({
+      ...prev,
+      transactions: prev.transactions.map((t) =>
+        t.id === tx.id
+          ? {
+              ...t,
+              ...patch,
+              version: (Number(t.version) || 1) + 1,
+              updatedAt: new Date().toISOString(),
+            }
+          : t
+      ),
+    }));
+    showToast(`Updated ${category} (${formatINR(details.amount)}) for ${chit.name}`);
+  };
+
+  const deleteChitTransaction = async (tx: Transaction, chit: ChitFundItem) => {
+    if (userRole !== 'owner') {
+      await queueApprovalRequest('delete_transaction', tx.id, {
+        txId: tx.id,
+        name: `${chit.name} · ${tx.category} (${formatINR(tx.amount)} · ${tx.date})`,
+      });
+      return;
+    }
+    const archive: DeletedRecord = {
+      id: uid(),
+      entityType: 'Transaction',
+      deletedAt: todayISO(),
+      deletedBy: userEmail || state.settings.ownerEmail,
+      recordSnapshot: JSON.stringify(tx),
+    };
+    await commitState((prev) => ({
+      ...prev,
+      transactions: prev.transactions.filter((t) => t.id !== tx.id),
+      deletedRecords: [archive, ...prev.deletedRecords],
+    }));
+    showToast(`Removed ${tx.category} payment from ${chit.name}`);
+  };
+
+  const recordBondPayment = async (bond: BondItem, details: BondPaymentDetails) => {
+    const paymentDate = details.date || todayISO();
+    const method = details.paymentMethod || bond.paymentMethod || state.settings.banks[0] || 'Bank Transfer';
+    const category = details.category || 'Bond Interest';
+    const txType: TransactionType = category === 'Bond Interest' ? 'Income' : 'Investment';
+    const baseNote = formatPaymentMetaNote({
+      paidBy: details.paidBy || bond.paidBy || effectiveUserEmail,
+      fromWhom: details.fromWhom || (bond.issuer ? `${bond.issuer} (Issuer)` : 'Self / Primary Account'),
+      paymentMethod: method,
+      notes: details.notes,
+    });
+    const tdsVal = category === 'Bond Interest' ? Number(details.tds) || 0 : 0;
+    const tdsTag = tdsVal > 0 ? `[TDS: ${tdsVal}]` : '';
+    const fullNote = [baseNote, tdsTag, `[Bond: ${bond.name}]`].filter(Boolean).join(' ').trim();
+
+    const newTx: Transaction = {
+      id: uid(),
+      date: paymentDate,
+      bondPayoutDate: paymentDate,
+      type: txType,
+      category,
+      subcategory: bond.name,
+      paymentMethod: method,
+      amount: details.amount,
+      notes: fullNote,
+      addedBy: effectiveUserEmail,
+      timestamp: new Date().toISOString(),
+      approvalStatus: userRole === 'owner' ? 'approved' : 'pending',
+      visibility: bond.visibility || 'Household',
+      bondId: bond.id,
+      status: 'active',
+      version: 1,
+      updatedAt: new Date().toISOString(),
+    };
+
+    const dupMatches = findDuplicateTransactions(
+      {
+        date: paymentDate,
+        type: txType,
+        category,
+        subcategory: bond.name,
+        amount: details.amount,
+        bondId: bond.id,
+        paymentMethod: method,
+      },
+      latestStateRef.current.transactions,
+      { excludeId: newTx.id, dateWindowDays: 0 }
+    );
+
+    await commitState((prev) => {
+      let nextBonds = prev.bonds || [];
+      if (userRole === 'owner' && category === 'Bond Redemption') {
+        const isMature =
+          Boolean(bond.maturityDate) && paymentDate >= String(bond.maturityDate).slice(0, 10);
+        nextBonds = nextBonds.map((b) =>
+          b.id === bond.id
+            ? {
+                ...b,
+                bondStatus: b.bondStatus === 'Active' ? (isMature ? 'Matured' : 'Sold') : b.bondStatus,
+                soldAmount: (Number(b.soldAmount) || 0) + details.amount,
+                soldDate: paymentDate,
+                updatedAt: new Date().toISOString(),
+              }
+            : b
+        );
+      } else if (userRole === 'owner' && category === 'Bond Purchase') {
+        nextBonds = nextBonds.map((b) => {
+          if (b.id !== bond.id) return b;
+          const prevUnits = Math.max(0, Number(b.units) || 0);
+          const prevCost = prevUnits * Math.max(0, Number(b.purchasePricePerUnit) || 0);
+          const unitPriceRef =
+            Number(b.purchasePricePerUnit) > 0
+              ? Number(b.purchasePricePerUnit)
+              : Number(b.faceValuePerUnit) > 0
+                ? Number(b.faceValuePerUnit)
+                : details.amount;
+          const addedUnits = unitPriceRef > 0 ? details.amount / unitPriceRef : 0;
+          const totalUnits = prevUnits + addedUnits;
+          const weightedAvg = totalUnits > 0 ? (prevCost + details.amount) / totalUnits : b.purchasePricePerUnit;
+          return {
+            ...b,
+            units: Math.round(totalUnits * 10000) / 10000,
+            purchasePricePerUnit: Math.round(weightedAvg * 100) / 100,
+            updatedAt: new Date().toISOString(),
+          };
+        });
+      }
+      return {
+        ...prev,
+        transactions: [newTx, ...prev.transactions],
+        bonds: nextBonds,
+      };
+    });
+
+    if (dupMatches.length > 0) {
+      showToast(
+        `Saved — possible duplicate detected (${describeTransactionMatch(dupMatches[0])})`,
+        'warn'
+      );
+    } else {
+      showToast(
+        userRole === 'owner'
+          ? `Recorded ${category} (${formatINR(details.amount)}) on ${fmtDateHuman(paymentDate)} for ${bond.name}`
+          : `Submitted ${category} (${formatINR(details.amount)}) for ${ownerDisplayName(state.settings)} approval`
+      );
+    }
+  };
+
+  const updateBondTransaction = async (
+    tx: Transaction,
+    bond: BondItem,
+    details: BondPaymentDetails
+  ) => {
+    const paymentDate = details.date || tx.date || todayISO();
+    const method = details.paymentMethod || tx.paymentMethod || state.settings.banks[0] || 'Bank Transfer';
+    const category = details.category || 'Bond Interest';
+    const txType: TransactionType = category === 'Bond Interest' ? 'Income' : 'Investment';
+    const baseNote = formatPaymentMetaNote({
+      paidBy: details.paidBy || effectiveUserEmail,
+      fromWhom: details.fromWhom,
+      paymentMethod: method,
+      notes: details.notes,
+    });
+    const tdsVal = category === 'Bond Interest' ? Number(details.tds) || 0 : 0;
+    const tdsTag = tdsVal > 0 ? `[TDS: ${tdsVal}]` : '';
+    const fullNote = [baseNote, tdsTag, `[Bond: ${bond.name}]`].filter(Boolean).join(' ').trim();
+
+    const patch: Partial<Transaction> = {
+      date: paymentDate,
+      bondPayoutDate: paymentDate,
+      type: txType,
+      category,
+      subcategory: tx.subcategory || bond.name,
+      paymentMethod: method,
+      amount: details.amount,
+      notes: fullNote,
+      bondId: tx.bondId || bond.id,
+    };
+
+    if (userRole !== 'owner') {
+      await queueApprovalRequest('edit_transaction', tx.id, {
+        txId: tx.id,
+        name: `${bond.name} · ${category} (${formatINR(details.amount)} · ${paymentDate})`,
+        patch,
+      });
+      return;
+    }
+
+    await commitState((prev) => ({
+      ...prev,
+      transactions: prev.transactions.map((t) =>
+        t.id === tx.id
+          ? {
+              ...t,
+              ...patch,
+              version: (Number(t.version) || 1) + 1,
+              updatedAt: new Date().toISOString(),
+            }
+          : t
+      ),
+    }));
+    showToast(`Updated ${category} (${formatINR(details.amount)}) for ${bond.name}`);
+  };
+
+  const deleteBondTransaction = async (tx: Transaction, bond: BondItem) => {
+    if (userRole !== 'owner') {
+      await queueApprovalRequest('delete_transaction', tx.id, {
+        txId: tx.id,
+        name: `${bond.name} · ${tx.category} (${formatINR(tx.amount)} · ${tx.date})`,
+      });
+      return;
+    }
+    const archive: DeletedRecord = {
+      id: uid(),
+      entityType: 'Transaction',
+      deletedAt: todayISO(),
+      deletedBy: userEmail || state.settings.ownerEmail,
+      recordSnapshot: JSON.stringify(tx),
+    };
+    await commitState((prev) => ({
+      ...prev,
+      transactions: prev.transactions.filter((t) => t.id !== tx.id),
+      deletedRecords: [archive, ...prev.deletedRecords],
+    }));
+    showToast(`Removed ${tx.category} entry from ${bond.name}`);
+  };
+
   const restoreDeletedRecord = async (rec: DeletedRecord) => {
     let parsed: unknown;
     try {
@@ -1423,11 +2412,26 @@ export default function App() {
     }
     const kind = String(rec.entityType || '').trim().toLowerCase();
     if (kind === 'transaction') {
-      await commitState((prev) => ({
-        ...prev,
-        transactions: [parsed as Transaction, ...prev.transactions],
-        deletedRecords: prev.deletedRecords.filter((d) => d.id !== rec.id),
-      }));
+      const restoredTx = parsed as Transaction;
+      await commitState((prev) => {
+        let nextMf = prev.mfPortfolio;
+        if (restoredTx.mfId && restoredTx.approvalStatus === 'approved') {
+          const isSwp = String(restoredTx.category || '').trim().toLowerCase() === 'mutual fund swp';
+          const sign = isSwp ? -1 : 1;
+          nextMf = prev.mfPortfolio.map((m) => {
+            if (m.id !== restoredTx.mfId) return m;
+            const nav = m.livePrice > 0 ? m.livePrice : m.avgCost;
+            const units = nav > 0 ? (Number(restoredTx.amount) || 0) / nav : 0;
+            return applyMfDelta(m, sign * (Number(restoredTx.amount) || 0), sign * units, nav);
+          });
+        }
+        return {
+          ...prev,
+          transactions: [restoredTx, ...prev.transactions],
+          mfPortfolio: nextMf,
+          deletedRecords: prev.deletedRecords.filter((d) => d.id !== rec.id),
+        };
+      });
     } else if (kind === 'loan') {
       await commitState((prev) => ({
         ...prev,
@@ -1443,7 +2447,7 @@ export default function App() {
     } else if (kind === 'portfolio') {
       await commitState((prev) => ({
         ...prev,
-        portfolio: [parsed as PortfolioItem, ...prev.portfolio],
+        portfolio: dedupePortfolioHoldings([parsed as PortfolioItem, ...prev.portfolio]),
         deletedRecords: prev.deletedRecords.filter((d) => d.id !== rec.id),
       }));
     } else if (kind === 'etf') {
@@ -1456,6 +2460,18 @@ export default function App() {
       await commitState((prev) => ({
         ...prev,
         mfPortfolio: [parsed as MFItem, ...prev.mfPortfolio],
+        deletedRecords: prev.deletedRecords.filter((d) => d.id !== rec.id),
+      }));
+    } else if (kind === 'chit_fund' || kind === 'chit') {
+      await commitState((prev) => ({
+        ...prev,
+        chitFunds: [parsed as ChitFundItem, ...(prev.chitFunds || [])],
+        deletedRecords: prev.deletedRecords.filter((d) => d.id !== rec.id),
+      }));
+    } else if (kind === 'bond') {
+      await commitState((prev) => ({
+        ...prev,
+        bonds: [parsed as BondItem, ...(prev.bonds || [])],
         deletedRecords: prev.deletedRecords.filter((d) => d.id !== rec.id),
       }));
     } else {
@@ -1473,31 +2489,58 @@ export default function App() {
   const sidebarItems: Array<{
     key: TabKey;
     label: string;
+    mobileLabel?: string;
     icon: React.ComponentType<{ className?: string }>;
     ownerOnly?: boolean;
     badge?: number;
   }> = [
     { key: 'assist', label: 'Daily Assist', icon: Bell, ownerOnly: true },
-    { key: 'dashboard', label: 'Dashboard', icon: Home },
-    { key: 'add', label: 'Add Entry', icon: Plus },
-    { key: 'transactions', label: 'Transactions', icon: List, ownerOnly: true },
+    { key: 'dashboard', label: 'Dashboard', mobileLabel: 'Home', icon: Home },
+    { key: 'add', label: 'Add Entry', mobileLabel: 'Add', icon: Plus },
+    { key: 'transactions', label: 'Transactions', mobileLabel: 'Log', icon: List, ownerOnly: true },
     { key: 'groceryList', label: 'Grocery List', icon: ShoppingBasket },
     { key: 'budgets', label: 'Budgets', icon: PiggyBank, ownerOnly: true },
-    { key: 'loans', label: 'Loans', icon: Landmark },
-    { key: 'cards', label: 'Credit Cards', icon: CreditCard, ownerOnly: true },
+    { key: 'loans', label: 'Loans', mobileLabel: 'Loans', icon: Landmark },
     { key: 'reminders', label: 'Reminders', icon: Bell, ownerOnly: true },
-    { key: 'insurance', label: 'Insurance', icon: Landmark, ownerOnly: true },
     { key: 'transport', label: 'Transportation', icon: Compass },
-    { key: 'farm', label: 'Farm', icon: Sprout },
-    { key: 'animals', label: 'Animals', icon: Sprout },
-    { key: 'hatching', label: 'Hatching', icon: Bell },
+    { key: 'farm', label: 'Farm Register', mobileLabel: 'Farm', icon: Sprout },
     { key: 'dailyWork', label: 'Daily Work', icon: Check, ownerOnly: true },
-    { key: 'planner', label: 'Weekly Planner', icon: List, ownerOnly: true },
     { key: 'investments', label: 'Investments', icon: TrendingUp, ownerOnly: true },
-    { key: 'itos', label: 'Market (ITOS)', icon: Compass, ownerOnly: true },
+    { key: 'market', label: 'Market', icon: Compass, ownerOnly: true },
+    { key: 'autoTracker', label: 'Messages & Gmail', icon: Mail },
     { key: 'notifications', label: 'Approvals & Alerts', icon: Bell, ownerOnly: true, badge: pendingCount },
-    { key: 'more', label: 'More & Sync', icon: Menu },
+    { key: 'more', label: 'More & Sync', mobileLabel: 'More', icon: Menu },
   ];
+
+  useEffect(() => {
+    const onGlobalKey = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName || '';
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) {
+        return;
+      }
+      if (e.key === '/') {
+        e.preventDefault();
+        if (canAccessTab('transactions')) {
+          goToTab('transactions');
+        } else if (canAccessTab('commonExpenses')) {
+          goToTab('commonExpenses');
+        }
+        window.setTimeout(() => {
+          const el = document.getElementById('ledger-tx-search') as HTMLInputElement | null;
+          el?.focus();
+        }, 80);
+      } else if (e.key === 'n' || e.key === 'N') {
+        if (canAccessTab('add')) {
+          e.preventDefault();
+          goToTab('add');
+        }
+      }
+    };
+    window.addEventListener('keydown', onGlobalKey);
+    return () => window.removeEventListener('keydown', onGlobalKey);
+  }, [userRole, effectiveUserEmail, state.settings]);
 
   const visibleSidebar = sidebarItems.filter((item) => canAccessTab(item.key));
   const mobileBottomKeys: TabKey[] = (
@@ -1511,14 +2554,11 @@ export default function App() {
       ? [
           { key: 'assist' as TabKey, label: 'Daily Assist' },
           { key: 'dashboard' as TabKey, label: 'Dashboard' },
-          { key: 'transactions' as TabKey, label: 'Log' },
-          { key: 'loans' as TabKey, label: 'Loans' },
           { key: 'farm' as TabKey, label: 'Farm' },
-          { key: 'itos' as TabKey, label: 'Market' },
+          { key: 'market' as TabKey, label: 'Market' },
         ]
       : [
           { key: 'dashboard' as TabKey, label: 'Dashboard' },
-          { key: 'loans' as TabKey, label: 'Loans' },
           { key: 'farm' as TabKey, label: 'Farm' },
           { key: 'groceryList' as TabKey, label: 'Grocery' },
           { key: 'more' as TabKey, label: 'Settings' },
@@ -1575,7 +2615,7 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-screen flex flex-col bg-[#FAF8F3] dark:bg-[#0D131E] text-[#192231] dark:text-[#EEF2F7] transition-colors">
+    <div className="min-h-screen flex flex-col overflow-x-clip bg-[#FAF8F3] dark:bg-[#0D131E] text-[#192231] dark:text-[#EEF2F7] transition-colors">
       <header className="sticky top-0 z-30 bg-white/95 dark:bg-[#131C2B]/95 backdrop-blur-xs border-b border-[#E4DDD0] dark:border-[#27354A]">
         <div className="max-w-[1440px] mx-auto px-4 lg:px-6 h-14 flex items-center justify-between gap-6">
           <button
@@ -1633,7 +2673,9 @@ export default function App() {
           <nav className="space-y-1">
             {visibleSidebar.map((item) => {
               const Icon = item.icon;
-              const active = tab === item.key;
+              const active =
+                tab === item.key ||
+                (item.key === 'transactions' && (tab === 'commonExpenses' || tab === 'ownerExpenses'));
               return (
                 <button
                   key={item.key}
@@ -1660,7 +2702,7 @@ export default function App() {
           </nav>
         </aside>
 
-        <main className="flex-1 min-w-0 p-4 sm:p-6 lg:p-8 pb-24 lg:pb-12">
+        <main className="flex-1 min-w-0 px-4 pt-4 pb-28 sm:px-6 sm:pt-6 lg:px-8 lg:pt-8 lg:pb-12">
           <div className="max-w-[1180px] mx-auto">
             {activePreviewEmail && (
               <div className="mb-4 px-4 py-2.5 rounded-lg border border-[#B87914]/40 bg-[#FDF5E6] dark:bg-[#2C2212] flex flex-wrap items-center justify-between gap-3 text-xs">
@@ -1790,45 +2832,108 @@ export default function App() {
             {toast && (
               <div
                 role="status"
-                className={`mb-5 px-4 py-2.5 rounded-lg border text-xs font-semibold ${
+                className={`fixed top-16 right-4 sm:right-6 z-40 max-w-md px-4 py-2.5 rounded-lg border text-xs font-semibold shadow-lg pointer-events-auto flex items-center gap-2.5 ${
                   toast.tone === 'err'
-                    ? 'bg-[#FCEAEA] dark:bg-[#2B171B] border-[#B83B3B]/30 text-[#B83B3B] dark:text-[#EA7373]'
-                    : 'bg-[#E9F3ED] dark:bg-[#142A21] border-[#2F6647]/30 text-[#2F6647] dark:text-[#57B67D]'
+                    ? 'bg-[#FCEAEA] dark:bg-[#2B171B] border-[#B83B3B]/40 text-[#B83B3B] dark:text-[#EA7373]'
+                    : toast.tone === 'warn'
+                      ? 'bg-[#FDF5E6] dark:bg-[#2C2212] border-[#B87914]/45 text-[#7A4E0B] dark:text-[#F4C46D]'
+                      : 'bg-[#E9F3ED] dark:bg-[#142A21] border-[#2F6647]/40 text-[#2F6647] dark:text-[#57B67D]'
                 }`}
               >
-                {toast.text}
+                {toast.tone === 'warn' && <AlertTriangle className="w-4 h-4 shrink-0" />}
+                <span>{toast.text}</span>
+                {toast.actionLabel && toast.onAction && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const fn = toast.onAction;
+                      setToast(null);
+                      fn?.();
+                    }}
+                    className="ml-1 px-2.5 py-1 rounded bg-[#192231] dark:bg-[#2F6647] text-white text-[11px] font-semibold hover:opacity-90 shrink-0"
+                  >
+                    {toast.actionLabel}
+                  </button>
+                )}
               </div>
             )}
 
-            <WorkspaceErrorBoundary key={tab} onReset={() => goToTab('dashboard')}>
+            <WorkspaceErrorBoundary
+              key={
+                tab === 'add' ||
+                tab === 'transactions' ||
+                tab === 'ownerExpenses' ||
+                tab === 'commonExpenses' ||
+                tab === 'budgets'
+                  ? 'householdMoney'
+                  : tab
+              }
+              onReset={() => goToTab('dashboard')}
+            >
+              <Suspense fallback={<PanelSkeleton />}>
               {tab === 'dashboard' && (
                 <DashboardView
                   state={scopedState}
                   userRole={userRole}
                   allowedModules={allowedModules}
                   goToTab={goToTab}
+                  onAddExpense={() => goToAddWithType('Expense')}
+                  onAddIncome={() => goToAddWithType('Income')}
+                  onSaveBudgets={async (next) => {
+                    await commitState((prev) => ({ ...prev, budgets: next }));
+                    showToast('Home budgets updated');
+                  }}
+                  onSaveFamilyBudgets={async (familyBudgets) => {
+                    await commitState((prev) => ({ ...prev, settings: { ...prev.settings, familyBudgets } }));
+                    showToast('Family budgets updated');
+                  }}
+                  onSaveMemberBudgets={async (memberBudgets) => {
+                    await commitState((prev) => ({ ...prev, settings: { ...prev.settings, memberBudgets } }));
+                    showToast('Member budgets updated');
+                  }}
                 />
               )}
 
-              {tab === 'add' && (
-                <AddTransactionView
-                  settings={scopedState.settings}
-                  loans={scopedState.loans}
-                  mfPortfolio={scopedState.mfPortfolio}
-                  transactions={scopedState.transactions}
+              {(tab === 'add' ||
+                tab === 'transactions' ||
+                tab === 'ownerExpenses' ||
+                tab === 'commonExpenses' ||
+                tab === 'budgets') && (
+                <HouseholdMoneyView
+                  state={scopedState}
                   userEmail={effectiveUserEmail}
                   userRole={userRole}
-                  onAddTransaction={addTransaction}
-                />
-              )}
-
-              {(tab === 'transactions' || tab === 'ownerExpenses' || tab === 'commonExpenses') && (
-                <TransactionsView
-                  transactions={scopedState.transactions}
-                  userRole={userRole}
-                  scope={tab === 'ownerExpenses' ? 'owner' : tab === 'commonExpenses' ? 'common' : 'all'}
+                  allowedModules={allowedModules}
+                  section={
+                    tab === 'add'
+                      ? addInitialType === 'Income'
+                        ? 'addIncome'
+                        : 'addExpense'
+                      : tab === 'ownerExpenses'
+                        ? 'owner'
+                        : tab === 'commonExpenses'
+                          ? 'common'
+                          : tab === 'budgets'
+                            ? 'budgets'
+                            : 'all'
+                  }
                   initialPaymentFilter={cardFilter}
+                  addInitialType={addInitialType}
+                  addDraft={addDraft}
+                  onSelectSection={(next) => {
+                    if (next === 'addExpense') goToAddWithType('Expense');
+                    else if (next === 'addIncome') goToAddWithType('Income');
+                    else if (next === 'owner') goToTab('ownerExpenses');
+                    else if (next === 'common') goToTab('commonExpenses');
+                    else if (next === 'budgets') goToTab('budgets');
+                    else goToTab('transactions');
+                  }}
+                  onAddTransaction={addTransaction}
+                  onUpdateTransaction={updateTransaction}
                   onDeleteTransaction={deleteTransaction}
+                  onBulkDeleteTransactions={bulkDeleteTransactions}
+                  onBulkApproveTransactions={bulkApproveTransactions}
+                  onBulkUpdateCategory={bulkUpdateCategoryTransactions}
                   onRequestDeleteTransaction={(tx) =>
                     queueApprovalRequest('delete_transaction', tx.id, {
                       txId: tx.id,
@@ -1836,7 +2941,20 @@ export default function App() {
                     })
                   }
                   onApproveTransaction={approveTransaction}
-                  onGoAdd={() => goToTab('add')}
+                  onRenewTransaction={goToRenewExpense}
+                  onSaveBudgets={async (next) => {
+                    await commitState((prev) => ({ ...prev, budgets: next }));
+                    showToast('Home budgets updated');
+                  }}
+                  onSaveFamilyBudgets={async (familyBudgets) => {
+                    await commitState((prev) => ({ ...prev, settings: { ...prev.settings, familyBudgets } }));
+                    showToast('Family budgets updated');
+                  }}
+                  onSaveMemberBudgets={async (memberBudgets) => {
+                    await commitState((prev) => ({ ...prev, settings: { ...prev.settings, memberBudgets } }));
+                    showToast('Member budgets updated');
+                  }}
+                  onQueueApproval={queueApprovalRequest}
                 />
               )}
 
@@ -1861,24 +2979,6 @@ export default function App() {
                 />
               )}
 
-              {tab === 'budgets' && (
-                <BudgetsView
-                  budgets={scopedState.budgets}
-                  familyBudgets={scopedState.settings.familyBudgets || {}}
-                  transactions={scopedState.transactions}
-                  userRole={userRole}
-                  onSaveBudgets={async (next) => {
-                    await commitState((prev) => ({ ...prev, budgets: next }));
-                    showToast('Home budgets updated');
-                  }}
-                  onSaveFamilyBudgets={async (familyBudgets) => {
-                    await commitState((prev) => ({ ...prev, settings: { ...prev.settings, familyBudgets } }));
-                    showToast('Family budgets updated');
-                  }}
-                  onQueueApproval={queueApprovalRequest}
-                />
-              )}
-
               {tab === 'loans' && (
                 <LoansView
                   loans={scopedState.loans}
@@ -1887,14 +2987,35 @@ export default function App() {
                   userEmail={effectiveUserEmail}
                   userRole={userRole}
                   onSaveLoan={async (loan) => {
-                    await commitState((prev) => ({ ...prev, loans: [...prev.loans, loan] }));
+                    await commitState((prev) => {
+                      const nextLoans = [...prev.loans, loan];
+                      const synced = reconcileTenureBudgetCategories(
+                        { ...prev, loans: nextLoans },
+                        ['Loan EMI']
+                      );
+                      return {
+                        ...prev,
+                        loans: nextLoans,
+                        budgets: synced.budgets,
+                        settings: synced.settings,
+                      };
+                    });
                     showToast(`Added loan "${loan.name}"`);
                   }}
                   onUpdateLoan={async (updated) => {
-                    await commitState((prev) => ({
-                      ...prev,
-                      loans: prev.loans.map((l) => (l.id === updated.id ? updated : l)),
-                    }));
+                    await commitState((prev) => {
+                      const nextLoans = prev.loans.map((l) => (l.id === updated.id ? updated : l));
+                      const synced = reconcileTenureBudgetCategories(
+                        { ...prev, loans: nextLoans },
+                        ['Loan EMI']
+                      );
+                      return {
+                        ...prev,
+                        loans: nextLoans,
+                        budgets: synced.budgets,
+                        settings: synced.settings,
+                      };
+                    });
                     showToast(`Updated loan "${updated.name}"`);
                   }}
                   onReorderLoans={(ordered) => commitState((prev) => ({ ...prev, loans: ordered }))}
@@ -1931,10 +3052,19 @@ export default function App() {
                               version: 1,
                             }
                           : null;
+                      const nextTransactions = settlementTx
+                        ? [settlementTx, ...prev.transactions]
+                        : prev.transactions;
+                      const synced = reconcileTenureBudgetCategories(
+                        { ...prev, loans: nextLoans, transactions: nextTransactions },
+                        ['Loan EMI']
+                      );
                       return {
                         ...prev,
                         loans: nextLoans,
-                        transactions: settlementTx ? [settlementTx, ...prev.transactions] : prev.transactions,
+                        transactions: nextTransactions,
+                        budgets: synced.budgets,
+                        settings: synced.settings,
                       };
                     });
                     showToast(`Foreclosed loan "${loan.name}"`);
@@ -1950,11 +3080,20 @@ export default function App() {
                       deletedBy: userEmail || state.settings.ownerEmail,
                       recordSnapshot: JSON.stringify(loan),
                     };
-                    await commitState((prev) => ({
-                      ...prev,
-                      loans: prev.loans.filter((l) => l.id !== loan.id),
-                      deletedRecords: [archive, ...prev.deletedRecords],
-                    }));
+                    await commitState((prev) => {
+                      const nextLoans = prev.loans.filter((l) => l.id !== loan.id);
+                      const synced = reconcileTenureBudgetCategories(
+                        { ...prev, loans: nextLoans },
+                        ['Loan EMI']
+                      );
+                      return {
+                        ...prev,
+                        loans: nextLoans,
+                        budgets: synced.budgets,
+                        settings: synced.settings,
+                        deletedRecords: [archive, ...prev.deletedRecords],
+                      };
+                    });
                     showToast('Loan archived to Deleted Records');
                   }}
                   onQueueApproval={queueApprovalRequest}
@@ -2020,8 +3159,8 @@ export default function App() {
                 <InsuranceTransportView
                   mode={tab}
                   userRole={userRole}
-                  policies={state.settings.insurancePolicies as InsurancePolicy[]}
-                  bookings={state.settings.transportBookings as TransportBooking[]}
+                  policies={scopedState.settings.insurancePolicies as InsurancePolicy[]}
+                  bookings={scopedState.settings.transportBookings as TransportBooking[]}
                   onSavePolicies={(insurancePolicies) =>
                     commitState((prev) => ({ ...prev, settings: { ...prev.settings, insurancePolicies } }))
                   }
@@ -2030,7 +3169,7 @@ export default function App() {
                   }
                   onQueueApproval={queueApprovalRequest}
                   onLogTransportExpense={async (booking) => {
-                    await addTransaction({
+                    const dups = await saveTransactionCore({
                       id: uid(),
                       date: booking.travelDate || todayISO(),
                       type: 'Expense',
@@ -2046,31 +3185,33 @@ export default function App() {
                       status: 'active',
                       version: 1,
                     });
-                    showToast('Logged transport booking as Weekend Transport expense');
+                    if (dups.length === 0) {
+                      showToast('Logged transport booking as Weekend Transport expense');
+                    }
                   }}
                 />
               )}
 
-              {tab === 'farm' && (
-                <FarmView
+              {(tab === 'farm' || tab === 'animals' || tab === 'hatching') && (
+                <FarmRegisterView
                   transactions={scopedState.transactions}
                   milkUsers={scopedState.milkUsers}
+                  animalLogs={scopedState.animalLogs}
+                  hatchingRecords={scopedState.hatchingTracker}
+                  settings={scopedState.settings}
                   userEmail={effectiveUserEmail}
                   userRole={userRole}
+                  allowedModules={allowedModules}
+                  initialSection={tab === 'animals' ? 'animals' : tab === 'hatching' ? 'hatching' : 'all'}
                   onAddTransaction={async (tx) => {
-                    await addTransaction(tx);
-                    showToast('Farm activity recorded');
+                    const dups = await saveTransactionCore(tx);
+                    if (dups.length === 0) {
+                      showToast('Farm activity recorded');
+                    }
                   }}
+                  onUpdateTransaction={updateTransaction}
+                  onDeleteTransaction={deleteTransaction}
                   onSaveMilkUsers={(milkUsers) => commitState((prev) => ({ ...prev, milkUsers }))}
-                  onQueueApproval={queueApprovalRequest}
-                />
-              )}
-
-              {tab === 'animals' && (
-                <AnimalRegisterView
-                  transactions={scopedState.transactions}
-                  animalLogs={scopedState.animalLogs}
-                  userRole={userRole}
                   onUpdateAnimalTransaction={async (txId, updates) => {
                     await commitState((prev) => ({
                       ...prev,
@@ -2079,14 +3220,7 @@ export default function App() {
                     showToast('Animal register record updated');
                   }}
                   onSaveAnimalLogs={(animalLogs) => commitState((prev) => ({ ...prev, animalLogs }))}
-                />
-              )}
-
-              {tab === 'hatching' && (
-                <HatchingView
-                  records={scopedState.hatchingTracker}
-                  userRole={userRole}
-                  onSaveRecords={(hatchingTracker) => commitState((prev) => ({ ...prev, hatchingTracker }))}
+                  onSaveHatchingRecords={(hatchingTracker) => commitState((prev) => ({ ...prev, hatchingTracker }))}
                   onQueueApproval={queueApprovalRequest}
                 />
               )}
@@ -2113,8 +3247,19 @@ export default function App() {
                       },
                     }));
                   }}
+                  onToggleReminder={(reminderId) =>
+                    commitState((prev) => ({
+                      ...prev,
+                      reminders: prev.reminders.map((r) =>
+                        r.id === reminderId ? { ...r, completed: !r.completed } : r
+                      ),
+                    }))
+                  }
+                  onRenewTransaction={goToRenewExpense}
                   onRecordLoanPayment={recordLoanPayment}
                   onRecordMFPayment={recordMFPayment}
+                  onRecordChitPayment={recordChitPayment}
+                  onRecordBondPayment={recordBondPayment}
                 />
               )}
 
@@ -2131,7 +3276,7 @@ export default function App() {
                         weeklyWorkPlan,
                       },
                     }));
-                    showToast('Updated Weekly Planner in Google Sheets');
+                    showToast('Updated Weekly Diet & Workout in Google Sheets');
                   }}
                   onScheduleReminders={(items: Reminder[]) =>
                     commitState((prev) => ({ ...prev, reminders: [...items, ...prev.reminders] }))
@@ -2143,9 +3288,38 @@ export default function App() {
                 <ImportStatementView
                   banks={state.settings.banks}
                   userEmail={userEmail || state.settings.ownerEmail}
+                  transactions={scopedState.transactions}
                   onImportTransactions={async (txs) => {
+                    let dupCount = 0;
+                    const seen: Transaction[] = [...latestStateRef.current.transactions];
+                    for (const row of txs) {
+                      if (
+                        findDuplicateTransactions(
+                          {
+                            date: row.date,
+                            type: row.type,
+                            category: row.category,
+                            subcategory: row.subcategory,
+                            amount: row.amount,
+                            paymentMethod: row.paymentMethod,
+                          },
+                          seen,
+                          { excludeId: row.id, dateWindowDays: 0, looseCategoryMatch: true }
+                        ).length > 0
+                      ) {
+                        dupCount += 1;
+                      }
+                      seen.push(row);
+                    }
                     await commitState((prev) => ({ ...prev, transactions: [...txs, ...prev.transactions] }));
-                    showToast(`Imported ${txs.length} transactions`);
+                    if (dupCount > 0) {
+                      showToast(
+                        `Imported ${txs.length} transactions (${dupCount} possible duplicate${dupCount === 1 ? '' : 's'} flagged)`,
+                        'warn'
+                      );
+                    } else {
+                      showToast(`Imported ${txs.length} transactions`);
+                    }
                   }}
                 />
               )}
@@ -2156,31 +3330,108 @@ export default function App() {
                   userEmail={effectiveUserEmail}
                   userRole={userRole}
                   onUpdatePortfolio={(portfolio) => commitState((prev) => ({ ...prev, portfolio }))}
-                  onUpdateMF={(mfPortfolio) => commitState((prev) => ({ ...prev, mfPortfolio }))}
-                  onUpdateETF={(etfPortfolio) => commitState((prev) => ({ ...prev, etfPortfolio }))}
+                  onUpdateMF={(mfPortfolio) =>
+                    commitState((prev) => {
+                      const synced = reconcileTenureBudgetCategories(
+                        { ...prev, mfPortfolio },
+                        ['Mutual Fund SIP']
+                      );
+                      return {
+                        ...prev,
+                        mfPortfolio,
+                        budgets: synced.budgets,
+                        settings: synced.settings,
+                      };
+                    })
+                  }
+                  onUpdateETF={(etfPortfolio) =>
+                    commitState((prev) => {
+                      const synced = reconcileTenureBudgetCategories(
+                        { ...prev, etfPortfolio },
+                        ['ETF SIP']
+                      );
+                      return {
+                        ...prev,
+                        etfPortfolio,
+                        budgets: synced.budgets,
+                        settings: synced.settings,
+                      };
+                    })
+                  }
+                  onUpdateChits={(chitFunds) =>
+                    commitState((prev) => {
+                      const synced = reconcileTenureBudgetCategories(
+                        { ...prev, chitFunds },
+                        ['Chit Fund']
+                      );
+                      return {
+                        ...prev,
+                        chitFunds,
+                        budgets: synced.budgets,
+                        settings: synced.settings,
+                      };
+                    })
+                  }
+                  onUpdateBonds={(bonds) => commitState((prev) => ({ ...prev, bonds }))}
                   onRecordMFPayment={recordMFPayment}
+                  onBulkRecordMFPayments={recordBulkMFPayments}
                   onUpdateMFTransaction={updateMFTransaction}
                   onDeleteMFTransaction={deleteMFTransaction}
-                  onOpenMarketWorkspace={() => goToTab('itos')}
+                  onRecordChitPayment={recordChitPayment}
+                  onUpdateChitTransaction={updateChitTransaction}
+                  onDeleteChitTransaction={deleteChitTransaction}
+                  onRecordBondPayment={recordBondPayment}
+                  onUpdateBondTransaction={updateBondTransaction}
+                  onDeleteBondTransaction={deleteBondTransaction}
+                  onOpenMarketWorkspace={() => goToTab('market')}
                 />
               )}
 
-              {tab === 'itos' && (
+              {tab === 'market' && (
                 <MarketWorkspaceView
                   state={state}
                   onSyncBrokerHoldings={async (incoming) => {
+                    const equityIncoming = incoming
+                      .filter((row) => String(row.assetType || 'Stock').trim().toLowerCase() !== 'bond')
+                      .map((row) => ({
+                        ...row,
+                        symbol: String(row.symbol || '').trim().toUpperCase(),
+                        exchange: normalizeExchange(row.exchange),
+                      }));
                     await commitState((prev) => {
-                      const existingMap = new Map<string, (typeof incoming)[number]>(
-                        prev.portfolio.map((item) => [`${item.exchange}:${item.symbol}`.toUpperCase(), item])
-                      );
-                      for (const row of incoming) {
-                        const k = `${row.exchange}:${row.symbol}`.toUpperCase();
-                        const old = existingMap.get(k);
-                        existingMap.set(k, old ? { ...old, ...row, id: old.id, _formulas: undefined } : row);
+                      const nextList = [...prev.portfolio];
+                      for (const row of equityIncoming) {
+                        const rowSym = row.symbol.trim().toUpperCase();
+                        const rowEx = normalizeExchange(row.exchange);
+                        const matchIdx = nextList.findIndex((item) => {
+                          const itemSym = String(item.symbol || '').trim().toUpperCase();
+                          if (itemSym !== rowSym) return false;
+                          if (normalizeExchange(item.exchange) === rowEx) return true;
+                          const sameQtyAndAvg =
+                            Math.abs((Number(item.quantity) || 0) - (Number(row.quantity) || 0)) <= 0.01 &&
+                            Math.abs((Number(item.avgCost) || 0) - (Number(row.avgCost) || 0)) <= 0.5;
+                          const itemHasNoLive =
+                            (Number(item.livePrice) || 0) <= 0 ||
+                            Math.abs((Number(item.livePrice) || 0) - (Number(item.avgCost) || 0)) <= 0.005;
+                          return sameQtyAndAvg || itemHasNoLive;
+                        });
+                        if (matchIdx >= 0) {
+                          const old = nextList[matchIdx];
+                          nextList[matchIdx] = {
+                            ...old,
+                            ...row,
+                            id: old.id,
+                            targetWeight: row.targetWeight || old.targetWeight || 0,
+                            _formulas: undefined,
+                          };
+                        } else {
+                          nextList.push(row);
+                        }
                       }
-                      return { ...prev, portfolio: Array.from(existingMap.values()) };
+                      const deduped = dedupePortfolioHoldings(nextList);
+                      return { ...prev, portfolio: deduped };
                     });
-                    showToast(`Synced ${incoming.length} live holdings from broker`);
+                    showToast(`Synced ${equityIncoming.length} live holdings from broker`);
                   }}
                   onSyncBrokerMFHoldings={async (incomingMf) => {
                     await commitState((prev) => {
@@ -2220,6 +3471,22 @@ export default function App() {
                 />
               )}
 
+              {tab === 'autoTracker' && (
+                <AutoExpenseTrackerView
+                  transactions={scopedState.transactions}
+                  settings={scopedState.settings}
+                  userEmail={effectiveUserEmail}
+                  userRole={userRole}
+                  googleTokenReady={googleTokenReady}
+                  onConnectGmail={() => handleGoogleSignIn('auto', true)}
+                  onQueueDetectedTransactions={addDetectedTransactions}
+                  onUpdateAndApproveTx={updateAndApproveTx}
+                  onBulkApproveTx={(ids) => bulkApproveTransactions(ids, true)}
+                  onRejectTx={(txId) => approveTransaction(txId, false)}
+                  onOpenAccessSettings={() => goToTab('settings')}
+                />
+              )}
+
               {tab === 'notifications' && (
                 <NotificationsView
                   state={state}
@@ -2247,20 +3514,9 @@ export default function App() {
                   availableSheets={availableSheets}
                   syncAudit={syncAudit}
                   sheetBusy={authLoading || sheetBusy}
-                  offlineQueueCount={0}
+                  offlineQueueCount={offlineQueueCount}
+                  onRetryOfflineSync={() => void flushOfflineQueue()}
                   pendingCount={pendingCount}
-                  theme={theme}
-                  onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
-                  onQuickAdd={async (text) => {
-                    const tx = parseQuickEntryText(text, state.settings, effectiveUserEmail, userRole);
-                    if (!tx) {
-                      const msg = 'Include an amount in Quick Entry (e.g. "450 groceries upi")';
-                      showToast(msg, 'err');
-                      throw new Error(msg);
-                    }
-                    await addTransaction(tx);
-                    showToast(`Quick added ${tx.type}: ${tx.category} (${tx.amount})`);
-                  }}
                   onSignInGoogle={handleGoogleSignIn}
                   onUpdateOAuthClientId={(clientId) => {
                     const saved = setCustomGoogleOAuthClientId(clientId);
@@ -2301,7 +3557,12 @@ export default function App() {
                         latestStateRef.current.settings.spreadsheetId ||
                         '',
                     };
-                    const restored = { ...next, settings: mergedSettings };
+                    const restored = {
+                      ...next,
+                      chitFunds: Array.isArray(next.chitFunds) ? next.chitFunds : [],
+                      bonds: Array.isArray(next.bonds) ? next.bonds : [],
+                      settings: mergedSettings,
+                    };
                     await commitState(() => restored);
                     showToast('Backup restored to Google Sheets');
                   }}
@@ -2317,17 +3578,115 @@ export default function App() {
                       budgets: section === 'budgets' ? {} : prev.budgets,
                       settings:
                         section === 'budgets'
-                          ? { ...prev.settings, familyBudgets: {} }
+                          ? { ...prev.settings, familyBudgets: {}, memberBudgets: {} }
                           : prev.settings,
                       portfolio: section === 'portfolio' ? [] : prev.portfolio,
                       mfPortfolio: section === 'portfolio' ? [] : prev.mfPortfolio,
                       etfPortfolio: section === 'portfolio' ? [] : prev.etfPortfolio,
+                      chitFunds: section === 'portfolio' ? [] : prev.chitFunds || [],
+                      bonds: section === 'portfolio' ? [] : prev.bonds || [],
                     }));
                     showToast(`Cleared ${section} data in Google Sheets`);
                   }}
                   goToTab={goToTab}
                 />
               )}
+
+              {tab === 'settings' && (
+                <SettingsView
+                  state={scopedState}
+                  userRole={userRole}
+                  realUserRole={realUserRole}
+                  userEmail={activePreviewEmail || userEmail}
+                  allowedModules={allowedModules}
+                  previewUserEmail={activePreviewEmail}
+                  onSetPreviewUser={(email) => {
+                    setPreviewUserEmail(email);
+                    showToast(email ? `Previewing access as ${email}` : `Returned to ${ownerDisplayName(state.settings)} access`);
+                  }}
+                  googleTokenReady={googleTokenReady}
+                  sheetConnectError={sheetConnectError}
+                  availableSheets={availableSheets}
+                  syncAudit={syncAudit}
+                  sheetBusy={authLoading || sheetBusy}
+                  offlineQueueCount={offlineQueueCount}
+                  onRetryOfflineSync={() => void flushOfflineQueue()}
+                  pendingCount={pendingCount}
+                  onSignInGoogle={handleGoogleSignIn}
+                  onUpdateOAuthClientId={(clientId) => {
+                    const saved = setCustomGoogleOAuthClientId(clientId);
+                    setSheetConnectError('');
+                    showToast(`Updated Google OAuth Client ID (${saved.slice(0, 18)}...)`);
+                  }}
+                  onSignOutGoogle={handleGoogleSignOut}
+                  onSyncPush={handleSyncPush}
+                  onSyncPull={handleSyncPull}
+                  onAuditSync={handleAuditSync}
+                  onReconcileSyncAll={handleReconcileSyncAll}
+                  onCreateSheet={handleCreateSheet}
+                  onLinkSpreadsheet={handleLinkAndPullSheet}
+                  onRefreshSheets={async () => {
+                    await refreshAvailableSheets();
+                  }}
+                  onBackupDrive={handleBackupDrive}
+                  onUpdateSettings={async (settings) => {
+                    const prevId = extractSpreadsheetId(latestStateRef.current.settings.spreadsheetId);
+                    const nextId = extractSpreadsheetId(settings.spreadsheetId);
+                    const normalizedSettings = { ...settings, spreadsheetId: nextId };
+                    if (nextId && nextId !== prevId) {
+                      await handleLinkAndPullSheet(nextId);
+                      return;
+                    }
+                    await commitState((prev) => ({ ...prev, settings: normalizedSettings }));
+                    if (nextId) {
+                      localStorage.setItem('ledger-spreadsheet-id-v1', nextId);
+                    }
+                    showToast('Settings saved');
+                  }}
+                  onImportFullBackup={async (next) => {
+                    const mergedSettings = {
+                      ...DEFAULT_SETTINGS,
+                      ...(next.settings || {}),
+                      spreadsheetId:
+                        next.settings?.spreadsheetId ||
+                        latestStateRef.current.settings.spreadsheetId ||
+                        '',
+                    };
+                    const restored = {
+                      ...next,
+                      chitFunds: Array.isArray(next.chitFunds) ? next.chitFunds : [],
+                      bonds: Array.isArray(next.bonds) ? next.bonds : [],
+                      settings: mergedSettings,
+                    };
+                    await commitState(() => restored);
+                    showToast('Backup restored to Google Sheets');
+                  }}
+                  onClearSection={async (section) => {
+                    await commitState((prev) => ({
+                      ...prev,
+                      transactions: section === 'transactions' ? [] : prev.transactions,
+                      loans: section === 'loans' ? [] : prev.loans,
+                      reminders: section === 'reminders' ? [] : prev.reminders,
+                      milkUsers: section === 'farm' ? [] : prev.milkUsers,
+                      animalLogs: section === 'farm' ? [] : prev.animalLogs,
+                      hatchingTracker: section === 'farm' ? [] : prev.hatchingTracker,
+                      budgets: section === 'budgets' ? {} : prev.budgets,
+                      settings:
+                        section === 'budgets'
+                          ? { ...prev.settings, familyBudgets: {}, memberBudgets: {} }
+                          : prev.settings,
+                      portfolio: section === 'portfolio' ? [] : prev.portfolio,
+                      mfPortfolio: section === 'portfolio' ? [] : prev.mfPortfolio,
+                      etfPortfolio: section === 'portfolio' ? [] : prev.etfPortfolio,
+                      chitFunds: section === 'portfolio' ? [] : prev.chitFunds || [],
+                      bonds: section === 'portfolio' ? [] : prev.bonds || [],
+                    }));
+                    showToast(`Cleared ${section} data in Google Sheets`);
+                  }}
+                  goToTab={goToTab}
+                />
+              )}
+              </Suspense>
             </WorkspaceErrorBoundary>
           </div>
         </main>
@@ -2346,12 +3705,12 @@ export default function App() {
               key={key}
               type="button"
               onClick={() => goToTab(key)}
-              className={`flex flex-col items-center justify-center py-1 rounded-lg text-[10px] font-semibold transition-colors ${
+              className={`flex flex-col items-center justify-center py-1 rounded-lg text-[11px] leading-tight font-semibold transition-colors ${
                 active ? 'text-[#2F6647] dark:text-[#57B67D]' : 'text-[#535E70] dark:text-[#A6B3C6]'
               }`}
             >
               <Icon className="w-4 h-4 mb-0.5" />
-              <span className="truncate max-w-[64px]">{item.label.split(' ')[0]}</span>
+              <span className="truncate max-w-[64px]">{item.mobileLabel || item.label.split(' ')[0]}</span>
             </button>
           );
         })}

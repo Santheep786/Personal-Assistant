@@ -233,18 +233,94 @@ const DEFAULT_CONDITIONS: ConditionDef[] = [
 // Simple TTL cache for MFAPI.in lookups
 const mfCache = new Map<string, { expiresAt: number; payload: unknown }>();
 
-// Runtime broker OAuth access tokens (held strictly in memory; overrides expired .env tokens on reconnect)
-const brokerRuntimeTokens: { zerodha?: string | null; upstox?: string | null } = {};
-const pendingBrokerStates = new Map<
-  string,
-  { broker: 'zerodha' | 'upstox'; redirectUri: string; expiresAt: number }
->();
+const BROKER_SESSIONS_FILE = path.join(DATA_DIR, 'broker-sessions.json');
 
-const getZerodhaAccessToken = () =>
-  brokerRuntimeTokens.zerodha === null ? '' : brokerRuntimeTokens.zerodha || envStr('ZERODHA_ACCESS_TOKEN');
+interface BrokerSessionRecord {
+  accessToken?: string | null;
+  disconnected?: boolean;
+  userName?: string;
+  verified?: boolean;
+  lastError?: string;
+  updatedAt?: string;
+}
 
-const getUpstoxAccessToken = () =>
-  brokerRuntimeTokens.upstox === null ? '' : brokerRuntimeTokens.upstox || envStr('UPSTOX_ACCESS_TOKEN');
+interface PendingStateRecord {
+  broker: 'zerodha' | 'upstox';
+  redirectUri: string;
+  expiresAt: number;
+}
+
+interface BrokerSessionsStore {
+  zerodha: BrokerSessionRecord;
+  upstox: BrokerSessionRecord;
+  pendingStates: Record<string, PendingStateRecord>;
+}
+
+const brokerStore: BrokerSessionsStore = (() => {
+  const saved = readJsonStore<Partial<BrokerSessionsStore>>(BROKER_SESSIONS_FILE, {});
+  return {
+    zerodha: saved.zerodha || {},
+    upstox: saved.upstox || {},
+    pendingStates: saved.pendingStates || {},
+  };
+})();
+
+const persistBrokerStore = () => {
+  try {
+    writeJsonStore(BROKER_SESSIONS_FILE, brokerStore);
+  } catch {
+    // non-fatal if disk write fails temporarily
+  }
+};
+
+const setBrokerSessionToken = (broker: 'zerodha' | 'upstox', accessToken: string, userName = '') => {
+  brokerStore[broker] = {
+    accessToken,
+    disconnected: false,
+    userName,
+    verified: true,
+    lastError: '',
+    updatedAt: new Date().toISOString(),
+  };
+  persistBrokerStore();
+};
+
+const clearBrokerSession = (broker: 'zerodha' | 'upstox', disconnected: boolean, lastError = '') => {
+  brokerStore[broker] = {
+    accessToken: null,
+    disconnected,
+    userName: '',
+    verified: false,
+    lastError,
+    updatedAt: new Date().toISOString(),
+  };
+  persistBrokerStore();
+};
+
+const updateBrokerVerification = (broker: 'zerodha' | 'upstox', verified: boolean, userName = '', lastError = '') => {
+  brokerStore[broker] = {
+    ...brokerStore[broker],
+    verified,
+    userName: verified ? userName || brokerStore[broker].userName || '' : '',
+    lastError,
+    updatedAt: new Date().toISOString(),
+  };
+  persistBrokerStore();
+};
+
+const getZerodhaAccessToken = () => {
+  const rec = brokerStore.zerodha;
+  if (rec.disconnected) return '';
+  if (rec.accessToken) return rec.accessToken;
+  return envStr('ZERODHA_ACCESS_TOKEN');
+};
+
+const getUpstoxAccessToken = () => {
+  const rec = brokerStore.upstox;
+  if (rec.disconnected) return '';
+  if (rec.accessToken) return rec.accessToken;
+  return envStr('UPSTOX_ACCESS_TOKEN');
+};
 
 const getAppBaseUrl = (): string => {
   const raw = envStr('APP_URL');
@@ -271,16 +347,52 @@ const getHostedCallbackUrl = (broker: 'zerodha' | 'upstox', req?: Request) => {
 
 const getZerodhaCallbackUrl = (req?: Request) => {
   const explicit = envStr('ZERODHA_REDIRECT_URI');
-  if (explicit && /^https:\/\//i.test(explicit)) return explicit;
+  if (explicit && /^https?:\/\//i.test(explicit)) return explicit;
   return getHostedCallbackUrl('zerodha', req);
 };
 
-let upstoxRedirectCache: { apiKey: string; callbackUrl: string; expiresAt: number } | null = null;
+let upstoxRedirectCache: {
+  apiKey: string;
+  callbackUrl: string;
+  hostedAccepted: boolean;
+  expiresAt: number;
+} | null = null;
 
-async function resolveUpstoxCallbackUrl(apiKey: string, req?: Request): Promise<string> {
+async function probeUpstoxRedirectUri(apiKey: string, redirectUri: string): Promise<boolean> {
+  try {
+    const qs = new URLSearchParams({
+      client_id: apiKey,
+      redirect_uri: redirectUri,
+      response_type: 'code',
+      state: 'probe',
+    });
+    const probe = await fetch(`https://api.upstox.com/v2/login/authorization/dialog?${qs.toString()}`, {
+      redirect: 'manual',
+      signal: AbortSignal.timeout(4000),
+    });
+    // Upstox returns 302 redirect to login.upstox.com when client_id + redirect_uri match the app registration
+    return probe.status >= 300 && probe.status < 400;
+  } catch {
+    return false;
+  }
+}
+
+async function resolveUpstoxCallbackUrl(
+  apiKey: string,
+  req?: Request,
+  forceRefresh = false
+): Promise<{ callbackUrl: string; hostedAccepted: boolean }> {
   const hosted = getHostedCallbackUrl('upstox', req);
-  if (upstoxRedirectCache && upstoxRedirectCache.apiKey === apiKey && upstoxRedirectCache.expiresAt > Date.now()) {
-    return upstoxRedirectCache.callbackUrl;
+  if (
+    !forceRefresh &&
+    upstoxRedirectCache &&
+    upstoxRedirectCache.apiKey === apiKey &&
+    upstoxRedirectCache.expiresAt > Date.now()
+  ) {
+    return {
+      callbackUrl: upstoxRedirectCache.callbackUrl,
+      hostedAccepted: upstoxRedirectCache.hostedAccepted,
+    };
   }
 
   const candidates: string[] = [hosted];
@@ -291,45 +403,60 @@ async function resolveUpstoxCallbackUrl(apiKey: string, req?: Request): Promise<
   if (explicit && /^https?:\/\//i.test(explicit) && !candidates.includes(explicit)) {
     candidates.push(explicit);
   }
-  const localFallback = 'http://127.0.0.1:8787/api/upstox/callback';
-  if (!candidates.includes(localFallback)) {
-    candidates.push(localFallback);
+  const fallbacks = [
+    'http://127.0.0.1:8787/api/upstox/callback',
+    'http://localhost:8787/api/upstox/callback',
+    'http://127.0.0.1:3000/api/upstox/callback',
+    'http://localhost:3000/api/upstox/callback',
+  ];
+  for (const fb of fallbacks) {
+    if (!candidates.includes(fb)) candidates.push(fb);
   }
 
   for (const candidate of candidates) {
-    try {
-      const qs = new URLSearchParams({
-        client_id: apiKey,
-        redirect_uri: candidate,
-        response_type: 'code',
-        state: 'probe',
-      });
-      const probe = await fetch(`https://api.upstox.com/v2/login/authorization/dialog?${qs.toString()}`, {
-        redirect: 'manual',
-        signal: AbortSignal.timeout(3500),
-      });
-      // Upstox returns 302 redirect to login.upstox.com when client_id + redirect_uri match the app registration
-      if (probe.status >= 300 && probe.status < 400) {
-        upstoxRedirectCache = {
-          apiKey,
-          callbackUrl: candidate,
-          expiresAt: Date.now() + 60 * 1000,
-        };
-        return candidate;
-      }
-    } catch {
-      // ignore transient timeout and try next candidate
+    const ok = await probeUpstoxRedirectUri(apiKey, candidate);
+    if (ok) {
+      const hostedAccepted = candidate === hosted || candidate === appHosted;
+      upstoxRedirectCache = {
+        apiKey,
+        callbackUrl: candidate,
+        hostedAccepted,
+        expiresAt: Date.now() + 60 * 1000,
+      };
+      return { callbackUrl: candidate, hostedAccepted };
     }
   }
 
-  return explicit && /^https?:\/\//i.test(explicit) ? explicit : hosted;
+  const fallback = explicit && /^https?:\/\//i.test(explicit) ? explicit : hosted;
+  return { callbackUrl: fallback, hostedAccepted: false };
 }
 
 function pruneExpiredStates() {
   const now = Date.now();
-  for (const [k, v] of pendingBrokerStates.entries()) {
-    if (v.expiresAt <= now) pendingBrokerStates.delete(k);
+  let changed = false;
+  for (const [k, v] of Object.entries(brokerStore.pendingStates)) {
+    if (!v || v.expiresAt <= now) {
+      delete brokerStore.pendingStates[k];
+      changed = true;
+    }
   }
+  if (changed) persistBrokerStore();
+}
+
+function setPendingState(state: string, record: PendingStateRecord) {
+  pruneExpiredStates();
+  brokerStore.pendingStates[state] = record;
+  persistBrokerStore();
+}
+
+function consumePendingState(state: string): PendingStateRecord | undefined {
+  pruneExpiredStates();
+  const record = brokerStore.pendingStates[state];
+  if (record) {
+    delete brokerStore.pendingStates[state];
+    persistBrokerStore();
+  }
+  return record;
 }
 
 function escapeHtml(text: string): string {
@@ -341,13 +468,87 @@ function escapeHtml(text: string): string {
     .replace(/'/g, '&#39;');
 }
 
-function renderOAuthCallbackHtml(payload: {
-  type: 'OAUTH_AUTH_SUCCESS';
-  broker: 'zerodha' | 'upstox';
-  ok: boolean;
-  message: string;
-}): string {
+function getAllowedServerEmails(): Set<string> | null {
+  const raw = [envStr('OWNER_EMAIL'), envStr('ALLOWED_USER_EMAILS')]
+    .filter(Boolean)
+    .join(',');
+  if (!raw.trim()) return null;
+  const list = raw
+    .split(',')
+    .map((e) => e.trim().toLowerCase())
+    .filter((e) => e.includes('@'));
+  return list.length > 0 ? new Set(list) : null;
+}
+
+const verifiedGoogleTokenCache = new Map<string, { email: string; expiresAt: number }>();
+
+async function verifyGoogleBearerToken(token: string): Promise<{ ok: true; email: string } | { ok: false; status: number; message: string }> {
+  const clean = token.trim();
+  if (!clean || clean.length < 16) {
+    return { ok: false, status: 401, message: 'Sign in with Google to use AI, broker, and workspace write endpoints.' };
+  }
+  const key = crypto.createHash('sha256').update(clean).digest('hex');
+  const cached = verifiedGoogleTokenCache.get(key);
+  if (cached && cached.expiresAt > Date.now()) {
+    return { ok: true, email: cached.email };
+  }
+
+  try {
+    const resp = await fetch(`https://oauth2.googleapis.com/tokeninfo?access_token=${encodeURIComponent(clean)}`, {
+      signal: AbortSignal.timeout(4500),
+    });
+    if (!resp.ok) {
+      verifiedGoogleTokenCache.delete(key);
+      return { ok: false, status: 401, message: 'Google session expired. Click Connect Sheets to sign in again.' };
+    }
+    const info = (await resp.json()) as { email?: string; email_verified?: string | boolean; expires_in?: string | number };
+    const email = String(info.email || '').trim().toLowerCase();
+    const verified = info.email_verified === true || String(info.email_verified).toLowerCase() === 'true';
+    if (!email || !verified) {
+      return { ok: false, status: 401, message: 'Verified Google account required.' };
+    }
+    const allowed = getAllowedServerEmails();
+    if (allowed && !allowed.has(email)) {
+      return { ok: false, status: 403, message: 'This Google account is not authorized for server actions.' };
+    }
+    const expiresSec = Math.min(300, Math.max(30, Number(info.expires_in) || 180));
+    if (verifiedGoogleTokenCache.size > 200) {
+      verifiedGoogleTokenCache.clear();
+    }
+    verifiedGoogleTokenCache.set(key, { email, expiresAt: Date.now() + expiresSec * 1000 });
+    return { ok: true, email };
+  } catch {
+    return { ok: false, status: 401, message: 'Unable to verify Google sign-in session. Please reconnect Google Sheets.' };
+  }
+}
+
+const requireVerifiedGoogleUser = async (req: Request, res: Response, next: () => void) => {
+  const authHeader = String(req.headers.authorization || '').trim();
+  const token = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '';
+  const result = await verifyGoogleBearerToken(token);
+  if (!result.ok) {
+    return res.status(result.status).json({ error: result.message });
+  }
+  (req as Request & { userEmail?: string }).userEmail = result.email;
+  next();
+};
+
+function istTodayISO(): string {
+  const ist = new Date(Date.now() + 330 * 60 * 1000);
+  return ist.toISOString().slice(0, 10);
+}
+
+function renderOAuthCallbackHtml(
+  payload: {
+    type: 'OAUTH_AUTH_SUCCESS';
+    broker: 'zerodha' | 'upstox';
+    ok: boolean;
+    message: string;
+  },
+  targetOrigin?: string
+): string {
   const safeJson = JSON.stringify(payload).replace(/</g, '\\u003c');
+  const safeOrigin = JSON.stringify(targetOrigin || '').replace(/</g, '\\u003c');
   const safeText = escapeHtml(payload.message);
   return `<!doctype html>
 <html lang="en">
@@ -368,8 +569,9 @@ function renderOAuthCallbackHtml(payload: {
     <script>
       (function () {
         var data = ${safeJson};
-        if (window.opener) {
-          window.opener.postMessage(data, '*');
+        var targetOrigin = ${safeOrigin} || window.location.origin;
+        if (window.opener && targetOrigin) {
+          window.opener.postMessage(data, targetOrigin);
           setTimeout(function () { window.close(); }, 300);
         }
       })();
@@ -380,19 +582,49 @@ function renderOAuthCallbackHtml(payload: {
 
 async function main() {
   const app = express();
+  app.set('trust proxy', true);
   app.use(express.json({ limit: '1mb' }));
 
   // Clean health check
   app.get('/api/health', (_req: Request, res: Response) => {
     const geminiKey = envStr('GEMINI_API_KEY');
+    const zTok = getZerodhaAccessToken();
+    const uTok = getUpstoxAccessToken();
     res.json({
       ok: true,
       geminiConfigured: Boolean(geminiKey && geminiKey !== 'MY_GEMINI_API_KEY'),
       brokers: {
-        zerodha: Boolean(envStr('ZERODHA_API_KEY') && getZerodhaAccessToken()),
-        upstox: Boolean(envStr('UPSTOX_API_KEY') && getUpstoxAccessToken()),
+        zerodha: Boolean(envStr('ZERODHA_API_KEY') && zTok && brokerStore.zerodha.verified !== false),
+        upstox: Boolean(envStr('UPSTOX_API_KEY') && uTok && brokerStore.upstox.verified !== false),
       },
     });
+  });
+
+  // Enforce verified Google OAuth bearer token on private AI, broker account, portfolio, and write routes
+  app.use(
+    [
+      '/api/ai',
+      '/api/portfolio',
+      '/api/zerodha/bond-holdings',
+      '/api/zerodha/mf-holdings',
+      '/api/upstox/analysis',
+      '/api/upstox/options-expiries',
+      '/api/upstox/options-health',
+      '/api/brokers/:broker/complete-redirect',
+      '/api/brokers/:broker/disconnect',
+      '/api/quant-portfolio',
+      '/api/quant-portfolio/holdings',
+      '/api/quant-portfolio/holdings/:id',
+      '/api/quant-portfolio/stock-health',
+      '/api/swing/daily',
+      '/api/swing/live-screen',
+      '/api/swing/backtest',
+    ],
+    requireVerifiedGoogleUser
+  );
+  app.use(['/api/strategies', '/api/strategies/:name', '/api/conditions', '/api/conditions/:name'], (req, res, next) => {
+    if (req.method === 'GET') return next();
+    return requireVerifiedGoogleUser(req, res, next);
   });
 
   // --- Server-Side Gemini AI Endpoint ---
@@ -548,59 +780,215 @@ async function main() {
     }
   });
 
-  // --- Broker Status, OAuth Connection & Live Holdings (never exposes tokens/secrets) ---
+  // --- Broker Status, Connectivity Check, OAuth Connection & Live Holdings (never exposes tokens/secrets) ---
+  const exchangeZerodhaToken = async (requestToken: string) => {
+    const apiKey = envStr('ZERODHA_API_KEY');
+    const apiSecret = envStr('ZERODHA_API_SECRET');
+    if (!apiKey || !apiSecret) {
+      return { ok: false as const, status: 503, message: 'Zerodha API credentials are not configured on the server.' };
+    }
+    const checksum = crypto.createHash('sha256').update(`${apiKey}${requestToken}${apiSecret}`).digest('hex');
+    const tokenRes = await fetch('https://api.kite.trade/session/token', {
+      method: 'POST',
+      headers: {
+        'X-Kite-Version': '3',
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: new URLSearchParams({
+        api_key: apiKey,
+        request_token: requestToken,
+        checksum,
+      }),
+      signal: AbortSignal.timeout(12000),
+    });
+    const json = (await tokenRes.json().catch(() => ({}))) as {
+      data?: { access_token?: string; user_name?: string; user_id?: string };
+      message?: string;
+    };
+    const accessToken = json.data?.access_token;
+    if (!tokenRes.ok || !accessToken) {
+      return {
+        ok: false as const,
+        status: 400,
+        message: json.message || `Zerodha token exchange failed (HTTP ${tokenRes.status}).`,
+      };
+    }
+    const userName = String(json.data?.user_name || json.data?.user_id || '');
+    setBrokerSessionToken('zerodha', accessToken, userName);
+    return { ok: true as const, status: 200, userName };
+  };
+
+  const exchangeUpstoxCode = async (code: string, redirectCandidates: string[]) => {
+    const apiKey = envStr('UPSTOX_API_KEY');
+    const apiSecret = envStr('UPSTOX_API_SECRET');
+    if (!apiKey || !apiSecret) {
+      return { ok: false as const, status: 503, message: 'Upstox API credentials are not configured on the server.' };
+    }
+    const tried = new Set<string>();
+    let lastError = 'Upstox token exchange failed.';
+    for (const redirectUri of redirectCandidates) {
+      if (!redirectUri || tried.has(redirectUri)) continue;
+      tried.add(redirectUri);
+      const tokenRes = await fetch('https://api.upstox.com/v2/login/authorization/token', {
+        method: 'POST',
+        headers: {
+          Accept: 'application/json',
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        body: new URLSearchParams({
+          code,
+          client_id: apiKey,
+          client_secret: apiSecret,
+          redirect_uri: redirectUri,
+          grant_type: 'authorization_code',
+        }),
+        signal: AbortSignal.timeout(12000),
+      });
+      const json = (await tokenRes.json().catch(() => ({}))) as {
+        access_token?: string;
+        user_name?: string;
+        user_id?: string;
+        errors?: Array<{ message?: string; errorCode?: string; error_code?: string }>;
+      };
+      const accessToken = json.access_token;
+      if (tokenRes.ok && accessToken) {
+        const userName = String(json.user_name || json.user_id || '');
+        setBrokerSessionToken('upstox', accessToken, userName);
+        return { ok: true as const, status: 200, userName, usedRedirectUri: redirectUri };
+      }
+      lastError = json.errors?.[0]?.message || `Upstox token exchange failed (HTTP ${tokenRes.status}).`;
+      const errCode = json.errors?.[0]?.errorCode || json.errors?.[0]?.error_code || '';
+      const isRedirectMismatch = errCode === 'UDAPI100068' || /redirect/i.test(lastError);
+      if (!isRedirectMismatch) {
+        return { ok: false as const, status: 400, message: lastError };
+      }
+    }
+    return { ok: false as const, status: 400, message: lastError };
+  };
+
+  const extractRedirectInput = (rawInput: string, broker: 'zerodha' | 'upstox') => {
+    const cleaned = rawInput.trim();
+    let parsedUrl: URL | null = null;
+    let extractedTokenOrCode = '';
+    let detectedBroker: 'zerodha' | 'upstox' | null = null;
+
+    if (/^https?:\/\//i.test(cleaned)) {
+      try {
+        parsedUrl = new URL(cleaned);
+      } catch {
+        return { error: 'Invalid URL. Copy the full address from the popup browser bar.' };
+      }
+    } else if (/^(localhost|127\.0\.0\.1|[a-z0-9.-]+\.[a-z]{2,})(:\d+)?(\/|\?)/i.test(cleaned)) {
+      const scheme = /^(localhost|127\.0\.0\.1)/i.test(cleaned) ? 'http://' : 'https://';
+      try {
+        parsedUrl = new URL(`${scheme}${cleaned}`);
+      } catch {
+        return { error: 'Invalid callback URL format.' };
+      }
+    } else if (cleaned.includes('?')) {
+      const queryPart = cleaned.slice(cleaned.indexOf('?') + 1);
+      const qs = new URLSearchParams(queryPart);
+      if (qs.get('request_token')) {
+        detectedBroker = 'zerodha';
+        extractedTokenOrCode = (qs.get('request_token') || '').trim();
+      } else if (qs.get('code')) {
+        detectedBroker = 'upstox';
+        extractedTokenOrCode = (qs.get('code') || '').trim();
+      }
+    } else if (cleaned.includes('request_token=') || cleaned.includes('code=')) {
+      const qs = new URLSearchParams(cleaned.replace(/^\?/, ''));
+      if (qs.get('request_token')) {
+        detectedBroker = 'zerodha';
+        extractedTokenOrCode = (qs.get('request_token') || '').trim();
+      } else if (qs.get('code')) {
+        detectedBroker = 'upstox';
+        extractedTokenOrCode = (qs.get('code') || '').trim();
+      }
+    } else {
+      extractedTokenOrCode = cleaned;
+    }
+
+    if (parsedUrl) {
+      if (parsedUrl.searchParams.get('request_token')) detectedBroker = 'zerodha';
+      else if (parsedUrl.searchParams.get('code')) detectedBroker = 'upstox';
+    }
+
+    const effectiveBroker = detectedBroker || broker;
+    const tokenOrCode = parsedUrl
+      ? (effectiveBroker === 'zerodha'
+          ? parsedUrl.searchParams.get('request_token') || ''
+          : parsedUrl.searchParams.get('code') || ''
+        ).trim()
+      : extractedTokenOrCode;
+    const state = parsedUrl ? (parsedUrl.searchParams.get('state') || '').trim() : '';
+
+    return { parsedUrl, tokenOrCode, state, effectiveBroker };
+  };
+
   app.get('/api/brokers', async (req: Request, res: Response) => {
+    const zerodhaKey = envStr('ZERODHA_API_KEY');
     const zerodhaToken = getZerodhaAccessToken();
-    const upstoxToken = getUpstoxAccessToken();
     const upstoxKey = envStr('UPSTOX_API_KEY');
+    const upstoxToken = getUpstoxAccessToken();
     const upstoxConfigured = Boolean(upstoxKey && envStr('UPSTOX_API_SECRET'));
-    const upstoxActiveCallback = upstoxConfigured
+    const upstoxResolved = upstoxConfigured
       ? await resolveUpstoxCallbackUrl(upstoxKey, req)
-      : getHostedCallbackUrl('upstox', req);
+      : { callbackUrl: getHostedCallbackUrl('upstox', req), hostedAccepted: false };
 
     const status = {
       zerodha: {
-        configured: Boolean(envStr('ZERODHA_API_KEY') && envStr('ZERODHA_API_SECRET')),
+        configured: Boolean(zerodhaKey && envStr('ZERODHA_API_SECRET')),
         connected: false,
         userName: '',
         callbackUrl: getZerodhaCallbackUrl(req),
         hostedCallbackUrl: getHostedCallbackUrl('zerodha', req),
+        usesLocalRedirect: /^https?:\/\/(127\.0\.0\.1|localhost)(:|\/|$)/i.test(getZerodhaCallbackUrl(req)),
         note: 'Connect your Zerodha Kite account using server-configured Kite Connect credentials.',
       },
       upstox: {
         configured: upstoxConfigured,
         connected: false,
         userName: '',
-        callbackUrl: upstoxActiveCallback,
+        callbackUrl: upstoxResolved.callbackUrl,
         hostedCallbackUrl: getHostedCallbackUrl('upstox', req),
+        hostedCallbackAccepted: upstoxResolved.hostedAccepted,
+        usesLocalRedirect: /^https?:\/\/(127\.0\.0\.1|localhost)(:|\/|$)/i.test(upstoxResolved.callbackUrl),
         note: 'Connect your Upstox account using server-configured Upstox OAuth credentials.',
       },
     };
 
-    if (envStr('ZERODHA_API_KEY') && zerodhaToken) {
+    if (zerodhaKey && zerodhaToken) {
       try {
         const r = await fetch('https://api.kite.trade/user/profile', {
           headers: {
             'X-Kite-Version': '3',
-            Authorization: `token ${envStr('ZERODHA_API_KEY')}:${zerodhaToken}`,
+            Authorization: `token ${zerodhaKey}:${zerodhaToken}`,
           },
           signal: AbortSignal.timeout(6000),
         });
+        const json = (await r.json().catch(() => ({}))) as {
+          data?: { user_name?: string; user_id?: string };
+          message?: string;
+        };
         if (r.ok) {
-          const json = (await r.json()) as { data?: { user_name?: string; user_id?: string } };
+          const userName = String(json.data?.user_name || json.data?.user_id || '');
           status.zerodha.connected = true;
-          status.zerodha.userName = String(json.data?.user_name || json.data?.user_id || '');
-          status.zerodha.note = status.zerodha.userName
-            ? `Connected as ${status.zerodha.userName}.`
-            : 'Connected to Zerodha Kite.';
+          status.zerodha.userName = userName;
+          status.zerodha.note = userName ? `Connected as ${userName}.` : 'Connected to Zerodha Kite.';
+          updateBrokerVerification('zerodha', true, userName, '');
         } else {
-          status.zerodha.note = `Session returned HTTP ${r.status}. Click Connect Zerodha to refresh.`;
+          const errMsg = json.message ? ` (${json.message})` : '';
+          status.zerodha.note = `Daily session expired or invalid (HTTP ${r.status}${errMsg}). Click Connect Zerodha Kite to sign in again.`;
+          updateBrokerVerification('zerodha', false, '', status.zerodha.note);
         }
       } catch {
         status.zerodha.note = 'Unable to reach Kite profile endpoint.';
+        updateBrokerVerification('zerodha', false, '', status.zerodha.note);
       }
     } else if (!status.zerodha.configured) {
       status.zerodha.note = 'Set ZERODHA_API_KEY and ZERODHA_API_SECRET in server environment secrets.';
+    } else if (brokerStore.zerodha.disconnected) {
+      status.zerodha.note = 'Disconnected for this session. Click Connect Zerodha Kite to sign in.';
     }
 
     if (upstoxToken) {
@@ -612,24 +1000,198 @@ async function main() {
           },
           signal: AbortSignal.timeout(6000),
         });
+        const json = (await r.json().catch(() => ({}))) as {
+          data?: { user_name?: string; user_id?: string };
+          errors?: Array<{ message?: string }>;
+        };
         if (r.ok) {
-          const json = (await r.json()) as { data?: { user_name?: string; user_id?: string } };
+          const userName = String(json.data?.user_name || json.data?.user_id || '');
           status.upstox.connected = true;
-          status.upstox.userName = String(json.data?.user_name || json.data?.user_id || '');
-          status.upstox.note = status.upstox.userName
-            ? `Connected as ${status.upstox.userName}.`
-            : 'Connected to Upstox.';
+          status.upstox.userName = userName;
+          status.upstox.note = userName ? `Connected as ${userName}.` : 'Connected to Upstox.';
+          updateBrokerVerification('upstox', true, userName, '');
         } else {
-          status.upstox.note = `Session returned HTTP ${r.status}. Click Connect Upstox to refresh.`;
+          const errMsg = json.errors?.[0]?.message ? ` (${json.errors[0].message})` : '';
+          status.upstox.note = `Daily session expired or invalid (HTTP ${r.status}${errMsg}). Click Connect Upstox to sign in again.`;
+          updateBrokerVerification('upstox', false, '', status.upstox.note);
         }
       } catch {
         status.upstox.note = 'Unable to reach Upstox profile endpoint.';
+        updateBrokerVerification('upstox', false, '', status.upstox.note);
       }
     } else if (!status.upstox.configured) {
       status.upstox.note = 'Set UPSTOX_API_KEY and UPSTOX_API_SECRET in server environment secrets.';
+    } else if (brokerStore.upstox.disconnected) {
+      status.upstox.note = 'Disconnected for this session. Click Connect Upstox to sign in.';
     }
 
     res.json(status);
+  });
+
+  app.get('/api/brokers/check', async (req: Request, res: Response) => {
+    const zerodhaKey = envStr('ZERODHA_API_KEY');
+    const zerodhaSecret = envStr('ZERODHA_API_SECRET');
+    const zerodhaToken = getZerodhaAccessToken();
+    const zerodhaConfigured = Boolean(zerodhaKey && zerodhaSecret);
+    const zerodhaHostedCb = getHostedCallbackUrl('zerodha', req);
+    const zerodhaActiveCb = getZerodhaCallbackUrl(req);
+
+    const upstoxKey = envStr('UPSTOX_API_KEY');
+    const upstoxSecret = envStr('UPSTOX_API_SECRET');
+    const upstoxToken = getUpstoxAccessToken();
+    const upstoxConfigured = Boolean(upstoxKey && upstoxSecret);
+    const upstoxHostedCb = getHostedCallbackUrl('upstox', req);
+    const upstoxResolved = upstoxConfigured
+      ? await resolveUpstoxCallbackUrl(upstoxKey, req, true)
+      : { callbackUrl: upstoxHostedCb, hostedAccepted: false };
+
+    const checkZerodha = async () => {
+      let oauthReachable = false;
+      let oauthNote = 'Credentials missing';
+      if (zerodhaConfigured) {
+        try {
+          const p = await fetch(
+            `https://kite.zerodha.com/connect/login?${new URLSearchParams({ v: '3', api_key: zerodhaKey })}`,
+            { redirect: 'manual', signal: AbortSignal.timeout(5000) }
+          );
+          oauthReachable = p.status >= 200 && p.status < 400;
+          oauthNote = oauthReachable
+            ? 'Kite login gateway reachable (make sure Kite Developer Console Redirect URL matches Hosted Callback URL).'
+            : `Kite login returned HTTP ${p.status}.`;
+        } catch {
+          oauthNote = 'Unable to reach kite.zerodha.com.';
+        }
+      }
+
+      let sessionValid = false;
+      let holdingsOk = false;
+      let mfOk = false;
+      let userName = '';
+      let sessionNote = zerodhaConfigured ? 'Not signed in today. Click Connect Zerodha Kite.' : 'Credentials not configured.';
+
+      if (zerodhaKey && zerodhaToken) {
+        const headers = {
+          'X-Kite-Version': '3',
+          Authorization: `token ${zerodhaKey}:${zerodhaToken}`,
+        };
+        try {
+          const [profRes, holdRes, mfRes] = await Promise.all([
+            fetch('https://api.kite.trade/user/profile', { headers, signal: AbortSignal.timeout(6000) }),
+            fetch('https://api.kite.trade/portfolio/holdings', { headers, signal: AbortSignal.timeout(6000) }),
+            fetch('https://api.kite.trade/mf/holdings', { headers, signal: AbortSignal.timeout(6000) }),
+          ]);
+          const profJson = (await profRes.json().catch(() => ({}))) as {
+            data?: { user_name?: string; user_id?: string };
+            message?: string;
+          };
+          sessionValid = profRes.ok;
+          holdingsOk = holdRes.ok;
+          mfOk = mfRes.ok;
+          if (profRes.ok) {
+            userName = String(profJson.data?.user_name || profJson.data?.user_id || '');
+            sessionNote = `Active session verified (${userName || 'Zerodha Kite'}).`;
+            updateBrokerVerification('zerodha', true, userName, '');
+          } else {
+            sessionNote = `Session invalid/expired (HTTP ${profRes.status}${profJson.message ? `: ${profJson.message}` : ''}). Reconnect needed.`;
+            updateBrokerVerification('zerodha', false, '', sessionNote);
+          }
+        } catch {
+          sessionNote = 'Unable to reach api.kite.trade.';
+        }
+      }
+
+      return {
+        configured: zerodhaConfigured,
+        oauthReachable,
+        oauthNote,
+        hostedCallbackUrl: zerodhaHostedCb,
+        activeCallbackUrl: zerodhaActiveCb,
+        sessionValid,
+        holdingsOk,
+        secondaryOk: mfOk,
+        secondaryLabel: 'MF Holdings',
+        userName,
+        sessionNote,
+      };
+    };
+
+    const checkUpstox = async () => {
+      let oauthReachable = false;
+      let oauthNote = 'Credentials missing';
+      if (upstoxConfigured) {
+        const activeOk = await probeUpstoxRedirectUri(upstoxKey, upstoxResolved.callbackUrl);
+        oauthReachable = activeOk;
+        if (upstoxResolved.hostedAccepted) {
+          oauthNote = 'Upstox login reachable and Hosted Callback URL is accepted for 1-click popup sign-in.';
+        } else if (activeOk) {
+          oauthNote = `Upstox Developer Console currently rejects the hosted URL (UDAPI100068) and expects ${upstoxResolved.callbackUrl}. Update Upstox Redirect URI to the Hosted Callback URL for 1-click sign-in, or use manual paste after login.`;
+        } else {
+          oauthNote = 'Upstox rejected tested redirect URIs (UDAPI100068). Copy the Hosted Callback URL into your Upstox Developer app.';
+        }
+      }
+
+      let sessionValid = false;
+      let holdingsOk = false;
+      let quotesOk = false;
+      let userName = '';
+      let sessionNote = upstoxConfigured ? 'Not signed in today. Click Connect Upstox.' : 'Credentials not configured.';
+
+      if (upstoxToken) {
+        const headers = {
+          Accept: 'application/json',
+          Authorization: `Bearer ${upstoxToken}`,
+        };
+        try {
+          const [profRes, holdRes, quoteRes] = await Promise.all([
+            fetch('https://api.upstox.com/v2/user/profile', { headers, signal: AbortSignal.timeout(6000) }),
+            fetch('https://api.upstox.com/v2/portfolio/long-term-holdings', { headers, signal: AbortSignal.timeout(6000) }),
+            fetch(
+              `https://api.upstox.com/v2/market-quote/ohlc?${new URLSearchParams({
+                instrument_key: 'NSE_INDEX|Nifty 50',
+                interval: '1d',
+              })}`,
+              { headers, signal: AbortSignal.timeout(6000) }
+            ),
+          ]);
+          const profJson = (await profRes.json().catch(() => ({}))) as {
+            data?: { user_name?: string; user_id?: string };
+            errors?: Array<{ message?: string }>;
+          };
+          sessionValid = profRes.ok;
+          holdingsOk = holdRes.ok;
+          quotesOk = quoteRes.ok;
+          if (profRes.ok) {
+            userName = String(profJson.data?.user_name || profJson.data?.user_id || '');
+            sessionNote = `Active session verified (${userName || 'Upstox'}).`;
+            updateBrokerVerification('upstox', true, userName, '');
+          } else {
+            const errMsg = profJson.errors?.[0]?.message;
+            sessionNote = `Session invalid/expired (HTTP ${profRes.status}${errMsg ? `: ${errMsg}` : ''}). Reconnect needed.`;
+            updateBrokerVerification('upstox', false, '', sessionNote);
+          }
+        } catch {
+          sessionNote = 'Unable to reach api.upstox.com.';
+        }
+      }
+
+      return {
+        configured: upstoxConfigured,
+        oauthReachable,
+        hostedCallbackAccepted: upstoxResolved.hostedAccepted,
+        oauthNote,
+        hostedCallbackUrl: upstoxHostedCb,
+        activeCallbackUrl: upstoxResolved.callbackUrl,
+        sessionValid,
+        holdingsOk,
+        secondaryOk: quotesOk,
+        secondaryLabel: 'Live OHLC Quotes',
+        userName,
+        sessionNote,
+      };
+    };
+
+    const [zerodha, upstox] = await Promise.all([checkZerodha(), checkUpstox()]);
+    res.json({ checkedAt: new Date().toISOString(), zerodha, upstox });
   });
 
   app.get('/api/zerodha/auth-url', (req: Request, res: Response) => {
@@ -638,13 +1200,12 @@ async function main() {
     if (!apiKey || !apiSecret) {
       return res.status(503).json({ error: 'Zerodha API credentials are not configured on the server.' });
     }
-    pruneExpiredStates();
     const state = crypto.randomBytes(24).toString('hex');
     const callbackUrl = getZerodhaCallbackUrl(req);
-    pendingBrokerStates.set(state, {
+    setPendingState(state, {
       broker: 'zerodha',
       redirectUri: callbackUrl,
-      expiresAt: Date.now() + 10 * 60 * 1000,
+      expiresAt: Date.now() + 15 * 60 * 1000,
     });
     const params = new URLSearchParams({
       v: '3',
@@ -659,25 +1220,23 @@ async function main() {
     });
   });
 
-  app.get(['/api/zerodha/callback', '/api/zerodha/callback/'], async (req: Request, res: Response) => {
+  const handleZerodhaCallback = async (req: Request, res: Response) => {
     const requestToken = String(req.query.request_token || '').trim();
     const statusParam = String(req.query.status || '').trim();
     const stateParam = String(req.query.state || '').trim();
 
     if (stateParam) {
-      pruneExpiredStates();
-      const pending = pendingBrokerStates.get(stateParam);
-      if (!pending || pending.broker !== 'zerodha') {
+      const pending = consumePendingState(stateParam);
+      if (pending && pending.broker !== 'zerodha') {
         return res.status(400).send(
           renderOAuthCallbackHtml({
             type: 'OAUTH_AUTH_SUCCESS',
             broker: 'zerodha',
             ok: false,
-            message: 'Zerodha login session expired. Please try connecting again.',
+            message: 'Broker login state mismatch. Please try connecting Zerodha again.',
           })
         );
       }
-      pendingBrokerStates.delete(stateParam);
     }
 
     if (statusParam === 'error' || !requestToken) {
@@ -691,56 +1250,24 @@ async function main() {
       );
     }
 
-    const apiKey = envStr('ZERODHA_API_KEY');
-    const apiSecret = envStr('ZERODHA_API_SECRET');
-    if (!apiKey || !apiSecret) {
-      return res.status(503).send(
-        renderOAuthCallbackHtml({
-          type: 'OAUTH_AUTH_SUCCESS',
-          broker: 'zerodha',
-          ok: false,
-          message: 'Zerodha API credentials are not configured on the server.',
-        })
-      );
-    }
-
     try {
-      const checksum = crypto.createHash('sha256').update(`${apiKey}${requestToken}${apiSecret}`).digest('hex');
-      const tokenRes = await fetch('https://api.kite.trade/session/token', {
-        method: 'POST',
-        headers: {
-          'X-Kite-Version': '3',
-          'Content-Type': 'application/x-www-form-urlencoded',
-        },
-        body: new URLSearchParams({
-          api_key: apiKey,
-          request_token: requestToken,
-          checksum,
-        }),
-        signal: AbortSignal.timeout(12000),
-      });
-      const json = (await tokenRes.json().catch(() => ({}))) as {
-        data?: { access_token?: string };
-        message?: string;
-      };
-      const accessToken = json.data?.access_token;
-      if (!tokenRes.ok || !accessToken) {
-        return res.status(400).send(
+      const result = await exchangeZerodhaToken(requestToken);
+      if (!result.ok) {
+        return res.status(result.status).send(
           renderOAuthCallbackHtml({
             type: 'OAUTH_AUTH_SUCCESS',
             broker: 'zerodha',
             ok: false,
-            message: json.message || `Zerodha token exchange failed (HTTP ${tokenRes.status}).`,
+            message: result.message,
           })
         );
       }
-      brokerRuntimeTokens.zerodha = accessToken;
       return res.send(
         renderOAuthCallbackHtml({
           type: 'OAUTH_AUTH_SUCCESS',
           broker: 'zerodha',
           ok: true,
-          message: 'Zerodha Kite connected successfully. Closing window...',
+          message: `Zerodha Kite connected${result.userName ? ` as ${result.userName}` : ''}. Closing window...`,
         })
       );
     } catch {
@@ -753,7 +1280,12 @@ async function main() {
         })
       );
     }
-  });
+  };
+
+  app.get(
+    ['/api/zerodha/callback', '/api/zerodha/callback/', '/auth/zerodha/callback', '/auth/zerodha/callback/'],
+    handleZerodhaCallback
+  );
 
   app.get('/api/upstox/auth-url', async (req: Request, res: Response) => {
     const apiKey = envStr('UPSTOX_API_KEY');
@@ -761,45 +1293,43 @@ async function main() {
     if (!apiKey || !apiSecret) {
       return res.status(503).json({ error: 'Upstox API credentials are not configured on the server.' });
     }
-    pruneExpiredStates();
     const state = crypto.randomBytes(24).toString('hex');
-    const callbackUrl = await resolveUpstoxCallbackUrl(apiKey, req);
-    pendingBrokerStates.set(state, {
+    const resolved = await resolveUpstoxCallbackUrl(apiKey, req);
+    setPendingState(state, {
       broker: 'upstox',
-      redirectUri: callbackUrl,
-      expiresAt: Date.now() + 10 * 60 * 1000,
+      redirectUri: resolved.callbackUrl,
+      expiresAt: Date.now() + 15 * 60 * 1000,
     });
     const params = new URLSearchParams({
       client_id: apiKey,
-      redirect_uri: callbackUrl,
+      redirect_uri: resolved.callbackUrl,
       response_type: 'code',
       state,
     });
     res.json({
       url: `https://api.upstox.com/v2/login/authorization/dialog?${params.toString()}`,
-      callbackUrl,
+      callbackUrl: resolved.callbackUrl,
       hostedCallbackUrl: getHostedCallbackUrl('upstox', req),
-      usesLocalRedirect: /^https?:\/\/(127\.0\.0\.1|localhost)(:|\/|$)/i.test(callbackUrl),
+      hostedCallbackAccepted: resolved.hostedAccepted,
+      usesLocalRedirect: /^https?:\/\/(127\.0\.0\.1|localhost)(:|\/|$)/i.test(resolved.callbackUrl),
     });
   });
 
-  app.get(['/api/upstox/callback', '/api/upstox/callback/'], async (req: Request, res: Response) => {
+  const handleUpstoxCallback = async (req: Request, res: Response) => {
     const code = String(req.query.code || '').trim();
     const stateParam = String(req.query.state || '').trim();
 
-    pruneExpiredStates();
-    const pending = stateParam ? pendingBrokerStates.get(stateParam) : undefined;
-    if (!pending || pending.broker !== 'upstox') {
+    const pending = stateParam ? consumePendingState(stateParam) : undefined;
+    if (stateParam && pending && pending.broker !== 'upstox') {
       return res.status(400).send(
         renderOAuthCallbackHtml({
           type: 'OAUTH_AUTH_SUCCESS',
           broker: 'upstox',
           ok: false,
-          message: 'Upstox login state is invalid or expired. Please try connecting again.',
+          message: 'Upstox login state mismatch. Please try connecting again.',
         })
       );
     }
-    pendingBrokerStates.delete(stateParam);
 
     if (!code) {
       return res.status(400).send(
@@ -813,56 +1343,33 @@ async function main() {
     }
 
     const apiKey = envStr('UPSTOX_API_KEY');
-    const apiSecret = envStr('UPSTOX_API_SECRET');
-    if (!apiKey || !apiSecret) {
-      return res.status(503).send(
-        renderOAuthCallbackHtml({
-          type: 'OAUTH_AUTH_SUCCESS',
-          broker: 'upstox',
-          ok: false,
-          message: 'Upstox API credentials are not configured on the server.',
-        })
-      );
-    }
+    const resolved = apiKey ? await resolveUpstoxCallbackUrl(apiKey, req) : null;
+    const candidates = [
+      pending?.redirectUri || '',
+      getHostedCallbackUrl('upstox', req),
+      `${getAppBaseUrl()}/api/upstox/callback`,
+      resolved?.callbackUrl || '',
+      envStr('UPSTOX_REDIRECT_URI'),
+    ].filter(Boolean);
 
     try {
-      const tokenRes = await fetch('https://api.upstox.com/v2/login/authorization/token', {
-        method: 'POST',
-        headers: {
-          Accept: 'application/json',
-          'Content-Type': 'application/x-www-form-urlencoded',
-        },
-        body: new URLSearchParams({
-          code,
-          client_id: apiKey,
-          client_secret: apiSecret,
-          redirect_uri: pending.redirectUri,
-          grant_type: 'authorization_code',
-        }),
-        signal: AbortSignal.timeout(12000),
-      });
-      const json = (await tokenRes.json().catch(() => ({}))) as {
-        access_token?: string;
-        errors?: Array<{ message?: string }>;
-      };
-      const accessToken = json.access_token;
-      if (!tokenRes.ok || !accessToken) {
-        return res.status(400).send(
+      const result = await exchangeUpstoxCode(code, candidates);
+      if (!result.ok) {
+        return res.status(result.status).send(
           renderOAuthCallbackHtml({
             type: 'OAUTH_AUTH_SUCCESS',
             broker: 'upstox',
             ok: false,
-            message: json.errors?.[0]?.message || `Upstox token exchange failed (HTTP ${tokenRes.status}).`,
+            message: result.message,
           })
         );
       }
-      brokerRuntimeTokens.upstox = accessToken;
       return res.send(
         renderOAuthCallbackHtml({
           type: 'OAUTH_AUTH_SUCCESS',
           broker: 'upstox',
           ok: true,
-          message: 'Upstox connected successfully. Closing window...',
+          message: `Upstox connected${result.userName ? ` as ${result.userName}` : ''}. Closing window...`,
         })
       );
     } catch {
@@ -875,11 +1382,30 @@ async function main() {
         })
       );
     }
+  };
+
+  app.get(
+    ['/api/upstox/callback', '/api/upstox/callback/', '/auth/upstox/callback', '/auth/upstox/callback/'],
+    handleUpstoxCallback
+  );
+
+  // Catch root-path OAuth callbacks only when Zerodha/Upstox query parameters are explicitly present
+  app.get('/', (req: Request, res: Response, next) => {
+    const reqToken = typeof req.query.request_token === 'string' ? req.query.request_token.trim() : '';
+    const code = typeof req.query.code === 'string' ? req.query.code.trim() : '';
+    const state = typeof req.query.state === 'string' ? req.query.state.trim() : '';
+    if (reqToken) {
+      return handleZerodhaCallback(req, res);
+    }
+    if (code && state && brokerStore.pendingStates[state]?.broker === 'upstox') {
+      return handleUpstoxCallback(req, res);
+    }
+    next();
   });
 
   app.post('/api/brokers/:broker/complete-redirect', async (req: Request, res: Response) => {
-    const broker = String(req.params.broker || '').toLowerCase();
-    if (broker !== 'zerodha' && broker !== 'upstox') {
+    const brokerParam = String(req.params.broker || '').toLowerCase();
+    if (brokerParam !== 'zerodha' && brokerParam !== 'upstox') {
       return res.status(400).json({ error: 'Unsupported broker.' });
     }
     const rawInput = String((req.body as { redirectedUrl?: string })?.redirectedUrl || '').trim();
@@ -887,106 +1413,57 @@ async function main() {
       return res.status(400).json({ error: 'Paste the redirected callback URL, query string, or token/code.' });
     }
 
-    let parsedUrl: URL | null = null;
-    let extractedTokenOrCode = '';
-    if (/^https?:\/\//i.test(rawInput)) {
-      try {
-        parsedUrl = new URL(rawInput);
-      } catch {
-        return res.status(400).json({ error: 'Invalid URL. Copy the full address from the popup browser bar.' });
-      }
-    } else if (rawInput.includes('request_token=') || rawInput.includes('code=')) {
-      const qs = new URLSearchParams(rawInput.replace(/^\?/, ''));
-      extractedTokenOrCode = (
-        broker === 'zerodha' ? qs.get('request_token') || '' : qs.get('code') || ''
-      ).trim();
-    } else {
-      extractedTokenOrCode = rawInput;
+    const extracted = extractRedirectInput(rawInput, brokerParam);
+    if ('error' in extracted) {
+      return res.status(400).json({ error: extracted.error });
     }
 
-    if (broker === 'zerodha') {
-      const requestToken = (parsedUrl ? parsedUrl.searchParams.get('request_token') || '' : extractedTokenOrCode).trim();
+    const activeBroker = extracted.effectiveBroker;
+    if (activeBroker === 'zerodha') {
+      const requestToken = extracted.tokenOrCode;
       if (!/^[a-zA-Z0-9_-]{8,256}$/.test(requestToken)) {
         return res.status(400).json({ error: 'No valid Zerodha request_token found in that input.' });
       }
-      const apiKey = envStr('ZERODHA_API_KEY');
-      const apiSecret = envStr('ZERODHA_API_SECRET');
-      if (!apiKey || !apiSecret) {
-        return res.status(503).json({ error: 'Zerodha API credentials are not configured on the server.' });
-      }
+      if (extracted.state) consumePendingState(extracted.state);
       try {
-        const checksum = crypto.createHash('sha256').update(`${apiKey}${requestToken}${apiSecret}`).digest('hex');
-        const tokenRes = await fetch('https://api.kite.trade/session/token', {
-          method: 'POST',
-          headers: {
-            'X-Kite-Version': '3',
-            'Content-Type': 'application/x-www-form-urlencoded',
-          },
-          body: new URLSearchParams({
-            api_key: apiKey,
-            request_token: requestToken,
-            checksum,
-          }),
-          signal: AbortSignal.timeout(12000),
-        });
-        const json = (await tokenRes.json().catch(() => ({}))) as {
-          data?: { access_token?: string };
-          message?: string;
-        };
-        const accessToken = json.data?.access_token;
-        if (!tokenRes.ok || !accessToken) {
-          return res.status(400).json({
-            error: json.message || `Zerodha token exchange failed (HTTP ${tokenRes.status}).`,
-          });
+        const result = await exchangeZerodhaToken(requestToken);
+        if (!result.ok) {
+          return res.status(result.status).json({ error: result.message });
         }
-        brokerRuntimeTokens.zerodha = accessToken;
-        return res.json({ ok: true, broker: 'zerodha' });
+        return res.json({ ok: true, broker: 'zerodha', userName: result.userName });
       } catch {
         return res.status(502).json({ error: 'Unable to reach Zerodha session endpoint.' });
       }
     }
 
     // Upstox code exchange
-    const code = (parsedUrl ? parsedUrl.searchParams.get('code') || '' : extractedTokenOrCode).trim();
+    const code = extracted.tokenOrCode;
     if (!code || code.length > 512 || /\s/.test(code)) {
       return res.status(400).json({ error: 'No valid Upstox authorization code found in that input.' });
     }
     const apiKey = envStr('UPSTOX_API_KEY');
-    const apiSecret = envStr('UPSTOX_API_SECRET');
-    if (!apiKey || !apiSecret) {
-      return res.status(503).json({ error: 'Upstox API credentials are not configured on the server.' });
-    }
-    const usedRedirectUri = parsedUrl
-      ? `${parsedUrl.origin}${parsedUrl.pathname}`
-      : await resolveUpstoxCallbackUrl(apiKey, req);
+    const pending = extracted.state ? consumePendingState(extracted.state) : undefined;
+    const resolved = apiKey ? await resolveUpstoxCallbackUrl(apiKey, req) : null;
+    const parsedCallback = extracted.parsedUrl
+      ? `${extracted.parsedUrl.origin}${extracted.parsedUrl.pathname}`
+      : '';
+    const candidates = [
+      pending?.redirectUri || '',
+      parsedCallback,
+      parsedCallback.replace(/\/+$/, ''),
+      resolved?.callbackUrl || '',
+      getHostedCallbackUrl('upstox', req),
+      'http://127.0.0.1:8787/api/upstox/callback',
+      'http://localhost:8787/api/upstox/callback',
+      envStr('UPSTOX_REDIRECT_URI'),
+    ].filter(Boolean);
+
     try {
-      const tokenRes = await fetch('https://api.upstox.com/v2/login/authorization/token', {
-        method: 'POST',
-        headers: {
-          Accept: 'application/json',
-          'Content-Type': 'application/x-www-form-urlencoded',
-        },
-        body: new URLSearchParams({
-          code,
-          client_id: apiKey,
-          client_secret: apiSecret,
-          redirect_uri: usedRedirectUri,
-          grant_type: 'authorization_code',
-        }),
-        signal: AbortSignal.timeout(12000),
-      });
-      const json = (await tokenRes.json().catch(() => ({}))) as {
-        access_token?: string;
-        errors?: Array<{ message?: string }>;
-      };
-      const accessToken = json.access_token;
-      if (!tokenRes.ok || !accessToken) {
-        return res.status(400).json({
-          error: json.errors?.[0]?.message || `Upstox token exchange failed (HTTP ${tokenRes.status}).`,
-        });
+      const result = await exchangeUpstoxCode(code, candidates);
+      if (!result.ok) {
+        return res.status(result.status).json({ error: result.message });
       }
-      brokerRuntimeTokens.upstox = accessToken;
-      return res.json({ ok: true, broker: 'upstox' });
+      return res.json({ ok: true, broker: 'upstox', userName: result.userName });
     } catch {
       return res.status(502).json({ error: 'Unable to reach Upstox token endpoint.' });
     }
@@ -997,11 +1474,11 @@ async function main() {
     if (broker !== 'zerodha' && broker !== 'upstox') {
       return res.status(400).json({ error: 'Unsupported broker.' });
     }
-    brokerRuntimeTokens[broker] = null;
+    clearBrokerSession(broker, true, 'Disconnected by user.');
     res.json({ ok: true, broker });
   });
 
-  app.get('/api/itos/settings', (_req: Request, res: Response) => {
+  app.get('/api/market/settings', (_req: Request, res: Response) => {
     const geminiKey = envStr('GEMINI_API_KEY');
     res.json({
       aiProvider: 'gemini',
@@ -1014,36 +1491,348 @@ async function main() {
     });
   });
 
+  type KiteInstrumentMeta = {
+    name: string;
+    expiry: string;
+    segment: string;
+    instrumentType: string;
+  };
+
+  let kiteInstrumentsCache: {
+    expiresAt: number;
+    byToken: Map<string, KiteInstrumentMeta>;
+    bySymbol: Map<string, KiteInstrumentMeta>;
+  } | null = null;
+
+  const splitCsvLine = (line: string): string[] => {
+    const out: string[] = [];
+    let cur = '';
+    let inQuotes = false;
+    for (let i = 0; i < line.length; i += 1) {
+      const ch = line[i];
+      if (ch === '"') {
+        if (inQuotes && line[i + 1] === '"') {
+          cur += '"';
+          i += 1;
+        } else {
+          inQuotes = !inQuotes;
+        }
+      } else if (ch === ',' && !inQuotes) {
+        out.push(cur);
+        cur = '';
+      } else {
+        cur += ch;
+      }
+    }
+    out.push(cur);
+    return out;
+  };
+
+  const getKiteInstrumentMaps = async (apiKey: string, accessToken: string) => {
+    if (kiteInstrumentsCache && kiteInstrumentsCache.expiresAt > Date.now()) {
+      return kiteInstrumentsCache;
+    }
+    const byToken = new Map<string, KiteInstrumentMeta>();
+    const bySymbol = new Map<string, KiteInstrumentMeta>();
+    try {
+      const headers = {
+        'X-Kite-Version': '3',
+        Authorization: `token ${apiKey}:${accessToken}`,
+      };
+      const results = await Promise.allSettled([
+        fetch('https://api.kite.trade/instruments/NSE', { headers, signal: AbortSignal.timeout(10000) }),
+        fetch('https://api.kite.trade/instruments/BSE', { headers, signal: AbortSignal.timeout(10000) }),
+      ]);
+      for (const item of results) {
+        if (item.status !== 'fulfilled' || !item.value.ok) continue;
+        const csv = await item.value.text();
+        const lines = csv.split(/\r?\n/);
+        for (let i = 1; i < lines.length; i += 1) {
+          const line = lines[i];
+          if (!line) continue;
+          const cols = splitCsvLine(line);
+          if (cols.length < 12) continue;
+          const token = cols[0].trim();
+          const symbol = cols[2].trim().toUpperCase();
+          const name = cols[3].trim();
+          const expiry = cols[5].trim();
+          const instrumentType = cols[9].trim().toUpperCase();
+          const segment = cols[10].trim().toUpperCase();
+          const exchange = cols[11].trim().toUpperCase();
+          const meta: KiteInstrumentMeta = { name, expiry, segment, instrumentType };
+          if (token) byToken.set(token, meta);
+          if (exchange && symbol) bySymbol.set(`${exchange}:${symbol}`, meta);
+          if (symbol && !bySymbol.has(symbol)) bySymbol.set(symbol, meta);
+        }
+      }
+      kiteInstrumentsCache = {
+        expiresAt: Date.now() + 30 * 60 * 1000,
+        byToken,
+        bySymbol,
+      };
+    } catch {
+      // Fall back to symbol & ISIN parsing if instruments CSV times out
+    }
+    return kiteInstrumentsCache || { expiresAt: 0, byToken, bySymbol };
+  };
+
+  const inferBondFaceValue = (price: number): number => {
+    if (!Number.isFinite(price) || price <= 0) return 1000;
+    if (price >= 50 && price <= 199) return 100;
+    if (price >= 500 && price <= 1999) return 1000;
+    if (price >= 5000 && price <= 19999) return 10000;
+    if (price >= 50000 && price <= 199999) return 100000;
+    if (price >= 500000 && price <= 1999999) return 1000000;
+    return Math.round(price * 100) / 100;
+  };
+
+  const parseSgbMaturityDate = (sym: string, fallbackExpiry: string): string => {
+    if (/^\d{4}-\d{2}-\d{2}$/.test(fallbackExpiry)) return fallbackExpiry;
+    const monthMap: Record<string, string> = {
+      JAN: '01',
+      FEB: '02',
+      MAR: '03',
+      MR: '03',
+      APR: '04',
+      MAY: '05',
+      JUN: '06',
+      JUL: '07',
+      AUG: '08',
+      SEP: '09',
+      OCT: '10',
+      NOV: '11',
+      DEC: '12',
+    };
+    const m = sym.match(/SGB(JAN|FEB|MAR|MR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)(\d{2})/i);
+    if (m) {
+      const mm = monthMap[m[1].toUpperCase()] || '01';
+      return `20${m[2]}-${mm}-01`;
+    }
+    return '';
+  };
+
+  const parseKiteBondHolding = (
+    row: Record<string, unknown>,
+    instMaps: { byToken: Map<string, KiteInstrumentMeta>; bySymbol: Map<string, KiteInstrumentMeta> }
+  ) => {
+    const sym = String(row.tradingsymbol || '').trim().toUpperCase();
+    const exchange = String(row.exchange || 'NSE').trim().toUpperCase();
+    const isin = String(row.isin || '').trim().toUpperCase();
+    const token = String(row.instrument_token || '').trim();
+    const inst =
+      (token ? instMaps.byToken.get(token) : undefined) ||
+      instMaps.bySymbol.get(`${exchange}:${sym}`) ||
+      instMaps.bySymbol.get(sym);
+
+    const instName = String(inst?.name || '').trim();
+    const instNameUp = instName.toUpperCase();
+    const seg = String(inst?.segment || '').trim().toUpperCase();
+    const instType = String(inst?.instrumentType || '').trim().toUpperCase();
+    const expiry = /^\d{4}-\d{2}-\d{2}$/.test(String(inst?.expiry || '').trim())
+      ? String(inst?.expiry || '').trim()
+      : '';
+
+    const isSgb =
+      /^SGB/i.test(sym) || instNameUp.includes('SOVEREIGN GOLD') || /\bSGB\b/.test(instNameUp);
+    const isTBill =
+      !isSgb &&
+      (/^\d{2,3}DTB\d{6,8}/i.test(sym) || /\b(DTB|T-?BILL|TREASURY\s*BILL)\b/.test(instNameUp));
+    const isGSec =
+      !isSgb &&
+      !isTBill &&
+      (/^IN00/.test(isin) ||
+        /-GS$/i.test(sym) ||
+        /^\d{3,4}GS\d{4}/i.test(sym) ||
+        /\b(GS\s*\d{4}|G-?SEC|GOI\s*(LOAN|FRB)|FLOATING\s*RATE\s*BOND)\b/.test(instNameUp));
+    const isSdl =
+      !isSgb &&
+      !isTBill &&
+      !isGSec &&
+      (/^IN(1[0-9]|2[0-9]|3[0-9]|4[0-9])/.test(isin) ||
+        /-SG$/i.test(sym) ||
+        /^\d{3,4}[A-Z]{2}\d{4}/i.test(sym) ||
+        /\bSDL\b/.test(instNameUp));
+    const isDebtIsin = /^INE[A-Z0-9]{4}(07|08)/.test(isin);
+    const isDebtSegment =
+      seg.includes('DEBT') ||
+      seg.includes('NCD') ||
+      seg.includes('BOND') ||
+      instType === 'NCD' ||
+      instType === 'BOND' ||
+      instType === 'DEB';
+    const isDebtSymbol =
+      /-N[0-9A-Z]+$/i.test(sym) ||
+      /-Y[0-9A-Z]+$/i.test(sym) ||
+      /^\d{3,4}(NHAI|IRFC|PFC|RECL|HUDCO|NTPC|NHPC|NABARD|IIFCL|NAVI|HDFC|ICICI|SBI|AXIS|BAJAJ|TATA|MUTHOOT|SHRIRAM|IIFL|EDEL|LTF|PIRAMAL)\d{2,4}/i.test(
+        sym
+      );
+    const isCorpBond = !isSgb && !isTBill && !isGSec && !isSdl && (isDebtIsin || isDebtSegment || isDebtSymbol);
+
+    if (!isSgb && !isTBill && !isGSec && !isSdl && !isCorpBond) {
+      return null;
+    }
+
+    const qty = Math.max(
+      0,
+      Number(row.quantity || 0) +
+        Number(row.t1_quantity || 0) +
+        Number(row.collateral_quantity || 0) -
+        Number(row.used_quantity || 0)
+    );
+    const avgPrice = Math.max(0, Number(row.average_price || 0));
+    const lastPrice = Math.max(0, Number(row.last_price || 0));
+    const marketValue = (lastPrice || avgPrice) * qty;
+    const investedValue = avgPrice * qty;
+    const pnl = Number(row.pnl ?? marketValue - investedValue);
+
+    const pctMatch = instName.match(/(\d+(?:\.\d+)?)\s*%/);
+    const symRateMatch = sym.match(/^(\d{3,4})(?:GS|[A-Z]{2,})/);
+    const symRateVal = symRateMatch ? Number(symRateMatch[1]) / 100 : 0;
+    const parsedCoupon = pctMatch
+      ? Number(pctMatch[1])
+      : symRateVal >= 1 && symRateVal <= 20
+        ? symRateVal
+        : 0;
+
+    let bondType:
+      | 'Government / G-Sec'
+      | 'Corporate Bond'
+      | 'Tax-Free Bond'
+      | 'Sovereign Gold Bond'
+      | 'NCD / Debenture'
+      | 'RBI Savings Bond'
+      | 'Other' = 'Corporate Bond';
+    let issuer = 'Bond Issuer';
+    let couponRate = parsedCoupon;
+    let payoutFrequency: 'Monthly' | 'Quarterly' | 'Half-Yearly' | 'Yearly' | 'At Maturity' = 'Yearly';
+    let tdsRatePct = 10;
+    let faceValuePerUnit = inferBondFaceValue(avgPrice || lastPrice);
+    let maturityDate = expiry;
+
+    if (isSgb) {
+      bondType = 'Sovereign Gold Bond';
+      issuer = 'Reserve Bank of India (SGB)';
+      couponRate = 2.5;
+      payoutFrequency = 'Half-Yearly';
+      tdsRatePct = 0;
+      faceValuePerUnit = avgPrice > 0 ? Math.round(avgPrice * 100) / 100 : Math.round(lastPrice * 100) / 100;
+      maturityDate = parseSgbMaturityDate(sym, expiry);
+    } else if (isTBill) {
+      bondType = 'Government / G-Sec';
+      issuer = 'Government of India (T-Bill)';
+      couponRate = 0;
+      payoutFrequency = 'At Maturity';
+      tdsRatePct = 0;
+      faceValuePerUnit = 100;
+      const tbMatch = sym.match(/DTB(\d{2})(\d{2})(\d{4})/i);
+      if (!maturityDate && tbMatch) {
+        maturityDate = `${tbMatch[3]}-${tbMatch[2]}-${tbMatch[1]}`;
+      }
+    } else if (isGSec || isSdl) {
+      bondType = 'Government / G-Sec';
+      issuer = isSdl ? 'State Government (SDL)' : 'Government of India (G-Sec)';
+      payoutFrequency = 'Half-Yearly';
+      tdsRatePct = 0;
+      faceValuePerUnit = 100;
+      if (!maturityDate) {
+        const yrMatch = sym.match(/(?:GS|[A-Z]{2})(20\d{2})/i) || instName.match(/\b(20\d{2})\b/);
+        if (yrMatch) maturityDate = `${yrMatch[1]}-12-31`;
+      }
+    } else {
+      const isTaxFree = instNameUp.includes('TAX FREE') || instNameUp.includes('TAX-FREE');
+      bondType = isTaxFree ? 'Tax-Free Bond' : 'NCD / Debenture';
+      tdsRatePct = isTaxFree ? 0 : 10;
+      if (instNameUp.includes('MONTHLY')) payoutFrequency = 'Monthly';
+      else if (instNameUp.includes('QUARTER')) payoutFrequency = 'Quarterly';
+      else if (instNameUp.includes('HALF') || instNameUp.includes('SEMI')) payoutFrequency = 'Half-Yearly';
+      else if (instNameUp.includes('CUMULATIVE') || instNameUp.includes('AT MATURITY') || instNameUp.includes('ZERO')) {
+        payoutFrequency = 'At Maturity';
+      }
+      const cleanAlphaIssuer = sym.replace(/^\d+/, '').split('-')[0].trim();
+      issuer = instName ? instName.split(/\d|\(/)[0].trim() || cleanAlphaIssuer || 'Bond Issuer' : cleanAlphaIssuer || 'Bond Issuer';
+      if (!maturityDate) {
+        const yr4 = instName.match(/\b(20\d{2})\b/);
+        const yr2 = sym.match(/^\d{3,4}[A-Z]+(\d{2})$/);
+        if (yr4) maturityDate = `${yr4[1]}-12-31`;
+        else if (yr2) maturityDate = `20${yr2[1]}-12-31`;
+      }
+    }
+
+    const displayName =
+      instName && instName.length >= 4
+        ? `${instName} (${sym})`
+        : sym;
+
+    return {
+      broker: 'Zerodha',
+      tradingsymbol: sym,
+      exchange,
+      isin,
+      name: displayName,
+      issuer,
+      bondType,
+      units: qty,
+      faceValuePerUnit,
+      purchasePricePerUnit: avgPrice > 0 ? Math.round(avgPrice * 100) / 100 : faceValuePerUnit,
+      livePrice: lastPrice,
+      marketValue,
+      investedValue,
+      pnl,
+      couponRate: Number.isFinite(couponRate) ? Math.round(couponRate * 100) / 100 : 0,
+      payoutFrequency,
+      tdsRatePct,
+      maturityDate,
+      dueDay: maturityDate ? Number(maturityDate.slice(8, 10)) || 1 : 1,
+      notes: `Fetched from Zerodha Kite (${exchange}:${sym}${isin ? ` · ISIN ${isin}` : ''}${Number(row.collateral_quantity || 0) > 0 ? ` · ${Number(row.collateral_quantity)} pledged` : ''})`,
+    };
+  };
+
   app.get('/api/portfolio', async (_req: Request, res: Response) => {
     const holdings: Array<Record<string, unknown>> = [];
     const notes: string[] = [];
+    const apiKey = envStr('ZERODHA_API_KEY');
     const zerodhaToken = getZerodhaAccessToken();
     const upstoxToken = getUpstoxAccessToken();
 
-    if (envStr('ZERODHA_API_KEY') && zerodhaToken) {
+    if (apiKey && zerodhaToken) {
       try {
-        const r = await fetch('https://api.kite.trade/portfolio/holdings', {
-          headers: {
-            'X-Kite-Version': '3',
-            Authorization: `token ${envStr('ZERODHA_API_KEY')}:${zerodhaToken}`,
-          },
-          signal: AbortSignal.timeout(8000),
-        });
+        const [r, instMaps] = await Promise.all([
+          fetch('https://api.kite.trade/portfolio/holdings', {
+            headers: {
+              'X-Kite-Version': '3',
+              Authorization: `token ${apiKey}:${zerodhaToken}`,
+            },
+            signal: AbortSignal.timeout(8000),
+          }),
+          getKiteInstrumentMaps(apiKey, zerodhaToken),
+        ]);
         if (r.ok) {
           const json = (await r.json()) as { data?: Array<Record<string, unknown>> };
+          const normalizeEx = (ex: unknown): string => {
+            const up = String(ex || 'NSE').trim().toUpperCase();
+            if (!up || up === 'NSE_EQ' || up === 'NSE_CM') return 'NSE';
+            if (up === 'BSE_EQ' || up === 'BSE_CM') return 'BSE';
+            return up;
+          };
           for (const row of json.data || []) {
+            const bondParsed = parseKiteBondHolding(row, instMaps);
+            if (bondParsed) continue;
             const qty = Math.max(
               0,
-              Number(row.quantity || 0) + Number(row.t1_quantity || 0) - Number(row.used_quantity || 0)
+              Number(row.quantity || 0) +
+                Number(row.t1_quantity || 0) +
+                Number(row.collateral_quantity || 0) -
+                Number(row.used_quantity || 0)
             );
             const avg = Number(row.average_price || 0);
             const ltp = Number(row.last_price || 0);
             holdings.push({
               broker: 'Zerodha',
-              symbol: String(row.tradingsymbol || ''),
-              name: String(row.tradingsymbol || ''),
+              symbol: String(row.tradingsymbol || '').trim().toUpperCase(),
+              name: String(row.tradingsymbol || '').trim(),
+              isin: String(row.isin || ''),
               assetType: 'Stock',
-              exchange: String(row.exchange || 'NSE'),
+              exchange: normalizeEx(row.exchange),
               quantity: qty,
               avgCost: avg,
               livePrice: ltp,
@@ -1071,16 +1860,22 @@ async function main() {
         });
         if (r.ok) {
           const json = (await r.json()) as { data?: Array<Record<string, unknown>> };
+          const normalizeEx = (ex: unknown): string => {
+            const up = String(ex || 'NSE').trim().toUpperCase();
+            if (!up || up === 'NSE_EQ' || up === 'NSE_CM') return 'NSE';
+            if (up === 'BSE_EQ' || up === 'BSE_CM') return 'BSE';
+            return up;
+          };
           for (const row of json.data || []) {
-            const qty = Number(row.quantity || 0);
+            const qty = Math.max(0, Number(row.quantity || 0) + Number(row.t1_quantity || 0));
             const avg = Number(row.average_price || 0);
             const ltp = Number(row.last_price || 0);
             holdings.push({
               broker: 'Upstox',
-              symbol: String(row.trading_symbol || row.tradingsymbol || ''),
-              name: String(row.company_name || row.trading_symbol || ''),
+              symbol: String(row.trading_symbol || row.tradingsymbol || '').trim().toUpperCase(),
+              name: String(row.company_name || row.trading_symbol || '').trim(),
               assetType: 'Stock',
-              exchange: String(row.exchange || 'NSE'),
+              exchange: normalizeEx(row.exchange),
               quantity: qty,
               avgCost: avg,
               livePrice: ltp,
@@ -1097,7 +1892,93 @@ async function main() {
       }
     }
 
-    res.json({ holdings, notes });
+    const dedupedHoldings: Array<Record<string, unknown>> = [];
+    const seenKeys = new Map<string, number>();
+    for (const h of holdings) {
+      const sym = String(h.symbol || '').trim().toUpperCase();
+      const broker = String(h.broker || '').trim().toUpperCase();
+      const key = `${broker}:${sym}`;
+      const prevIdx = seenKeys.get(key);
+      if (prevIdx === undefined) {
+        seenKeys.set(key, dedupedHoldings.length);
+        dedupedHoldings.push(h);
+      } else {
+        const prev = dedupedHoldings[prevIdx];
+        const prevLive = Number(prev.livePrice || 0) > 0 && Number(prev.livePrice) !== Number(prev.avgCost);
+        const currLive = Number(h.livePrice || 0) > 0 && Number(h.livePrice) !== Number(h.avgCost);
+        if (currLive && !prevLive) {
+          dedupedHoldings[prevIdx] = h;
+        }
+      }
+    }
+
+    res.json({ holdings: dedupedHoldings, notes });
+  });
+
+  app.get('/api/zerodha/bond-holdings', async (_req: Request, res: Response) => {
+    const apiKey = envStr('ZERODHA_API_KEY');
+    const zerodhaToken = getZerodhaAccessToken();
+    const configured = Boolean(apiKey && envStr('ZERODHA_API_SECRET'));
+    const connected = Boolean(apiKey && zerodhaToken);
+    if (!connected) {
+      return res.json({
+        configured,
+        connected: false,
+        totalDematHoldings: 0,
+        holdings: [],
+        error: configured
+          ? 'Zerodha Kite is not signed in for today. Connect Zerodha Kite in Market Workspace -> Screener & Brokers first.'
+          : 'ZERODHA_API_KEY and ZERODHA_API_SECRET are not configured on the server.',
+      });
+    }
+    try {
+      const [r, instMaps] = await Promise.all([
+        fetch('https://api.kite.trade/portfolio/holdings', {
+          headers: {
+            'X-Kite-Version': '3',
+            Authorization: `token ${apiKey}:${zerodhaToken}`,
+          },
+          signal: AbortSignal.timeout(10000),
+        }),
+        getKiteInstrumentMaps(apiKey, zerodhaToken),
+      ]);
+      if (!r.ok) {
+        let detail = '';
+        try {
+          const errJson = (await r.json()) as { message?: string };
+          if (errJson?.message) detail = ` (${errJson.message})`;
+        } catch {
+          // ignore
+        }
+        return res.json({
+          configured,
+          connected: false,
+          totalDematHoldings: 0,
+          holdings: [],
+          error: `Zerodha Kite holdings returned HTTP ${r.status}${detail}. Reconnect Zerodha Kite in Screener & Brokers.`,
+        });
+      }
+      const json = (await r.json()) as { data?: Array<Record<string, unknown>> };
+      const allRows = Array.isArray(json.data) ? json.data : [];
+      const holdings = allRows
+        .map((row) => parseKiteBondHolding(row, instMaps))
+        .filter((item): item is NonNullable<typeof item> => Boolean(item && item.units > 0));
+      return res.json({
+        configured,
+        connected: true,
+        totalDematHoldings: allRows.length,
+        holdings,
+        error: '',
+      });
+    } catch {
+      return res.json({
+        configured,
+        connected: false,
+        totalDematHoldings: 0,
+        holdings: [],
+        error: 'Zerodha Kite bond holdings request failed.',
+      });
+    }
   });
 
   app.get('/api/zerodha/mf-holdings', async (_req: Request, res: Response) => {
@@ -1179,7 +2060,7 @@ async function main() {
   const fetchUpstoxAnalysis = async (instrumentKeys: string[]) => {
     const upstoxToken = getUpstoxAccessToken();
     if (!upstoxToken) {
-      return { status: 503 as const, body: { error: 'Upstox is not connected. Connect Upstox in ITOS first.' } };
+      return { status: 503 as const, body: { error: 'Upstox is not connected. Connect Upstox in Market Workspace first.' } };
     }
     try {
       const qs = new URLSearchParams({
@@ -1269,7 +2150,7 @@ async function main() {
     }
     const upstoxToken = getUpstoxAccessToken();
     if (!upstoxToken) {
-      return res.status(503).json({ error: 'Upstox is not connected. Connect Upstox in ITOS to load Nifty 50 option expiries.' });
+      return res.status(503).json({ error: 'Upstox is not connected. Connect Upstox in Market Workspace to load Nifty 50 option expiries.' });
     }
 
     const istTodayStr = new Intl.DateTimeFormat('en-CA', {
@@ -1329,7 +2210,7 @@ async function main() {
     const upstoxToken = getUpstoxAccessToken();
     if (!upstoxToken) {
       return res.status(503).json({
-        error: 'Upstox is not connected. Connect Upstox in ITOS first.',
+        error: 'Upstox is not connected. Connect Upstox in Market Workspace first.',
         detail: 'Upstox access token unavailable on server.',
       });
     }
@@ -1700,7 +2581,7 @@ async function main() {
               ? 'Technical stock indicators do not apply to mutual fund units.'
               : upstoxToken
                 ? 'Upstox daily candle history unavailable for this symbol.'
-                : 'Connect Upstox in ITOS to score technical health from daily candles.',
+                : 'Connect Upstox in Market Workspace to score technical health from daily candles.',
         };
 
         if (upstoxToken && upstoxMatch?.instrument_token && assetType !== 'mutual_fund') {
@@ -2112,7 +2993,7 @@ async function main() {
 
     signals.sort((a, b) => Number(b.score || 0) - Number(a.score || 0));
     res.json({
-      session_date: payload.session_date || new Date().toISOString().slice(0, 10),
+      session_date: payload.session_date || istTodayISO(),
       regime,
       metrics: {
         qualified_count: blockedReason ? 0 : signals.length,
@@ -2168,7 +3049,7 @@ async function main() {
     }
 
     res.json({
-      session_date: new Date().toISOString().slice(0, 10),
+      session_date: istTodayISO(),
       strategy_name: strategyName,
       strategy_version: strategyVersion,
       metrics: {

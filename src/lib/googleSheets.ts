@@ -1,6 +1,8 @@
 import type {
   AnimalLog,
+  BondItem,
   BudgetMap,
+  ChitFundItem,
   DeletedRecord,
   ETFItem,
   ExtraTabAudit,
@@ -21,6 +23,7 @@ import type {
   WeeklyPlanDay,
 } from '../types/ledger';
 import { DEFAULT_SETTINGS, mergeLedgerStates, normalizeAccessEmails } from './defaults';
+import { dedupePortfolioHoldings, normalizeExchange, todayISO } from './ledgerMath';
 
 const VERSION_HEADERS = ['status', 'version', 'supersedesId', 'updatedAt', 'expectedVersion'] as const;
 
@@ -28,12 +31,12 @@ export const SHEET_SCHEMAS = {
   Transactions: [
     'id', 'date', 'type', 'category', 'subcategory', 'paymentMethod', 'amount', 'notes', 'addedBy',
     'timestamp', 'approvalStatus', 'reviewedBy', 'reviewedAt', 'reviewNote', 'visibility', 'pendingAction',
-    ...VERSION_HEADERS, 'loanId', 'loanInstallmentDate', 'mfId', 'mfInstallmentDate',
+    ...VERSION_HEADERS, 'loanId', 'loanInstallmentDate', 'mfId', 'mfInstallmentDate', 'chitId', 'chitInstallmentDate', 'bondId', 'bondPayoutDate', 'includeInBudget',
   ],
   Loans: [
     'id', 'name', 'lender', 'principal', 'rate', 'tenureMonths', 'startDate', 'dueDay',
     'remindDaysBefore', 'visibility', ...VERSION_HEADERS, 'manualEMI', 'loanMode',
-    'renewalRate', 'renewalIncrease', 'loanStatus', 'foreclosureDate', 'foreclosureAmount', 'loanOrder',
+    'renewalRate', 'renewalIncrease', 'loanStatus', 'foreclosureDate', 'foreclosureAmount', 'loanOrder', 'includeInBudget', 'budgetScope',
   ],
   Reminders: [
     'id', 'title', 'type', 'dueDate', 'frequency', 'priority', 'remindDaysBefore', 'notes', 'completed',
@@ -57,12 +60,23 @@ export const SHEET_SCHEMAS = {
     'id', 'name', 'category', 'units', 'avgCost', 'livePrice', 'invested', 'marketValue',
     'pnl', 'pnlPct', 'notes', 'updatedAt', 'investmentType', 'startMonth', 'startDate',
     'remindDaysBefore', 'contributions', 'monthlyAmount', 'schemeCode', 'valuationMode', 'valuationDate',
-    'folioNumber', 'dueDay', 'tenureMonths', 'paidBy', 'paymentMethod', 'visibility', 'mfStatus',
+    'folioNumber', 'dueDay', 'tenureMonths', 'paidBy', 'paymentMethod', 'visibility', 'mfStatus', 'includeInBudget',
   ],
   ETFPortfolio: [
     'id', 'symbol', 'name', 'category', 'quantity', 'avgCost', 'exchange', 'livePrice',
     'marketValue', 'pnl', 'pnlPct', 'notes', 'updatedAt', 'investmentType', 'startMonth',
-    'startDate', 'remindDaysBefore', 'contributions', 'monthlyAmount',
+    'startDate', 'remindDaysBefore', 'contributions', 'monthlyAmount', 'includeInBudget', 'paidBy',
+  ],
+  ChitFunds: [
+    'id', 'name', 'organizer', 'chitValue', 'monthlyAmount', 'tenureMonths', 'dueDay',
+    'startMonth', 'startDate', 'remindDaysBefore', 'paidBy', 'paymentMethod', 'visibility',
+    'chitStatus', 'prizedMonth', 'prizedAmount', 'prizedDate', 'includeInBudget', 'notes', 'updatedAt',
+  ],
+  Bonds: [
+    'id', 'name', 'issuer', 'isin', 'bondType', 'units', 'faceValuePerUnit', 'purchasePricePerUnit',
+    'couponRate', 'payoutFrequency', 'tdsRatePct', 'purchaseDate', 'maturityDate', 'dueDay',
+    'remindDaysBefore', 'paidBy', 'paymentMethod', 'visibility', 'bondStatus', 'soldAmount', 'soldDate',
+    'notes', 'updatedAt',
   ],
   MarketData: [
     'symbol', 'name', 'assetType', 'exchange', 'livePrice', 'previousClose', 'change', 'changePct', 'updatedAt',
@@ -76,7 +90,7 @@ export const SHEET_SCHEMAS = {
   ],
 } as const;
 
-type SheetTabName = keyof typeof SHEET_SCHEMAS;
+export type SheetTabName = keyof typeof SHEET_SCHEMAS;
 
 const FORMULA_BEARING_TABS: ReadonlySet<SheetTabName> = new Set(['Portfolio', 'ETFPortfolio', 'MarketData']);
 
@@ -248,6 +262,15 @@ function toBool(v: unknown): boolean {
   return s === 'true' || s === 'yes' || s === '1' || v === true;
 }
 
+function toOptBool(v: unknown): boolean | undefined {
+  if (v === true || v === false) return v;
+  const s = String(v ?? '').trim().toLowerCase();
+  if (!s) return undefined;
+  if (s === 'true' || s === 'yes' || s === '1') return true;
+  if (s === 'false' || s === 'no' || s === '0') return false;
+  return undefined;
+}
+
 function toNum(v: unknown, fallback = 0): number {
   if (typeof v === 'number') return Number.isFinite(v) ? v : fallback;
   const raw = String(v ?? '').trim();
@@ -262,11 +285,21 @@ function toNum(v: unknown, fallback = 0): number {
   return Number.isFinite(n) ? n : fallback;
 }
 
+function serialToUTCDateISO(serial: number): string | null {
+  if (!Number.isFinite(serial) || serial <= 25000 || serial >= 90000) return null;
+  const wholeDays = Math.floor(serial);
+  const d = new Date(Date.UTC(1899, 11, 30) + wholeDays * 86400000);
+  if (Number.isNaN(d.getTime())) return null;
+  const y = d.getUTCFullYear();
+  const m = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(d.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
 function normalizeDateISO(raw: unknown): string {
-  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 25000 && raw < 90000) {
-    const ms = Math.round((raw - 25569) * 86400000);
-    const d = new Date(ms);
-    if (!Number.isNaN(d.getTime())) return d.toISOString().slice(0, 10);
+  if (typeof raw === 'number') {
+    const iso = serialToUTCDateISO(raw);
+    if (iso) return iso;
   }
   const s = String(raw ?? '').trim();
   if (!s) return '';
@@ -288,11 +321,8 @@ function normalizeDateISO(raw: unknown): string {
     }
   }
   if (/^\d{5}(\.\d+)?$/.test(s)) {
-    const serial = Number(s);
-    if (serial > 25000 && serial < 90000) {
-      const d = new Date(Math.round((serial - 25569) * 86400000));
-      if (!Number.isNaN(d.getTime())) return d.toISOString().slice(0, 10);
-    }
+    const iso = serialToUTCDateISO(Number(s));
+    if (iso) return iso;
   }
   const parsed = new Date(s);
   if (!Number.isNaN(parsed.getTime()) && parsed.getFullYear() > 1990) {
@@ -757,6 +787,11 @@ function normalizeCards(raw: unknown): LedgerSettings['cards'] {
         creditLimit: toNum(obj.creditLimit, 0),
         billingDay: toNum(obj.billingDay ?? obj.cycleStartDay, 1),
         dueDay: toNum(obj.dueDay ?? obj.dueDays, 18),
+        ...(obj.ownerEmail ? { ownerEmail: String(obj.ownerEmail).trim().toLowerCase() } : {}),
+        ...(obj.ownerName ? { ownerName: String(obj.ownerName).trim() } : {}),
+        ...(obj.bankName ? { bankName: String(obj.bankName).trim() } : {}),
+        ...(obj.last4 ? { last4: String(obj.last4).trim() } : {}),
+        ...(obj.network ? { network: String(obj.network).trim() } : {}),
       };
     })
     .filter((c): c is LedgerSettings['cards'][number] => Boolean(c));
@@ -772,12 +807,17 @@ const KNOWN_SETTINGS_KEYS = new Set([
   'ownerProfile',
   'familyMembers',
   'insurancePolicies',
+  'vehicles',
   'transportBookings',
   'groceryLists',
   'weeklyDietPlan',
   'weeklyWorkPlan',
   'dailyTasks',
   'familyBudgets',
+  'memberBudgets',
+  'customCategories',
+  'autoExpenseConfig',
+  'workspaceRevision',
   'settings_json',
   'dataInitialized',
 ]);
@@ -895,6 +935,10 @@ function parseSettingsRows(
     const arr = safeJsonParse<LedgerSettings['insurancePolicies'] | null>(kv.insurancePolicies, null);
     if (Array.isArray(arr)) parsed.insurancePolicies = arr;
   }
+  if (kv.vehicles !== undefined) {
+    const arr = safeJsonParse<LedgerSettings['vehicles'] | null>(kv.vehicles, null);
+    if (Array.isArray(arr)) parsed.vehicles = arr;
+  }
   if (kv.transportBookings !== undefined) {
     const arr = safeJsonParse<LedgerSettings['transportBookings'] | null>(kv.transportBookings, null);
     if (Array.isArray(arr)) parsed.transportBookings = arr;
@@ -918,6 +962,21 @@ function parseSettingsRows(
   if (kv.familyBudgets !== undefined) {
     const obj = safeJsonParse<LedgerSettings['familyBudgets'] | null>(kv.familyBudgets, null);
     if (obj && typeof obj === 'object') parsed.familyBudgets = obj;
+  }
+  if (kv.memberBudgets !== undefined) {
+    const obj = safeJsonParse<LedgerSettings['memberBudgets'] | null>(kv.memberBudgets, null);
+    if (obj && typeof obj === 'object') parsed.memberBudgets = obj;
+  }
+  if (kv.customCategories !== undefined) {
+    const obj = safeJsonParse<LedgerSettings['customCategories'] | null>(kv.customCategories, null);
+    if (obj && typeof obj === 'object') parsed.customCategories = obj;
+  }
+  if (kv.autoExpenseConfig !== undefined) {
+    const obj = safeJsonParse<LedgerSettings['autoExpenseConfig'] | null>(kv.autoExpenseConfig, null);
+    if (obj && typeof obj === 'object') parsed.autoExpenseConfig = obj;
+  }
+  if (kv.workspaceRevision !== undefined && kv.workspaceRevision.trim() !== '') {
+    parsed.workspaceRevision = Math.max(0, Math.floor(toNum(kv.workspaceRevision, 0)));
   }
 
   const merged: LedgerSettings = {
@@ -995,6 +1054,11 @@ function parseFetchedValuesToLedger(
       loanInstallmentDate: normalizeDateISO(r.loanInstallmentDate),
       mfId: r.mfId || '',
       mfInstallmentDate: normalizeDateISO(r.mfInstallmentDate),
+      chitId: r.chitId || '',
+      chitInstallmentDate: normalizeDateISO(r.chitInstallmentDate),
+      bondId: r.bondId || '',
+      bondPayoutDate: normalizeDateISO(r.bondPayoutDate),
+      includeInBudget: toOptBool(r.includeInBudget),
       _extra: row.extra,
     });
   });
@@ -1040,6 +1104,8 @@ function parseFetchedValuesToLedger(
       foreclosureDate: normalizeDateISO(r.foreclosureDate) || undefined,
       foreclosureAmount: r.foreclosureAmount !== '' && toNum(r.foreclosureAmount, 0) > 0 ? toNum(r.foreclosureAmount, 0) : undefined,
       loanOrder: r.loanOrder !== '' && Number.isFinite(toNum(r.loanOrder, NaN)) ? toNum(r.loanOrder, 0) : undefined,
+      includeInBudget: toOptBool(r.includeInBudget),
+      budgetScope: r.budgetScope ? String(r.budgetScope).trim() : undefined,
       _extra: row.extra,
     });
   });
@@ -1088,6 +1154,7 @@ function parseFetchedValuesToLedger(
   const budgetParsed = parseSheetRowsDetailed(SHEET_SCHEMAS.Budgets, tabValues.get('Budgets') || []);
   const budgets: BudgetMap = {};
   const sheetFamilyBudgets: BudgetMap = {};
+  const sheetMemberBudgets: Record<string, BudgetMap> = {};
   const budgetSkippedSamples: string[] = [];
   let budgetFormulaErrors = 0;
   for (const row of budgetParsed.parsedRows) {
@@ -1098,8 +1165,24 @@ function parseFetchedValuesToLedger(
       if (budgetSkippedSamples.length < 5) budgetSkippedSamples.push(`Row ${row.rowNumber}: missing category`);
       continue;
     }
-    const rawScope = String(r.scope || '').trim().toLowerCase();
-    if (rawScope === 'family' || rawCat.toLowerCase().startsWith('family::')) {
+    const rawScopeOrig = String(r.scope || '').trim();
+    const rawScope = rawScopeOrig.toLowerCase();
+    if (rawScope.startsWith('member:')) {
+      const memberName = rawScopeOrig.slice(7).trim();
+      const cleanCat = rawCat.replace(/^Member::[^:]+::/i, '').trim();
+      if (memberName && cleanCat) {
+        if (!sheetMemberBudgets[memberName]) sheetMemberBudgets[memberName] = {};
+        sheetMemberBudgets[memberName][cleanCat] = toNum(r.amount);
+      }
+    } else if (/^member::[^:]+::/i.test(rawCat)) {
+      const parts = rawCat.split('::');
+      const memberName = String(parts[1] || '').trim();
+      const cleanCat = parts.slice(2).join('::').trim();
+      if (memberName && cleanCat) {
+        if (!sheetMemberBudgets[memberName]) sheetMemberBudgets[memberName] = {};
+        sheetMemberBudgets[memberName][cleanCat] = toNum(r.amount);
+      }
+    } else if (rawScope === 'family' || rawCat.toLowerCase().startsWith('family::')) {
       const cleanCat = rawCat.replace(/^Family::/i, '').trim();
       if (cleanCat) sheetFamilyBudgets[cleanCat] = toNum(r.amount);
     } else {
@@ -1116,6 +1199,13 @@ function parseFetchedValuesToLedger(
       ...(mergedSettings.familyBudgets || {}),
       ...sheetFamilyBudgets,
     };
+  }
+  if (Object.keys(sheetMemberBudgets).length > 0) {
+    const nextMembers: Record<string, BudgetMap> = { ...(mergedSettings.memberBudgets || {}) };
+    for (const [memberName, mMap] of Object.entries(sheetMemberBudgets)) {
+      nextMembers[memberName] = { ...(nextMembers[memberName] || {}), ...mMap };
+    }
+    mergedSettings.memberBudgets = nextMembers;
   }
 
   // 6. MilkUsers
@@ -1224,7 +1314,7 @@ function parseFetchedValuesToLedger(
   );
   const portSkippedSamples: string[] = [];
   let portFormulaErrors = 0;
-  const portfolio: PortfolioItem[] = [];
+  const rawPortfolio: PortfolioItem[] = [];
   portParsed.parsedRows.forEach((row) => {
     portFormulaErrors += row.formulaErrorCount;
     const r = row.data;
@@ -1237,26 +1327,28 @@ function parseFetchedValuesToLedger(
     const rawLive = toNum(r.livePrice);
     const livePrice = rawLive > 0 ? rawLive : avgCost;
     const rawMv = toNum(r.marketValue);
-    const marketValue = rawMv > 0 ? rawMv : quantity * livePrice;
+    const marketValue = rawLive > 0 ? quantity * rawLive : rawMv > 0 ? rawMv : quantity * livePrice;
     const invested = quantity * avgCost;
-    const rawPnl = r.pnl !== '' && !isSheetFormulaError(r.pnl) ? toNum(r.pnl) : marketValue - invested;
-    const rawPnlPct =
-      r.pnlPct !== '' && !isSheetFormulaError(r.pnlPct)
-        ? toNum(r.pnlPct)
-        : invested > 0
-          ? (rawPnl / invested) * 100
-          : 0;
-    portfolio.push({
+    const computedPnl = marketValue - invested;
+    const rawPnl =
+      rawLive > 0
+        ? computedPnl
+        : r.pnl !== '' && !isSheetFormulaError(r.pnl)
+          ? toNum(r.pnl)
+          : computedPnl;
+    const pnl = Math.abs(rawPnl) < 0.005 ? 0 : rawPnl;
+    const rawPnlPct = invested > 0 ? (pnl / invested) * 100 : 0;
+    rawPortfolio.push({
       id: r.id || `legacy-port-${row.rowNumber}`,
-      symbol: r.symbol,
+      symbol: String(r.symbol || '').trim().toUpperCase(),
       name: r.name || r.symbol,
       assetType: r.assetType || 'Stock',
       quantity,
       avgCost,
-      exchange: r.exchange || 'NSE',
+      exchange: normalizeExchange(r.exchange),
       livePrice,
       marketValue,
-      pnl: rawPnl,
+      pnl,
       pnlPct: rawPnlPct,
       targetWeight: toNum(r.targetWeight),
       notes: r.notes || '',
@@ -1265,6 +1357,7 @@ function parseFetchedValuesToLedger(
       _extra: row.extra,
     });
   });
+  const portfolio = dedupePortfolioHoldings(rawPortfolio);
 
   // 10. MFPortfolio
   const mfParsed = parseSheetRowsDetailed(SHEET_SCHEMAS.MFPortfolio, tabValues.get('MFPortfolio') || []);
@@ -1323,6 +1416,7 @@ function parseFetchedValuesToLedger(
         : String(r.mfStatus || '').trim().toLowerCase() === 'closed'
           ? 'Closed'
           : 'Active') as MFItem['mfStatus'],
+      includeInBudget: toOptBool(r.includeInBudget),
       _extra: row.extra,
     });
   });
@@ -1375,7 +1469,133 @@ function parseFetchedValuesToLedger(
       remindDaysBefore: toNum(r.remindDaysBefore, 3),
       monthlyAmount: toNum(r.monthlyAmount),
       contributions: r.contributions || '',
+      includeInBudget: toOptBool(r.includeInBudget),
+      paidBy: r.paidBy ? String(r.paidBy).trim() : undefined,
       _formulas: row.formulas,
+      _extra: row.extra,
+    });
+  });
+
+  // 11b. ChitFunds
+  const chitParsed = parseSheetRowsDetailed(SHEET_SCHEMAS.ChitFunds, tabValues.get('ChitFunds') || []);
+  const chitSkippedSamples: string[] = [];
+  let chitFormulaErrors = 0;
+  const chitFunds: ChitFundItem[] = [];
+  chitParsed.parsedRows.forEach((row) => {
+    chitFormulaErrors += row.formulaErrorCount;
+    const r = row.data;
+    if (!r.id && !r.name) {
+      if (chitSkippedSamples.length < 5) chitSkippedSamples.push(`Row ${row.rowNumber}: missing chit name`);
+      return;
+    }
+    const statusLow = String(r.chitStatus || '').trim().toLowerCase();
+    const chitStatus: ChitFundItem['chitStatus'] =
+      statusLow === 'prized'
+        ? 'Prized'
+        : statusLow === 'paused'
+          ? 'Paused'
+          : statusLow === 'closed'
+            ? 'Closed'
+            : 'Active';
+    chitFunds.push({
+      id: r.id || `legacy-chit-${row.rowNumber}`,
+      name: r.name,
+      organizer: r.organizer || '',
+      chitValue: toNum(r.chitValue),
+      monthlyAmount: toNum(r.monthlyAmount),
+      tenureMonths: Math.max(0, toNum(r.tenureMonths, 0)),
+      dueDay: Math.min(31, Math.max(1, toNum(r.dueDay, 5))),
+      startMonth: r.startMonth || '',
+      startDate: normalizeDateISO(r.startDate),
+      remindDaysBefore: toNum(r.remindDaysBefore, 3),
+      paidBy: r.paidBy || '',
+      paymentMethod: r.paymentMethod || '',
+      visibility: normalizeVisibility(r.visibility),
+      chitStatus,
+      prizedMonth: r.prizedMonth || '',
+      prizedAmount: r.prizedAmount !== '' && toNum(r.prizedAmount, 0) > 0 ? toNum(r.prizedAmount, 0) : undefined,
+      prizedDate: normalizeDateISO(r.prizedDate) || undefined,
+      includeInBudget: toOptBool(r.includeInBudget),
+      notes: r.notes || '',
+      updatedAt: r.updatedAt || '',
+      _extra: row.extra,
+    });
+  });
+
+  // 11c. Bonds
+  const bondParsed = parseSheetRowsDetailed(SHEET_SCHEMAS.Bonds, tabValues.get('Bonds') || []);
+  const bondSkippedSamples: string[] = [];
+  let bondFormulaErrors = 0;
+  const bonds: BondItem[] = [];
+  bondParsed.parsedRows.forEach((row) => {
+    bondFormulaErrors += row.formulaErrorCount;
+    const r = row.data;
+    if (!r.id && !r.name) {
+      if (bondSkippedSamples.length < 5) bondSkippedSamples.push(`Row ${row.rowNumber}: missing bond name`);
+      return;
+    }
+    const freqRaw = String(r.payoutFrequency || '').trim().toLowerCase();
+    const payoutFrequency: BondItem['payoutFrequency'] =
+      freqRaw === 'monthly'
+        ? 'Monthly'
+        : freqRaw === 'quarterly'
+          ? 'Quarterly'
+          : freqRaw === 'half-yearly' || freqRaw === 'half yearly' || freqRaw === 'semi-annual'
+            ? 'Half-Yearly'
+            : freqRaw === 'at maturity' || freqRaw === 'maturity'
+              ? 'At Maturity'
+              : 'Yearly';
+    const typeRaw = String(r.bondType || '').trim();
+    const validTypes: BondItem['bondType'][] = [
+      'Government / G-Sec',
+      'Corporate Bond',
+      'Tax-Free Bond',
+      'Sovereign Gold Bond',
+      'NCD / Debenture',
+      'RBI Savings Bond',
+      'Other',
+    ];
+    const bondType: BondItem['bondType'] =
+      validTypes.find((vt) => vt.toLowerCase() === typeRaw.toLowerCase()) ||
+      (typeRaw.toLowerCase().includes('sgb')
+        ? 'Sovereign Gold Bond'
+        : typeRaw.toLowerCase().includes('ncd')
+          ? 'NCD / Debenture'
+          : typeRaw.toLowerCase().includes('rbi')
+            ? 'RBI Savings Bond'
+            : typeRaw.toLowerCase().includes('g-sec') || typeRaw.toLowerCase().includes('gov')
+              ? 'Government / G-Sec'
+              : typeRaw.toLowerCase().includes('tax')
+                ? 'Tax-Free Bond'
+                : 'Corporate Bond');
+    const stLow = String(r.bondStatus || '').trim().toLowerCase();
+    const bondStatus: BondItem['bondStatus'] =
+      stLow === 'matured' ? 'Matured' : stLow === 'sold' ? 'Sold' : 'Active';
+
+    bonds.push({
+      id: r.id || `legacy-bond-${row.rowNumber}`,
+      name: r.name,
+      issuer: r.issuer || '',
+      isin: r.isin || '',
+      bondType,
+      units: Math.max(0, toNum(r.units, 1)),
+      faceValuePerUnit: Math.max(0, toNum(r.faceValuePerUnit, 1000)),
+      purchasePricePerUnit: Math.max(0, toNum(r.purchasePricePerUnit, toNum(r.faceValuePerUnit, 1000))),
+      couponRate: Math.max(0, toNum(r.couponRate, 0)),
+      payoutFrequency,
+      tdsRatePct: r.tdsRatePct !== '' ? Math.max(0, toNum(r.tdsRatePct, 0)) : undefined,
+      purchaseDate: normalizeDateISO(r.purchaseDate),
+      maturityDate: normalizeDateISO(r.maturityDate),
+      dueDay: Math.min(31, Math.max(1, toNum(r.dueDay, 1))),
+      remindDaysBefore: toNum(r.remindDaysBefore, 5),
+      paidBy: r.paidBy || '',
+      paymentMethod: r.paymentMethod || '',
+      visibility: normalizeVisibility(r.visibility),
+      bondStatus,
+      soldAmount: r.soldAmount !== '' && toNum(r.soldAmount, 0) > 0 ? toNum(r.soldAmount, 0) : undefined,
+      soldDate: normalizeDateISO(r.soldDate) || undefined,
+      notes: r.notes || '',
+      updatedAt: r.updatedAt || '',
       _extra: row.extra,
     });
   });
@@ -1514,6 +1734,8 @@ function parseFetchedValuesToLedger(
     portfolio,
     mfPortfolio,
     etfPortfolio,
+    chitFunds,
+    bonds,
     marketData,
     stockData,
     deletedRecords,
@@ -1650,8 +1872,11 @@ function parseFetchedValuesToLedger(
   // Budgets audit
   const sheetHomeCount = Object.keys(budgets).length;
   const sheetFamCount = Object.keys(sheetFamilyBudgets).length;
+  const sheetMemberCount = Object.values(sheetMemberBudgets).reduce((s, m) => s + Object.keys(m).length, 0);
   const appHomeMap = refState.budgets || {};
   const appFamMap = refState.settings.familyBudgets || {};
+  const appMemberMap = refState.settings.memberBudgets || {};
+  const appMemberCount = Object.values(appMemberMap).reduce((s, m) => s + Object.keys(m || {}).length, 0);
   let bOnlySheet = 0;
   let bOnlyApp = 0;
   let bModified = 0;
@@ -1669,11 +1894,24 @@ function parseFetchedValuesToLedger(
   for (const k of Object.keys(appFamMap)) {
     if (sheetFamilyBudgets[k] === undefined) bOnlyApp++;
   }
+  for (const [memberName, mMap] of Object.entries(sheetMemberBudgets)) {
+    const appM = appMemberMap[memberName] || {};
+    for (const [k, v] of Object.entries(mMap)) {
+      if (appM[k] === undefined) bOnlySheet++;
+      else if (Number(appM[k]) !== Number(v)) bModified++;
+    }
+  }
+  for (const [memberName, mMap] of Object.entries(appMemberMap)) {
+    const sheetM = sheetMemberBudgets[memberName] || {};
+    for (const k of Object.keys(mMap || {})) {
+      if (sheetM[k] === undefined) bOnlyApp++;
+    }
+  }
   tabAudits.push({
     tab: 'Budgets',
     sheetRows: budgetParsed.parsedRows.length,
-    activeSheetRecords: sheetHomeCount + sheetFamCount,
-    appRecords: Object.keys(appHomeMap).length + Object.keys(appFamMap).length,
+    activeSheetRecords: sheetHomeCount + sheetFamCount + sheetMemberCount,
+    appRecords: Object.keys(appHomeMap).length + Object.keys(appFamMap).length + appMemberCount,
     onlyInSheet: bOnlySheet,
     onlyInApp: bOnlyApp,
     modifiedDiffs: bModified,
@@ -1694,6 +1932,7 @@ function parseFetchedValuesToLedger(
       mergedSettings.cards.length !== appState.settings.cards.length ||
       mergedSettings.familyMembers.length !== appState.settings.familyMembers.length ||
       mergedSettings.insurancePolicies.length !== appState.settings.insurancePolicies.length ||
+      (mergedSettings.vehicles || []).length !== (appState.settings.vehicles || []).length ||
       mergedSettings.transportBookings.length !== appState.settings.transportBookings.length ||
       (mergedSettings.dailyTasks || []).length !== (appState.settings.dailyTasks || []).length)
       ? 1
@@ -1783,6 +2022,28 @@ function parseFetchedValuesToLedger(
     etfFormulaErrors,
     etfParsed.extraColumns,
     (e) => `${e.symbol}|${e.quantity}|${e.avgCost}|${e.investmentType}`
+  );
+  diffIdTab(
+    'ChitFunds',
+    chitFunds,
+    refState.chitFunds || [],
+    chitParsed.parsedRows.length,
+    chitSkippedSamples,
+    0,
+    chitFormulaErrors,
+    chitParsed.extraColumns,
+    (c) => `${c.name}|${c.chitValue}|${c.monthlyAmount}|${c.tenureMonths}|${c.chitStatus || 'Active'}`
+  );
+  diffIdTab(
+    'Bonds',
+    bonds,
+    refState.bonds || [],
+    bondParsed.parsedRows.length,
+    bondSkippedSamples,
+    0,
+    bondFormulaErrors,
+    bondParsed.extraColumns,
+    (b) => `${b.name}|${b.units}|${b.faceValuePerUnit}|${b.couponRate}|${b.payoutFrequency}|${b.bondStatus || 'Active'}`
   );
   diffSymbolTab(
     'MarketData',
@@ -2199,7 +2460,12 @@ function serializeTabRows(
       const familyRows = Object.entries(state.settings.familyBudgets || {}).map(([category, amt]) =>
         toRow({ category, amount: amt, scope: 'Family' })
       );
-      rows = [...homeRows, ...familyRows];
+      const memberRows = Object.entries(state.settings.memberBudgets || {}).flatMap(([memberName, bMap]) =>
+        Object.entries(bMap || {}).map(([category, amt]) =>
+          toRow({ category, amount: amt, scope: `Member:${memberName}` })
+        )
+      );
+      rows = [...homeRows, ...familyRows, ...memberRows];
       break;
     }
     case 'Portfolio':
@@ -2211,6 +2477,12 @@ function serializeTabRows(
     case 'ETFPortfolio':
       rows = state.etfPortfolio.map((e) => toRow(e as unknown as Record<string, unknown>, true));
       break;
+    case 'ChitFunds':
+      rows = (state.chitFunds || []).map((c) => toRow(c as unknown as Record<string, unknown>));
+      break;
+    case 'Bonds':
+      rows = (state.bonds || []).map((b) => toRow(b as unknown as Record<string, unknown>));
+      break;
     case 'MarketData':
       rows = (state.marketData || []).map((m) => toRow(m as unknown as Record<string, unknown>, true));
       break;
@@ -2221,14 +2493,69 @@ function serializeTabRows(
   return [[...headers], ...rows];
 }
 
+export interface SyncSheetOptions {
+  changedTabs?: SheetTabName[];
+  expectedRevision?: number;
+  onConflictState?: (remoteState: LedgerState) => LedgerState;
+}
+
+export interface SyncSheetResult {
+  syncedState: LedgerState;
+  mergedConflict: boolean;
+  revision: number;
+}
+
 export async function syncLedgerToGoogleSheet(
   accessToken: string,
   spreadsheetId: string,
-  state: LedgerState
-): Promise<void> {
+  state: LedgerState,
+  options?: SyncSheetOptions
+): Promise<SyncSheetResult> {
   const cleanId = extractSpreadsheetId(spreadsheetId);
   const { headersByTab, gridByTab } = await ensureSpreadsheetSchema(accessToken, cleanId);
-  const tabs = Object.keys(SHEET_SCHEMAS) as SheetTabName[];
+  const allTabs = Object.keys(SHEET_SCHEMAS) as SheetTabName[];
+
+  let effectiveState = state;
+  let mergedConflict = false;
+  let remoteRevision = Math.max(0, Math.floor(Number(state.settings.workspaceRevision) || 0));
+
+  if (options?.expectedRevision !== undefined) {
+    try {
+      const revCheck = await sheetsFetch<{ values?: string[][] }>(
+        accessToken,
+        cleanId,
+        `/values/${encodeURIComponent(`${quoteSheetTitle('Settings')}!A:B`)}`
+      );
+      const revRow = (revCheck.values || []).find((r) => String(r?.[0] || '').trim() === 'workspaceRevision');
+      const parsedRev = revRow ? Math.max(0, Math.floor(toNum(revRow[1], 0))) : 0;
+      if (parsedRev > remoteRevision) remoteRevision = parsedRev;
+
+      if (parsedRev > options.expectedRevision) {
+        const remote = await loadLedgerFromGoogleSheetWithAudit(accessToken, cleanId, state.settings);
+        effectiveState = options.onConflictState
+          ? options.onConflictState(remote.state)
+          : mergeLedgerStates(remote.state, state, true);
+        mergedConflict = true;
+      }
+    } catch {
+      // Proceed with direct sync if lightweight revision probe fails
+    }
+  }
+
+  const nextRevision = Math.max(remoteRevision, Number(options?.expectedRevision) || 0, Number(effectiveState.settings.workspaceRevision) || 0) + 1;
+  effectiveState = {
+    ...effectiveState,
+    settings: {
+      ...effectiveState.settings,
+      spreadsheetId: cleanId,
+      workspaceRevision: nextRevision,
+    },
+  };
+
+  const tabs: SheetTabName[] =
+    !mergedConflict && options?.changedTabs && options.changedTabs.length > 0
+      ? allTabs.filter((t) => t === 'Settings' || options.changedTabs!.includes(t))
+      : allTabs;
 
   // Measure existing row counts BEFORE writing so we only trim leftover trailing rows AFTER batchUpdate succeeds
   const countRanges = tabs.map((t) => `ranges=${encodeURIComponent(`${quoteSheetTitle(t)}!A:A`)}`).join('&');
@@ -2244,7 +2571,7 @@ export async function syncLedgerToGoogleSheet(
 
   const serializedByTab = tabs.map((tab) => ({
     tab,
-    values: serializeTabRows(tab, headersByTab[tab] || SHEET_SCHEMAS[tab], state),
+    values: serializeTabRows(tab, headersByTab[tab] || SHEET_SCHEMAS[tab], effectiveState),
   }));
 
   // Resize rowCount automatically if any tab has grown beyond current grid rowCount
@@ -2321,13 +2648,15 @@ export async function syncLedgerToGoogleSheet(
       body: JSON.stringify({ ranges: trailingClearRanges }),
     });
   }
+
+  return { syncedState: effectiveState, mergedConflict, revision: nextRevision };
 }
 
 export async function uploadBackupToGoogleDrive(
   accessToken: string,
   state: LedgerState
 ): Promise<{ id: string; name: string }> {
-  const fileName = `ledger-backup-${new Date().toISOString().slice(0, 10)}.json`;
+  const fileName = `ledger-backup-${todayISO()}.json`;
   const metadata = { name: fileName, mimeType: 'application/json' };
   const boundary = '-------ledger314159';
   const body =

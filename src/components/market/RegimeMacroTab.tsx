@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { Globe, Sparkles } from 'lucide-react';
 import type { StockDataRow } from '../../types/ledger';
 import { MetricTile, Panel, SectionHeading } from '../ui';
+import { apiFetch } from '../../lib/apiClient';
 
 interface UpstoxQuote {
   symbol: string;
@@ -126,7 +127,7 @@ export function RegimeMacroTab({
         avgUniverseChangePct: Number(avgChg.toFixed(2)),
         stage2Ratio: `${stage2Count}/${stockData.length}`,
       };
-      const res = await fetch('/api/ai', {
+      const res = await apiFetch('/api/ai', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

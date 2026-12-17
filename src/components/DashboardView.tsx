@@ -1,42 +1,42 @@
-import React, { useState } from 'react';
+import React from 'react';
 import {
   ArrowRight,
-  Bell,
-  Briefcase,
-  CalendarClock,
   CheckSquare,
   Egg,
   HeartPulse,
-  PiggyBank,
   Plus,
   ShoppingBasket,
   Sprout,
-  TrendingUp,
 } from 'lucide-react';
-import type { LedgerState, TabKey, UserRole } from '../types/ledger';
+import type { BudgetMap, LedgerState, TabKey, UserRole } from '../types/ledger';
 import {
+  bondValuation,
   calcGroceryLineTotal,
+  chitValuation,
+  dedupePortfolioHoldings,
   etfValuation,
   extractAnimalRegister,
+  findMemberBudgetKey,
   fmtDateHuman,
   formatINR,
   formatINRShort,
-  fyMonthLabel,
-  fyMonths,
   fyRange,
+  getAllMemberBudgetTotal,
   getTransactionPayer,
+  getTransactionPayerScope,
   isCalcTransaction,
   isDailyTaskDoneOn,
   isExpenseOutflow,
   isFarmTransaction,
-  localDateISO,
   loanSchedule,
   mfValuation,
   monthKey,
-  reminderDateFor,
+  parsePaymentMetaNote,
   reminderDaysUntil,
+  safeAmount,
   stockValuation,
   todayISO,
+  txEffectiveDate,
 } from '../lib/ledgerMath';
 import { EmptyState, MetricTile, Panel, ProgressTrack, SectionHeading } from './ui';
 import { DashboardLoansSection } from './DashboardLoansSection';
@@ -48,16 +48,11 @@ interface DashboardProps {
   userRole: UserRole;
   allowedModules?: Set<TabKey> | null;
   goToTab: (tab: TabKey) => void;
-}
-
-type PeriodScope = 'month' | 'fy';
-
-function daysUntilDate(dateStr: string, todayStr: string): number {
-  if (!dateStr) return 9999;
-  const target = new Date(`${dateStr.slice(0, 10)}T00:00:00`);
-  const today = new Date(`${todayStr}T00:00:00`);
-  if (Number.isNaN(target.getTime()) || Number.isNaN(today.getTime())) return 9999;
-  return Math.ceil((target.getTime() - today.getTime()) / 86400000);
+  onAddIncome?: () => void;
+  onAddExpense?: () => void;
+  onSaveBudgets?: (next: BudgetMap) => Promise<void> | void;
+  onSaveFamilyBudgets?: (next: BudgetMap) => Promise<void> | void;
+  onSaveMemberBudgets?: (next: Record<string, BudgetMap>) => Promise<void> | void;
 }
 
 function formatDueBadgeText(days: number): string {
@@ -67,9 +62,17 @@ function formatDueBadgeText(days: number): string {
   return `In ${days}d`;
 }
 
-export function DashboardView({ state, userRole, allowedModules = null, goToTab }: DashboardProps) {
-  const [hoveredMonth, setHoveredMonth] = useState<string | null>(null);
-  const [period, setPeriod] = useState<PeriodScope>('month');
+export function DashboardView({
+  state,
+  userRole,
+  allowedModules = null,
+  goToTab,
+  onAddIncome,
+  onAddExpense,
+  onSaveBudgets,
+  onSaveFamilyBudgets,
+  onSaveMemberBudgets,
+}: DashboardProps) {
 
   const {
     transactions,
@@ -83,47 +86,29 @@ export function DashboardView({ state, userRole, allowedModules = null, goToTab 
     portfolio,
     mfPortfolio,
     etfPortfolio,
+    chitFunds = [],
+    bonds = [],
     stockData,
-    pendingApprovals,
   } = state;
 
   const today = todayISO();
   const thisMonth = monthKey(today);
   const { start, end } = fyRange(settings.fyStartYear);
-  const fyLabel = `FY ${settings.fyStartYear}–${String(settings.fyStartYear + 1).slice(-2)}`;
   const weekdayName = new Date(`${today}T00:00:00`).toLocaleDateString('en-US', { weekday: 'long' });
 
   const calcTransactions = transactions.filter(isCalcTransaction);
-  const monthTx = calcTransactions.filter((t) => monthKey(t.date) === thisMonth);
-  const fyTx = calcTransactions.filter((t) => t.date >= start && t.date <= end);
-  const scopedPeriodTx = period === 'month' ? monthTx : fyTx;
-
-  // Cash flow aggregates
-  const sumByType = (list: typeof transactions, type: string) =>
-    list.filter((t) => t.type === type).reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
-
-  const periodIncome = sumByType(scopedPeriodTx, 'Income');
-  const periodExpense = sumByType(scopedPeriodTx, 'Expense');
-  const periodInvestmentOutflow = sumByType(scopedPeriodTx, 'Investment');
-  const periodLoanOutflow = sumByType(scopedPeriodTx, 'Loan Payment');
-  const periodNet = periodIncome - periodExpense;
-  const periodSavingsRate = periodIncome > 0 ? (periodNet / periodIncome) * 100 : 0;
-
-  const todayExpense = calcTransactions
-    .filter((t) => t.date === today && isExpenseOutflow(t))
-    .reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
-
-  const fyIncome = sumByType(fyTx, 'Income');
-  const fyExpense = sumByType(fyTx, 'Expense');
-  const fyInvested = sumByType(fyTx, 'Investment');
-  const fyDebtPaid = sumByType(fyTx, 'Loan Payment');
+  const monthTx = calcTransactions.filter((t) => monthKey(txEffectiveDate(t)) === thisMonth);
+  const fyTx = calcTransactions.filter((t) => {
+    const d = txEffectiveDate(t);
+    return d >= start && d <= end;
+  });
 
   // Farm, Livestock, Dairy & Hatching
   const farmIncome = fyTx
     .filter((t) => t.type === 'Income' && isFarmTransaction(t))
     .reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
   const farmExpense = fyTx
-    .filter((t) => t.type === 'Expense' && isFarmTransaction(t))
+    .filter((t) => isExpenseOutflow(t) && isFarmTransaction(t))
     .reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
   const farmNet = farmIncome - farmExpense;
 
@@ -160,12 +145,13 @@ export function DashboardView({ state, userRole, allowedModules = null, goToTab 
   const nextLoanDue = openLoanSchedules[0];
 
   // Investments & Net Worth
-  const stockVals = portfolio.map(stockValuation);
+  const cleanStocks = dedupePortfolioHoldings(portfolio);
+  const stockVals = cleanStocks.map(stockValuation);
   const stockValue = stockVals.reduce((s, v) => s + v.marketValue, 0);
   const stockInvested = stockVals.reduce((s, v) => s + v.invested, 0);
   const stockPnl = stockValue - stockInvested;
 
-  const mfVals = mfPortfolio.map(mfValuation);
+  const mfVals = mfPortfolio.map((m) => mfValuation(m, calcTransactions));
   const mfValue = mfVals.reduce((s, v) => s + v.marketValue, 0);
   const mfInvested = mfVals.reduce((s, v) => s + v.invested, 0);
   const mfPnl = mfValue - mfInvested;
@@ -181,16 +167,17 @@ export function DashboardView({ state, userRole, allowedModules = null, goToTab 
     .filter((e) => e.investmentType === 'SIP')
     .reduce((s, e) => s + (Number(e.monthlyAmount) || 0), 0);
 
-  const totalInvestmentsValue = stockValue + mfValue + etfValue;
-  const totalInvestmentsCost = stockInvested + mfInvested + etfInvested;
-  const totalInvestmentsPnl = totalInvestmentsValue - totalInvestmentsCost;
-  const totalInvestmentsPnlPct = totalInvestmentsCost > 0 ? (totalInvestmentsPnl / totalInvestmentsCost) * 100 : 0;
+  const chitVals = chitFunds.map((c) => chitValuation(c, calcTransactions));
+  const chitValue = chitVals.reduce((s, v) => s + v.marketValue, 0);
+  const chitPnl = chitVals.reduce((s, v) => s + v.pnl, 0);
+
+  const bondVals = bonds.map((b) => bondValuation(b, calcTransactions));
+  const bondValue = bondVals.reduce((s, v) => s + v.marketValue, 0);
+  const bondPnl = bondVals.reduce((s, v) => s + v.pnl, 0);
+
   const totalMonthlySip = mfMonthlySip + etfMonthlySip;
 
-  const totalAssets = totalInvestmentsValue + livestockValue;
-  const estimatedNetWorth = totalAssets - totalOutstanding;
-
-  // ITOS Market Watchlist Signals
+  // Market Watchlist Signals
   const breakoutsCount = stockData.filter((s) => s.breakout).length;
   const stage2Count = stockData.filter((s) => s.stage2).length;
   const topSignals = [...stockData]
@@ -198,81 +185,66 @@ export function DashboardView({ state, userRole, allowedModules = null, goToTab 
     .sort((a, b) => Number(b.breakout) - Number(a.breakout) || (b.rs || 0) - (a.rs || 0))
     .slice(0, 3);
 
-  // Budgets (Home + Family) & Credit Cards
+  // Budgets (Home + Member Budgets + Shared Family) — strictly scoped by who paid
   const familyBudgets = settings.familyBudgets || {};
+  const memberBudgets = settings.memberBudgets || {};
   const homeBudgetTotal = Object.values(budgets).reduce((s, v) => s + Math.max(0, Number(v) || 0), 0);
-  const familyBudgetTotal = Object.values(familyBudgets).reduce((s, v) => s + Math.max(0, Number(v) || 0), 0);
-  const combinedBudgets: Record<string, number> = {};
-  Object.entries(budgets).forEach(([cat, amt]) => {
-    const val = Number(amt) || 0;
-    if (val > 0) combinedBudgets[cat] = (combinedBudgets[cat] || 0) + val;
-  });
-  Object.entries(familyBudgets).forEach(([cat, amt]) => {
-    const val = Number(amt) || 0;
-    if (val > 0) combinedBudgets[cat] = (combinedBudgets[cat] || 0) + val;
-  });
+  const sharedFamilyBudgetTotal = Object.values(familyBudgets).reduce((s, v) => s + Math.max(0, Number(v) || 0), 0);
+  const memberBudgetTotal = getAllMemberBudgetTotal(memberBudgets);
+  const familyBudgetTotal = sharedFamilyBudgetTotal + memberBudgetTotal;
   const totalBudget = homeBudgetTotal + familyBudgetTotal;
-  const totalMonthBudgetSpend = Object.keys(combinedBudgets).reduce(
-    (s, cat) =>
-      s +
-      monthTx
-        .filter((t) => isExpenseOutflow(t) && t.category === cat)
-        .reduce((cs, t) => cs + (Number(t.amount) || 0), 0),
-    0
-  );
+
+  const myMonthSpendByCat: Record<string, number> = {};
+  const familyMonthSpendByCat: Record<string, number> = {};
+  const memberMonthSpendByCat: Record<string, Record<string, number>> = {};
+  for (const t of monthTx) {
+    if (!isExpenseOutflow(t)) continue;
+    const amt = safeAmount(t.amount);
+    if (getTransactionPayerScope(t, settings) === 'my') {
+      myMonthSpendByCat[t.category] = (myMonthSpendByCat[t.category] || 0) + amt;
+    } else {
+      familyMonthSpendByCat[t.category] = (familyMonthSpendByCat[t.category] || 0) + amt;
+      const rawPayer = getTransactionPayer(t, settings);
+      const matchedKey = findMemberBudgetKey(memberBudgets, rawPayer, settings);
+      const payerKey = matchedKey || rawPayer.trim().toLowerCase();
+      if (!memberMonthSpendByCat[payerKey]) memberMonthSpendByCat[payerKey] = {};
+      memberMonthSpendByCat[payerKey][t.category] = (memberMonthSpendByCat[payerKey][t.category] || 0) + amt;
+    }
+  }
+
+  const totalMonthBudgetSpend =
+    Object.entries(budgets).reduce(
+      (s, [cat, lim]) => s + ((Number(lim) || 0) > 0 ? myMonthSpendByCat[cat] || 0 : 0),
+      0
+    ) +
+    Object.entries(familyBudgets).reduce(
+      (s, [cat, lim]) => s + ((Number(lim) || 0) > 0 ? familyMonthSpendByCat[cat] || 0 : 0),
+      0
+    ) +
+    Object.entries(memberBudgets).reduce((sum, [memberName, mMap]) => {
+      const mSpend =
+        memberMonthSpendByCat[memberName] ||
+        memberMonthSpendByCat[memberName.trim().toLowerCase()] ||
+        {};
+      return (
+        sum +
+        Object.entries(mMap || {}).reduce(
+          (s, [cat, lim]) => s + ((Number(lim) || 0) > 0 ? mSpend[cat] || 0 : 0),
+          0
+        )
+      );
+    }, 0);
+
   const budgetUsedPct = totalBudget > 0 ? Math.round((totalMonthBudgetSpend / totalBudget) * 100) : 0;
-  const overBudgetItems = Object.entries(combinedBudgets)
-    .map(([cat, limit]) => {
-      const spent = monthTx
-        .filter((t) => isExpenseOutflow(t) && t.category === cat)
-        .reduce((cs, t) => cs + (Number(t.amount) || 0), 0);
-      return { cat, limit, spent, pct: limit > 0 ? (spent / limit) * 100 : 0 };
-    })
-    .filter((b) => b.limit > 0)
-    .sort((a, b) => b.pct - a.pct);
-
-  const cardUtilization = (settings.cards || []).map((card) => {
-    const spend = monthTx
-      .filter((t) => isExpenseOutflow(t) && t.paymentMethod === card.name)
-      .reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
-    const pct = card.creditLimit > 0 ? (spend / card.creditLimit) * 100 : 0;
-    return { ...card, spend, pct };
-  });
-
-  // Expense Categories & Payment Channels (for active PeriodScope)
-  const expenseByCategory: Record<string, number> = {};
-  scopedPeriodTx
-    .filter((t) => isExpenseOutflow(t))
-    .forEach((t) => {
-      expenseByCategory[t.category] = (expenseByCategory[t.category] || 0) + (Number(t.amount) || 0);
-    });
-  const topCategories = Object.entries(expenseByCategory)
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 5);
-  const maxCategorySpend = topCategories.length > 0 ? topCategories[0][1] : 1;
-
-  const outflowByMethod: Record<string, number> = {};
-  scopedPeriodTx
-    .filter((t) => t.type === 'Expense' || t.type === 'Loan Payment' || t.type === 'Investment')
-    .forEach((t) => {
-      const pm = t.paymentMethod || 'Unspecified';
-      outflowByMethod[pm] = (outflowByMethod[pm] || 0) + (Number(t.amount) || 0);
-    });
-  const topPaymentMethods = Object.entries(outflowByMethod)
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 5);
-  const totalPaymentOutflow = Object.values(outflowByMethod).reduce((s, amt) => s + amt, 0) || 1;
 
   // Reminders, Insurance, Groceries, Transport, Daily Tasks & Plans
   const openReminders = [...reminders]
     .filter((r) => !r.completed)
     .sort((a, b) => reminderDaysUntil(a) - reminderDaysUntil(b));
-  const dueSoonReminders = openReminders.filter((r) => reminderDaysUntil(r) <= 14);
 
   const insurancePolicies = [...(settings.insurancePolicies || [])].sort((a, b) =>
     String(a.expiryDate || '9999').localeCompare(String(b.expiryDate || '9999'))
   );
-  const totalInsurancePremium = insurancePolicies.reduce((s, p) => s + (Number(p.premium) || 0), 0);
   const nextExpiringPolicy = insurancePolicies[0];
 
   const currentMonthGroceries = settings.groceryLists?.[thisMonth] || [];
@@ -300,10 +272,6 @@ export function DashboardView({ state, userRole, allowedModules = null, goToTab 
   const todayDiet = dietWeek.find((d) => d.day === weekdayName);
   const todayWorkout = workWeek.find((w) => w.day === weekdayName);
 
-  const pendingApprovalsCount =
-    transactions.filter((t) => t.approvalStatus === 'pending').length +
-    pendingApprovals.filter((a) => a.status === 'pending').length;
-
   const recentTx = [...transactions]
     .sort((a, b) => String(b.date).localeCompare(String(a.date)) || String(b.timestamp || '').localeCompare(String(a.timestamp || '')))
     .slice(0, 6);
@@ -311,7 +279,6 @@ export function DashboardView({ state, userRole, allowedModules = null, goToTab 
   const hour = new Date().getHours();
   const greeting = hour < 12 ? 'Good morning' : hour < 17 ? 'Good afternoon' : 'Good evening';
   const ownerLabel = settings.ownerProfile?.name?.trim() || ownerDisplayName(settings);
-  const greetingHeadline = userRole === 'owner' && ownerLabel ? `${greeting}, ${ownerLabel}` : greeting;
 
   // ============================================================================
   // FAMILY WORKSPACE DASHBOARD (strictly adheres to user's allowedModules)
@@ -368,7 +335,7 @@ export function DashboardView({ state, userRole, allowedModules = null, goToTab 
                 className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#2F6647] text-white text-xs font-semibold hover:bg-[#255239] transition-colors whitespace-nowrap shrink-0"
               >
                 <Sprout className="w-3.5 h-3.5" />
-                Farm Entry
+                Farm Register
               </button>
             )}
             {canGrocery && (
@@ -440,16 +407,27 @@ export function DashboardView({ state, userRole, allowedModules = null, goToTab 
           </div>
         )}
 
-        {canBudgets && (
+        {(canBudgets || canCommon || canTransactions) && (
           <DashboardBudgetsSection
             myBudgets={budgets}
             familyBudgets={familyBudgets}
+            memberBudgets={memberBudgets}
             transactions={calcTransactions}
             settings={settings}
             fyStartYear={settings.fyStartYear}
             ownerLabel={ownerLabel}
             showMyScope={false}
-            onOpenBudgets={() => goToTab('budgets')}
+            loans={loans}
+            mfPortfolio={mfPortfolio}
+            etfPortfolio={etfPortfolio}
+            chitFunds={chitFunds}
+            reminders={reminders}
+            onOpenBudgets={canBudgets ? () => goToTab('budgets') : undefined}
+            onAddIncome={onAddIncome}
+            onAddExpense={onAddExpense}
+            onSaveBudgets={onSaveBudgets}
+            onSaveFamilyBudgets={onSaveFamilyBudgets}
+            onSaveMemberBudgets={onSaveMemberBudgets}
           />
         )}
 
@@ -738,7 +716,8 @@ export function DashboardView({ state, userRole, allowedModules = null, goToTab 
                             {t.subcategory ? ` · ${t.subcategory}` : ''}
                           </div>
                           <div className="text-xs text-[#535E70] dark:text-[#A6B3C6]">
-                            {fmtDateHuman(t.date)} · {t.paymentMethod} · Paid by {payer}
+                            {fmtDateHuman(t.date)} · {parsePaymentMetaNote(t, settings).via || t.paymentMethod} ·{' '}
+                            {t.type === 'Income' ? 'Received by' : 'Paid by'} {payer}
                           </div>
                         </div>
                         <div className={`font-mono-num text-sm font-semibold shrink-0 ${amountColor}`}>
@@ -760,676 +739,40 @@ export function DashboardView({ state, userRole, allowedModules = null, goToTab 
   // ============================================================================
   // OWNER COMMAND DASHBOARD (Full Financial, Investment, Farm & Daily Overview)
   // ============================================================================
-  const fyMonthsList = fyMonths(settings.fyStartYear);
-  const trendData = fyMonthsList.map((mk) => {
-    const mTx = calcTransactions.filter((t) => monthKey(t.date) === mk);
-    const income = Math.round(sumByType(mTx, 'Income'));
-    const expense = Math.round(sumByType(mTx, 'Expense'));
-    const invested = Math.round(sumByType(mTx, 'Investment'));
-    const debt = Math.round(sumByType(mTx, 'Loan Payment'));
-    return {
-      key: mk,
-      label: fyMonthLabel(`${mk}-01`),
-      income,
-      expense,
-      invested,
-      debt,
-      capital: invested + debt,
-      net: income - expense,
-    };
-  });
-  const hasTrendActivity = trendData.some((d) => d.income > 0 || d.expense > 0 || d.capital > 0);
-  const maxBarValue = Math.max(1, ...trendData.flatMap((d) => [d.income, d.expense, d.capital]));
-  const hoveredTrend = trendData.find((d) => d.key === hoveredMonth);
-
-  // Asset Allocation Shares
-  const wealthSegments = [
-    { label: 'Stocks', value: stockValue, tone: 'green' as const },
-    { label: 'Mutual Funds', value: mfValue, tone: 'ink' as const },
-    { label: 'ETFs', value: etfValue, tone: 'amber' as const },
-    { label: 'Active Livestock', value: livestockValue, tone: 'green' as const },
-  ];
-  const totalAllocationAssets = wealthSegments.reduce((s, x) => s + x.value, 0) || 1;
-
   return (
     <div className="space-y-6">
-      {/* Top Executive Header */}
-      <header className="flex flex-wrap items-end justify-between gap-4 border-b border-[#E4DDD0] dark:border-[#27354A] pb-5">
-        <div>
-          <p className="text-xs font-medium text-[#535E70] dark:text-[#A6B3C6]">
-            {new Date().toLocaleDateString('en-GB', {
-              weekday: 'long',
-              day: 'numeric',
-              month: 'long',
-              year: 'numeric',
-            })}
-            {' · '}
-            {fyLabel}
-            {' · '}
-            Today&apos;s Spend{' '}
-            <span className="font-mono-num font-semibold text-[#192231] dark:text-[#EEF2F7]">
-              {formatINR(todayExpense)}
-            </span>
-            {pendingApprovalsCount > 0 && (
-              <>
-                {' · '}
-                <button
-                  type="button"
-                  onClick={() => goToTab('notifications')}
-                  className="font-semibold text-[#B87914] dark:text-[#E7A83B] hover:underline"
-                >
-                  {pendingApprovalsCount} pending approval{pendingApprovalsCount === 1 ? '' : 's'}
-                </button>
-              </>
-            )}
-          </p>
-          <h1 className="font-display text-3xl font-semibold text-[#192231] dark:text-[#EEF2F7] mt-1">
-            {greetingHeadline}
-          </h1>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="inline-flex p-0.5 rounded-lg bg-[#EFE9DC] dark:bg-[#1A2538] border border-[#E4DDD0] dark:border-[#27354A]">
-            <button
-              type="button"
-              onClick={() => setPeriod('month')}
-              className={`px-3 py-1.5 rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
-                period === 'month'
-                  ? 'bg-white dark:bg-[#131C2B] text-[#192231] dark:text-[#EEF2F7] shadow-2xs'
-                  : 'text-[#535E70] dark:text-[#A6B3C6]'
-              }`}
-            >
-              This Month
-            </button>
-            <button
-              type="button"
-              onClick={() => setPeriod('fy')}
-              className={`px-3 py-1.5 rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
-                period === 'fy'
-                  ? 'bg-white dark:bg-[#131C2B] text-[#192231] dark:text-[#EEF2F7] shadow-2xs'
-                  : 'text-[#535E70] dark:text-[#A6B3C6]'
-              }`}
-            >
-              Full FY
-            </button>
-          </div>
-
-          <button
-            type="button"
-            onClick={() => goToTab('add')}
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#2F6647] text-white text-xs font-semibold hover:bg-[#255239] transition-colors whitespace-nowrap shrink-0"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            Add Entry
-          </button>
-          <button
-            type="button"
-            onClick={() => goToTab('farm')}
-            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-white dark:bg-[#131C2B] text-[#192231] dark:text-[#EEF2F7] text-xs font-semibold hover:bg-[#F3EEE3] dark:hover:bg-[#1A2538] transition-colors whitespace-nowrap shrink-0"
-          >
-            <Sprout className="w-3.5 h-3.5 text-[#2F6647] dark:text-[#57B67D]" />
-            Farm
-          </button>
-          <button
-            type="button"
-            onClick={() => goToTab('investments')}
-            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-white dark:bg-[#131C2B] text-[#192231] dark:text-[#EEF2F7] text-xs font-semibold hover:bg-[#F3EEE3] dark:hover:bg-[#1A2538] transition-colors whitespace-nowrap shrink-0"
-          >
-            <TrendingUp className="w-3.5 h-3.5 text-[#2F6647] dark:text-[#57B67D]" />
-            Investments
-          </button>
-          <button
-            type="button"
-            onClick={() => goToTab('assist')}
-            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-white dark:bg-[#131C2B] text-[#192231] dark:text-[#EEF2F7] text-xs font-semibold hover:bg-[#F3EEE3] dark:hover:bg-[#1A2538] transition-colors whitespace-nowrap shrink-0"
-          >
-            <Briefcase className="w-3.5 h-3.5 text-[#B87914] dark:text-[#E7A83B]" />
-            Daily Assist
-          </button>
-        </div>
-      </header>
-
-      {/* Band 1: 5-Tile Executive KPI Strip */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-4">
-        <MetricTile
-          label="Estimated Net Worth"
-          value={formatINRShort(estimatedNetWorth)}
-          meta={`Assets ${formatINRShort(totalAssets)} · Debt ${formatINRShort(totalOutstanding)}`}
-          tone={estimatedNetWorth >= 0 ? 'positive' : 'negative'}
-        />
-        <MetricTile
-          label={period === 'month' ? 'This Month Net' : 'FY Net Cash Flow'}
-          value={formatINRShort(periodNet)}
-          meta={`In ${formatINRShort(periodIncome)} · Out ${formatINRShort(periodExpense)} · ${periodSavingsRate.toFixed(0)}% saved`}
-          tone={periodNet >= 0 ? 'positive' : 'negative'}
-        />
-        <MetricTile
-          label="Investments Portfolio"
-          value={formatINRShort(totalInvestmentsValue)}
-          meta={
-            totalInvestmentsCost > 0
-              ? `P&L ${totalInvestmentsPnl >= 0 ? '+' : ''}${formatINRShort(totalInvestmentsPnl)} (${totalInvestmentsPnlPct.toFixed(1)}%)`
-              : `${portfolio.length + mfPortfolio.length + etfPortfolio.length} holdings`
-          }
-          tone={totalInvestmentsPnl >= 0 ? 'positive' : 'negative'}
-        />
-        <MetricTile
-          label="Outstanding Debt"
-          value={formatINRShort(totalOutstanding)}
-          meta={
-            openLoanCount > 0
-              ? `${openLoanCount} open · EMI ${formatINRShort(totalMonthlyEmi)}${nextLoanDue ? ` · ${formatDueBadgeText(nextLoanDue.schedule.dueInDays)}` : ''}`
-              : 'All loans closed'
-          }
-        />
-        <MetricTile
-          label="Farm & Operations (FY)"
-          value={formatINRShort(farmNet)}
-          meta={`${activeAnimals.length} animals · ${milkUsers.length} milk · ${incubatingBatches.length} incubating`}
-          tone={farmNet >= 0 ? 'positive' : 'negative'}
-        />
-      </div>
-
-      {/* Band 2: Primary Analytics Row (FY Cash Flow + Wealth & Payment Channels) */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        <Panel className="lg:col-span-8 flex flex-col justify-between">
-          <div>
-            <SectionHeading
-              title="Financial Year Cash Flow & Capital Outflow"
-              subtitle={`Monthly income, expense & capital deployed across ${fyLabel}`}
-              action={
-                hoveredTrend ? (
-                  <div className="text-right text-xs font-mono-num">
-                    <span className="font-semibold text-[#192231] dark:text-[#EEF2F7]">{hoveredTrend.label}</span>
-                    {' · '}
-                    <span className="text-[#2F6647] dark:text-[#57B67D]">In {formatINRShort(hoveredTrend.income)}</span>
-                    {' · '}
-                    <span className="text-[#B83B3B] dark:text-[#EA7373]">Out {formatINRShort(hoveredTrend.expense)}</span>
-                    {hoveredTrend.capital > 0 && (
-                      <>
-                        {' · '}
-                        <span className="text-[#B87914] dark:text-[#E7A83B]">
-                          Cap {formatINRShort(hoveredTrend.capital)}
-                        </span>
-                      </>
-                    )}
-                  </div>
-                ) : (
-                  <div className="flex flex-wrap items-center gap-4 text-xs text-[#535E70] dark:text-[#A6B3C6]">
-                    <span className="inline-flex items-center gap-1.5">
-                      <span className="w-2.5 h-2.5 rounded-xs bg-[#2F6647]" />
-                      Income
-                    </span>
-                    <span className="inline-flex items-center gap-1.5">
-                      <span className="w-2.5 h-2.5 rounded-xs bg-[#B83B3B]" />
-                      Expense
-                    </span>
-                    <span className="inline-flex items-center gap-1.5">
-                      <span className="w-2.5 h-2.5 rounded-xs bg-[#B87914]" />
-                      Invest &amp; EMI
-                    </span>
-                  </div>
-                )
-              }
-            />
-
-            {!hasTrendActivity ? (
-              <EmptyState
-                title="No cash flow recorded for this financial year"
-                description="Add your first income, expense, investment, or loan payment entry to see monthly cash flow trends."
-                actionLabel="Log first transaction"
-                onAction={() => goToTab('add')}
-              />
-            ) : (
-              <div className="overflow-x-auto pb-2">
-                <div className="min-w-[580px] h-52 flex items-end gap-1.5 pt-4 border-b border-[#E4DDD0] dark:border-[#27354A]">
-                  {trendData.map((m) => {
-                    const incHeight = Math.max(2, Math.round((m.income / maxBarValue) * 160));
-                    const expHeight = Math.max(2, Math.round((m.expense / maxBarValue) * 160));
-                    const capHeight = Math.max(2, Math.round((m.capital / maxBarValue) * 160));
-                    const isActive = m.key === thisMonth || m.key === hoveredMonth;
-                    return (
-                      <button
-                        key={m.key}
-                        type="button"
-                        onMouseEnter={() => setHoveredMonth(m.key)}
-                        onFocus={() => setHoveredMonth(m.key)}
-                        onMouseLeave={() => setHoveredMonth(null)}
-                        className={`flex-1 flex flex-col items-center gap-1.5 pb-1 rounded-t-md transition-colors ${
-                          isActive ? 'bg-[#F3EEE3]/80 dark:bg-[#1A2538]' : 'hover:bg-[#FAF8F3] dark:hover:bg-[#1A2538]/50'
-                        }`}
-                      >
-                        <div className="w-full flex items-end justify-center gap-0.5 h-42 px-0.5">
-                          <div
-                            className="w-2.5 rounded-t-xs bg-[#2F6647] transition-all"
-                            style={{ height: `${m.income > 0 ? incHeight : 2}px` }}
-                            title={`${m.label} Income: ${formatINR(m.income)}`}
-                          />
-                          <div
-                            className="w-2.5 rounded-t-xs bg-[#B83B3B] transition-all"
-                            style={{ height: `${m.expense > 0 ? expHeight : 2}px` }}
-                            title={`${m.label} Expense: ${formatINR(m.expense)}`}
-                          />
-                          <div
-                            className="w-2.5 rounded-t-xs bg-[#B87914] transition-all"
-                            style={{ height: `${m.capital > 0 ? capHeight : 2}px` }}
-                            title={`${m.label} Invest & Loan EMI: ${formatINR(m.capital)}`}
-                          />
-                        </div>
-                        <span className="text-[11px] font-mono-num text-[#535E70] dark:text-[#A6B3C6]">
-                          {m.label.split(' ')[0]}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-          </div>
-
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 pt-4 mt-4 border-t border-[#EFE9DC] dark:border-[#27354A]">
-            <div>
-              <div className="text-[11px] text-[#535E70] dark:text-[#A6B3C6]">FY Income</div>
-              <div className="font-mono-num text-sm font-semibold text-[#2F6647] dark:text-[#57B67D] mt-0.5">
-                {formatINRShort(fyIncome)}
-              </div>
-            </div>
-            <div>
-              <div className="text-[11px] text-[#535E70] dark:text-[#A6B3C6]">FY Expense</div>
-              <div className="font-mono-num text-sm font-semibold text-[#B83B3B] dark:text-[#EA7373] mt-0.5">
-                {formatINRShort(fyExpense)}
-              </div>
-            </div>
-            <div>
-              <div className="text-[11px] text-[#535E70] dark:text-[#A6B3C6]">FY Invested</div>
-              <div className="font-mono-num text-sm font-semibold text-[#B87914] dark:text-[#E7A83B] mt-0.5">
-                {formatINRShort(fyInvested)}
-              </div>
-            </div>
-            <div>
-              <div className="text-[11px] text-[#535E70] dark:text-[#A6B3C6]">FY Loan Payments</div>
-              <div className="font-mono-num text-sm font-semibold text-[#192231] dark:text-[#EEF2F7] mt-0.5">
-                {formatINRShort(fyDebtPaid)}
-              </div>
-            </div>
-          </div>
-        </Panel>
-
-        <Panel className="lg:col-span-4 space-y-5">
-          <div>
-            <SectionHeading
-              title="Asset Mix & Channels"
-              subtitle={`Wealth split · ${period === 'month' ? 'This month' : fyLabel} outflows`}
-              action={
-                <button
-                  type="button"
-                  onClick={() => goToTab('investments')}
-                  className="text-xs font-semibold text-[#2F6647] dark:text-[#57B67D] hover:underline whitespace-nowrap"
-                >
-                  Portfolio
-                </button>
-              }
-            />
-            {totalAssets <= 0 ? (
-              <p className="text-xs text-[#535E70] dark:text-[#A6B3C6]">
-                Add Stocks, Mutual Funds, ETFs, or Livestock to track asset distribution.
-              </p>
-            ) : (
-              <div className="space-y-2.5">
-                {wealthSegments.map((seg) => {
-                  const pct = (seg.value / totalAllocationAssets) * 100;
-                  return (
-                    <div key={seg.label} className="space-y-1">
-                      <div className="flex items-center justify-between text-xs">
-                        <span className="text-[#192231] dark:text-[#EEF2F7] font-medium">{seg.label}</span>
-                        <span className="font-mono-num text-[#535E70] dark:text-[#A6B3C6]">
-                          {formatINRShort(seg.value)} · {pct.toFixed(0)}%
-                        </span>
-                      </div>
-                      <ProgressTrack pct={pct} tone={seg.tone} />
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-
-          <div className="pt-4 border-t border-[#EFE9DC] dark:border-[#27354A]">
-            <div className="flex items-center justify-between mb-3">
-              <span className="text-xs font-semibold text-[#192231] dark:text-[#EEF2F7]">
-                Payment Channels ({period === 'month' ? 'Month' : 'FY'})
-              </span>
-              <span className="text-[11px] font-mono-num text-[#535E70] dark:text-[#A6B3C6]">
-                {settings.banks?.length || 0} banks · {settings.cards?.length || 0} cards
-              </span>
-            </div>
-            {topPaymentMethods.length === 0 ? (
-              <p className="text-xs text-[#535E70] dark:text-[#A6B3C6]">
-                No outflows recorded for this period.
-              </p>
-            ) : (
-              <div className="space-y-2">
-                {topPaymentMethods.map(([method, amt]) => {
-                  const share = (amt / totalPaymentOutflow) * 100;
-                  return (
-                    <div key={method} className="flex items-center justify-between gap-2 text-xs">
-                      <span className="text-[#535E70] dark:text-[#A6B3C6] truncate">
-                        {method.replace(' Credit Card', '')}
-                      </span>
-                      <span className="font-mono-num font-semibold text-[#192231] dark:text-[#EEF2F7] shrink-0">
-                        {formatINRShort(amt)} ({share.toFixed(0)}%)
-                      </span>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        </Panel>
-      </div>
-
-      {/* Band 3: Categories & Budgets | Loans & Credit Cards | Reminders, Insurance & Approvals */}
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-        <Panel>
-          <SectionHeading
-            title="Spending & Budgets"
-            subtitle={
-              totalBudget > 0
-                ? `${period === 'month' ? 'This month' : fyLabel} top spend · Monthly budget ${budgetUsedPct}% used`
-                : `${period === 'month' ? 'This month' : fyLabel} expense distribution`
-            }
-            action={
-              <button
-                type="button"
-                onClick={() => goToTab('budgets')}
-                className="inline-flex items-center gap-1 text-xs font-semibold text-[#2F6647] dark:text-[#57B67D] hover:underline whitespace-nowrap"
-              >
-                <PiggyBank className="w-3.5 h-3.5" />
-                Budgets
-              </button>
-            }
-          />
-
-          {totalBudget > 0 && (
-            <div className="pb-4 mb-4 border-b border-[#EFE9DC] dark:border-[#27354A] space-y-1.5">
-              <div className="flex items-center justify-between text-xs">
-                <span className="font-semibold text-[#192231] dark:text-[#EEF2F7]">
-                  Monthly Cap ({formatINRShort(totalMonthBudgetSpend)} / {formatINRShort(totalBudget)})
-                </span>
-                <span
-                  className={`font-mono-num font-semibold ${
-                    budgetUsedPct >= 100
-                      ? 'text-[#B83B3B] dark:text-[#EA7373]'
-                      : budgetUsedPct >= 75
-                        ? 'text-[#B87914] dark:text-[#E7A83B]'
-                        : 'text-[#2F6647] dark:text-[#57B67D]'
-                  }`}
-                >
-                  {budgetUsedPct}%
-                </span>
-              </div>
-              {familyBudgetTotal > 0 && (
-                <div className="text-[11px] font-mono-num text-[#535E70] dark:text-[#A6B3C6]">
-                  Home {formatINRShort(homeBudgetTotal)} · Family {formatINRShort(familyBudgetTotal)}
-                </div>
-              )}
-              <ProgressTrack
-                pct={budgetUsedPct}
-                tone={budgetUsedPct >= 100 ? 'red' : budgetUsedPct >= 75 ? 'amber' : 'green'}
-              />
-              {overBudgetItems.filter((b) => b.pct >= 90).length > 0 && (
-                <div className="text-[11px] text-[#B83B3B] dark:text-[#EA7373] pt-0.5">
-                  Tight:{' '}
-                  {overBudgetItems
-                    .filter((b) => b.pct >= 90)
-                    .slice(0, 2)
-                    .map((b) => `${b.cat} (${Math.round(b.pct)}%)`)
-                    .join(' · ')}
-                </div>
-              )}
-            </div>
-          )}
-
-          {topCategories.length === 0 ? (
-            <EmptyState
-              title="No expenses logged"
-              description="Expenses in this period will rank here by category."
-              actionLabel="Add expense"
-              onAction={() => goToTab('add')}
-            />
-          ) : (
-            <div className="space-y-3">
-              {topCategories.map(([cat, amount]) => (
-                <div key={cat} className="space-y-1">
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="font-medium text-[#192231] dark:text-[#EEF2F7] truncate pr-2">{cat}</span>
-                    <span className="font-mono-num font-semibold text-[#192231] dark:text-[#EEF2F7]">
-                      {formatINRShort(amount)}
-                    </span>
-                  </div>
-                  <ProgressTrack pct={(amount / maxCategorySpend) * 100} tone="ink" />
-                </div>
-              ))}
-            </div>
-          )}
-        </Panel>
-
-        <Panel>
-          <SectionHeading
-            title="Credit Cards & Debt Snapshot"
-            subtitle={`${loans.length} total loans · ${cardUtilization.length} tracked cards`}
-            action={
-              <div className="flex items-center gap-3">
-                <button
-                  type="button"
-                  onClick={() => goToTab('loans')}
-                  className="text-xs font-semibold text-[#2F6647] dark:text-[#57B67D] hover:underline whitespace-nowrap"
-                >
-                  Loans
-                </button>
-                <button
-                  type="button"
-                  onClick={() => goToTab('cards')}
-                  className="text-xs font-semibold text-[#2F6647] dark:text-[#57B67D] hover:underline whitespace-nowrap"
-                >
-                  Cards
-                </button>
-              </div>
-            }
-          />
-
-          <div className="space-y-4">
-            <div className="grid grid-cols-2 gap-2.5 pb-3 border-b border-[#EFE9DC] dark:border-[#27354A] text-xs">
-              <div className="rounded-lg bg-[#FAF8F3] dark:bg-[#1A2538] px-3 py-2">
-                <div className="text-[11px] text-[#535E70] dark:text-[#A6B3C6]">Open Debt</div>
-                <div className="font-mono-num font-semibold text-[#192231] dark:text-[#EEF2F7] mt-0.5">
-                  {formatINRShort(totalOutstanding)}
-                </div>
-              </div>
-              <div className="rounded-lg bg-[#FAF8F3] dark:bg-[#1A2538] px-3 py-2">
-                <div className="text-[11px] text-[#535E70] dark:text-[#A6B3C6]">Monthly EMI</div>
-                <div className="font-mono-num font-semibold text-[#192231] dark:text-[#EEF2F7] mt-0.5">
-                  {formatINRShort(totalMonthlyEmi)}
-                </div>
-              </div>
-            </div>
-
-            {cardUtilization.length === 0 ? (
-              <p className="text-xs text-[#535E70] dark:text-[#A6B3C6]">No credit cards configured in Settings.</p>
-            ) : (
-              <div className="space-y-2.5">
-                {cardUtilization.map((card) => {
-                  const high = card.pct > 80;
-                  return (
-                    <div key={card.id} className="space-y-1">
-                      <div className="flex items-center justify-between gap-2 text-xs">
-                        <span className="font-medium text-[#192231] dark:text-[#EEF2F7] truncate">
-                          {card.name.replace(' Credit Card', '')}
-                          <span className="text-[11px] text-[#535E70] dark:text-[#A6B3C6]">
-                            {' · '}Bill {card.billingDay} / Due {card.dueDay}
-                          </span>
-                        </span>
-                        <span className="font-mono-num text-[#535E70] dark:text-[#A6B3C6] shrink-0">
-                          {formatINRShort(card.spend)} / {formatINRShort(card.creditLimit)}
-                        </span>
-                      </div>
-                      <ProgressTrack pct={card.pct} tone={high ? 'red' : card.pct > 50 ? 'amber' : 'green'} />
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        </Panel>
-
-        <Panel>
-          <SectionHeading
-            title="Obligations & Renewals"
-            subtitle={`${openReminders.length} open reminders · ${insurancePolicies.length} policies`}
-            action={
-              <div className="flex items-center gap-3">
-                <button
-                  type="button"
-                  onClick={() => goToTab('reminders')}
-                  className="inline-flex items-center gap-1 text-xs font-semibold text-[#2F6647] dark:text-[#57B67D] hover:underline whitespace-nowrap"
-                >
-                  <Bell className="w-3.5 h-3.5" />
-                  Reminders
-                </button>
-                <button
-                  type="button"
-                  onClick={() => goToTab('insurance')}
-                  className="text-xs font-semibold text-[#2F6647] dark:text-[#57B67D] hover:underline whitespace-nowrap"
-                >
-                  Insurance
-                </button>
-              </div>
-            }
-          />
-
-          <div className="divide-y divide-[#EFE9DC] dark:divide-[#27354A]">
-            {pendingApprovalsCount > 0 && (
-              <div className="pb-3 flex items-center justify-between gap-3">
-                <div className="min-w-0">
-                  <div className="text-xs font-semibold text-[#B87914] dark:text-[#E7A83B]">
-                    Family Entries Awaiting Review
-                  </div>
-                  <div className="text-[11px] text-[#535E70] dark:text-[#A6B3C6]">
-                    {pendingApprovalsCount} queued item{pendingApprovalsCount === 1 ? '' : 's'}
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => goToTab('notifications')}
-                  className="text-xs font-semibold text-[#2F6647] dark:text-[#57B67D] hover:underline shrink-0"
-                >
-                  Review
-                </button>
-              </div>
-            )}
-
-            <div className={`${pendingApprovalsCount > 0 ? 'py-3' : 'pb-3'} space-y-2`}>
-              <div className="flex items-center justify-between text-xs">
-                <span className="font-semibold text-[#192231] dark:text-[#EEF2F7]">
-                  Upcoming Reminders ({dueSoonReminders.length} within 14d)
-                </span>
-                <CalendarClock className="w-3.5 h-3.5 text-[#535E70] dark:text-[#A6B3C6]" />
-              </div>
-              {openReminders.length === 0 ? (
-                <p className="text-xs text-[#535E70] dark:text-[#A6B3C6]">No pending reminders.</p>
-              ) : (
-                <div className="space-y-1.5">
-                  {openReminders.slice(0, 4).map((r) => {
-                    const days = reminderDaysUntil(r);
-                    const nextDt = reminderDateFor(r);
-                    const dateStr = Number.isNaN(nextDt.getTime()) ? r.dueDate : localDateISO(nextDt);
-                    return (
-                      <div key={r.id} className="flex items-center justify-between gap-2 text-xs">
-                        <span className="text-[#192231] dark:text-[#EEF2F7] truncate">
-                          {r.title}
-                          <span className="text-[11px] text-[#535E70] dark:text-[#A6B3C6]"> · {r.type}</span>
-                        </span>
-                        <span
-                          className={`font-mono-num shrink-0 font-semibold ${
-                            days <= 0
-                              ? 'text-[#B83B3B] dark:text-[#EA7373]'
-                              : days <= 7
-                                ? 'text-[#B87914] dark:text-[#E7A83B]'
-                                : 'text-[#535E70] dark:text-[#A6B3C6]'
-                          }`}
-                        >
-                          {fmtDateHuman(dateStr)} · {formatDueBadgeText(days)}
-                        </span>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-
-            <div className="pt-3 space-y-1.5">
-              <div className="flex items-center justify-between text-xs">
-                <span className="font-semibold text-[#192231] dark:text-[#EEF2F7]">
-                  Insurance Coverage ({insurancePolicies.length})
-                </span>
-                <span className="font-mono-num text-[#535E70] dark:text-[#A6B3C6]">
-                  {formatINRShort(totalInsurancePremium)}/yr
-                </span>
-              </div>
-              {insurancePolicies.length === 0 ? (
-                <p className="text-xs text-[#535E70] dark:text-[#A6B3C6]">No policies registered yet.</p>
-              ) : (
-                insurancePolicies.slice(0, 2).map((p) => {
-                  const days = daysUntilDate(p.expiryDate, today);
-                  return (
-                    <div key={p.id} className="flex items-center justify-between gap-2 text-xs">
-                      <span className="text-[#535E70] dark:text-[#A6B3C6] truncate">
-                        {p.type} · {p.provider} ({p.ownerName})
-                      </span>
-                      <span
-                        className={`font-mono-num shrink-0 ${
-                          days <= 30 ? 'text-[#B87914] dark:text-[#E7A83B] font-semibold' : 'text-[#535E70] dark:text-[#A6B3C6]'
-                        }`}
-                      >
-                        {fmtDateHuman(p.expiryDate)}
-                      </span>
-                    </div>
-                  );
-                })
-              )}
-            </div>
-          </div>
-        </Panel>
-      </div>
-
-      {/* Band 3b: Full-Width Expense Manager (Monthly & Yearly) */}
+      {/* Band 1: Full-Width Expense Manager (Monthly / Yearly) */}
       <DashboardBudgetsSection
         myBudgets={budgets}
         familyBudgets={familyBudgets}
+        memberBudgets={memberBudgets}
         transactions={calcTransactions}
         settings={settings}
         fyStartYear={settings.fyStartYear}
         ownerLabel={ownerLabel}
         showMyScope={true}
-        onOpenBudgets={() => goToTab('budgets')}
-      />
-
-      {/* Band 3c: Full-Width All Loans & Amount Analytics */}
-      <DashboardLoansSection
         loans={loans}
-        transactions={calcTransactions}
-        onOpenLoans={() => goToTab('loans')}
+        mfPortfolio={mfPortfolio}
+        etfPortfolio={etfPortfolio}
+        chitFunds={chitFunds}
+        reminders={reminders}
+        onOpenBudgets={() => goToTab('budgets')}
+        onAddIncome={onAddIncome}
+        onAddExpense={onAddExpense}
+        onSaveBudgets={onSaveBudgets}
+        onSaveFamilyBudgets={onSaveFamilyBudgets}
+        onSaveMemberBudgets={onSaveMemberBudgets}
       />
 
-      {/* Band 4: Investments & ITOS | Farm, Dairy & Hatching | Daily Work, Groceries & Recent Activity */}
+      {/* Band 2: Portfolio & Market | Farm, Dairy & Hatching | Routine, Groceries & Travel */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         <Panel>
           <SectionHeading
-            title="Portfolio & ITOS Screener"
+            title="Portfolio & Screener"
             subtitle={
               totalMonthlySip > 0
                 ? `Active SIPs ${formatINRShort(totalMonthlySip)}/mo · ${stockData.length} screener stocks`
-                : `${portfolio.length + mfPortfolio.length + etfPortfolio.length} total holdings`
+                : `${cleanStocks.length + mfPortfolio.length + etfPortfolio.length + chitFunds.length + bonds.length} total holdings`
             }
             action={
               <div className="flex items-center gap-3">
@@ -1442,10 +785,10 @@ export function DashboardView({ state, userRole, allowedModules = null, goToTab 
                 </button>
                 <button
                   type="button"
-                  onClick={() => goToTab('itos')}
+                  onClick={() => goToTab('market')}
                   className="text-xs font-semibold text-[#2F6647] dark:text-[#57B67D] hover:underline whitespace-nowrap"
                 >
-                  ITOS
+                  Market
                 </button>
               </div>
             }
@@ -1453,9 +796,11 @@ export function DashboardView({ state, userRole, allowedModules = null, goToTab 
 
           <div className="divide-y divide-[#EFE9DC] dark:divide-[#27354A] text-xs">
             {[
-              { label: 'Direct Stocks', count: portfolio.length, value: stockValue, pnl: stockPnl },
+              { label: 'Direct Stocks', count: cleanStocks.length, value: stockValue, pnl: stockPnl },
               { label: 'Mutual Funds', count: mfPortfolio.length, value: mfValue, pnl: mfPnl },
               { label: 'ETFs', count: etfPortfolio.length, value: etfValue, pnl: etfPnl },
+              { label: 'Bonds', count: bonds.length, value: bondValue, pnl: bondPnl },
+              { label: 'Chit Funds', count: chitFunds.length, value: chitValue, pnl: chitPnl },
             ].map((bucket) => (
               <div key={bucket.label} className="py-2.5 first:pt-0 flex items-center justify-between gap-2">
                 <div>
@@ -1482,14 +827,14 @@ export function DashboardView({ state, userRole, allowedModules = null, goToTab 
 
             <div className="pt-3 space-y-1.5">
               <div className="flex items-center justify-between">
-                <span className="font-semibold text-[#192231] dark:text-[#EEF2F7]">ITOS Market Watchlist</span>
+                <span className="font-semibold text-[#192231] dark:text-[#EEF2F7]">Market Watchlist</span>
                 <span className="font-mono-num text-[#535E70] dark:text-[#A6B3C6]">
                   {breakoutsCount} breakout · {stage2Count} Stage 2
                 </span>
               </div>
               {topSignals.length === 0 ? (
                 <p className="text-[#535E70] dark:text-[#A6B3C6]">
-                  Add stocks in ITOS Terminal to monitor breakout and Stage 2 signals.
+                  Add stocks in Market Workspace to monitor breakout and Stage 2 signals.
                 </p>
               ) : (
                 topSignals.map((s) => (
@@ -1705,66 +1050,12 @@ export function DashboardView({ state, userRole, allowedModules = null, goToTab 
         </Panel>
       </div>
 
-      {/* Band 5: Recent Ledger Activity Strip */}
-      <Panel>
-        <SectionHeading
-          title="Recent Ledger Activity"
-          subtitle={`Latest ${recentTx.length} of ${transactions.length} active entries across household, farm & investments`}
-          action={
-            <button
-              type="button"
-              onClick={() => goToTab('transactions')}
-              className="inline-flex items-center gap-1 text-xs font-semibold text-[#2F6647] dark:text-[#57B67D] hover:underline whitespace-nowrap"
-            >
-              Full transaction log <ArrowRight className="w-3 h-3" />
-            </button>
-          }
-        />
-        {recentTx.length === 0 ? (
-          <EmptyState
-            title="No transactions logged"
-            description="Tap Add Entry to record your first transaction."
-            actionLabel="Add transaction"
-            onAction={() => goToTab('add')}
-          />
-        ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-x-8 divide-y md:divide-y-0 border-t border-[#EFE9DC] dark:border-[#27354A] pt-3">
-            {recentTx.map((t) => {
-              const payer = getTransactionPayer(t, settings);
-              const amountColor =
-                t.type === 'Income'
-                  ? 'text-[#2F6647] dark:text-[#57B67D]'
-                  : isExpenseOutflow(t)
-                    ? 'text-[#B83B3B] dark:text-[#EA7373]'
-                    : t.type === 'Investment'
-                      ? 'text-[#B87914] dark:text-[#E7A83B]'
-                      : 'text-[#192231] dark:text-[#EEF2F7]';
-              return (
-                <div
-                  key={t.id}
-                  className="py-2.5 flex items-center justify-between gap-3 border-b border-[#EFE9DC]/70 dark:border-[#27354A]/70"
-                >
-                  <div className="min-w-0">
-                    <div className="text-sm font-medium text-[#192231] dark:text-[#EEF2F7] truncate">
-                      {t.category}
-                      {t.subcategory ? ` · ${t.subcategory}` : ''}
-                    </div>
-                    <div className="text-xs text-[#535E70] dark:text-[#A6B3C6] truncate">
-                      {fmtDateHuman(t.date)} · {t.paymentMethod} · Paid by {payer}
-                      {t.visibility === 'Only me' ? ' · Private' : ''}
-                      {t.approvalStatus === 'pending' ? ' · Pending' : ''}
-                    </div>
-                  </div>
-                  <div className={`font-mono-num text-sm font-semibold shrink-0 ${amountColor}`}>
-                    {t.type === 'Income' ? '+' : '-'}
-                    {formatINR(t.amount)}
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </Panel>
+      {/* Band 3: Full-Width All Loans & Amount Analytics */}
+      <DashboardLoansSection
+        loans={loans}
+        transactions={calcTransactions}
+        onOpenLoans={() => goToTab('loans')}
+      />
     </div>
   );
 }

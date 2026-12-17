@@ -1,6 +1,10 @@
-import React, { useMemo, useState } from 'react';
-import { Calendar, Check, Edit3, FileSpreadsheet, MessageSquare, Send } from 'lucide-react';
+import React, { useMemo, useRef, useState } from 'react';
+import { Bell, Calendar, Check, CheckCircle2, Edit3, FileSpreadsheet, MessageSquare, RefreshCw, Send } from 'lucide-react';
 import type {
+  BondItem,
+  BondPaymentDetails,
+  ChitFundItem,
+  ChitPaymentDetails,
   LedgerSettings,
   LedgerState,
   Loan,
@@ -13,7 +17,10 @@ import type {
   WeeklyPlanDay,
 } from '../types/ledger';
 import {
+  bondSchedule,
   buildPayerOptions,
+  chitSchedule,
+  extractActiveRenewalExpenses,
   fmtDateHuman,
   formatINR,
   formatINRShort,
@@ -22,86 +29,154 @@ import {
   isDailyTaskDoneOn,
   isExpenseOutflow,
   loanSchedule,
+  localDateISO,
   mfSchedule,
   monthKey,
   nextDateForMondayIndexedDay,
+  reminderDateFor,
   reminderDaysUntil,
+  safeAmount,
   todayISO,
+  txEffectiveDate,
   uid,
 } from '../lib/ledgerMath';
-import { EmptyState, MetricTile, Panel, SectionHeading } from './ui';
+import { ConfirmModal, DuplicateWarningBanner, EmptyState, MetricTile, Panel, SectionHeading } from './ui';
+import { BondPaymentForm } from './BondPaymentForm';
+import { ChitPaymentForm } from './ChitPaymentForm';
 import { LoanPaymentForm } from './LoanPaymentForm';
 import { MFSipPaymentForm } from './MFSipPaymentForm';
-
-type AssistMode = 'Morning' | 'Focus' | 'Evening' | 'Weekly diet' | 'Weekly workout';
+import { describeTransactionMatch, findDuplicateTransactions } from '../lib/duplicateCheck';
+import { apiFetch } from '../lib/apiClient';
 
 // === 1. DAILY ASSIST ===
 export function AssistView({
   state,
   goToTab,
   onToggleDailyTask,
+  onToggleReminder,
+  onRenewTransaction,
   onRecordLoanPayment,
   onRecordMFPayment,
+  onRecordChitPayment,
+  onRecordBondPayment,
 }: {
   state: LedgerState;
   goToTab: (tab: TabKey) => void;
   onToggleDailyTask?: (taskId: string) => Promise<void> | void;
+  onToggleReminder?: (reminderId: string) => Promise<void> | void;
+  onRenewTransaction?: (tx: Transaction) => void;
   onRecordLoanPayment?: (loan: Loan, payment: number | LoanPaymentDetails) => Promise<void> | void;
   onRecordMFPayment?: (mf: MFItem, details: MFSipPaymentDetails) => Promise<void> | void;
+  onRecordChitPayment?: (chit: ChitFundItem, details: ChitPaymentDetails) => Promise<void> | void;
+  onRecordBondPayment?: (bond: BondItem, details: BondPaymentDetails) => Promise<void> | void;
 }) {
-  const [mode, setMode] = useState<AssistMode>('Morning');
   const [dailyNote, setDailyNote] = useState(() => localStorage.getItem('ledger-daily-note-v2') || '');
   const [aiQuestion, setAiQuestion] = useState('');
   const [aiAnswer, setAiAnswer] = useState('');
   const [aiError, setAiError] = useState('');
   const [aiLoading, setAiLoading] = useState(false);
   const [actionError, setActionError] = useState('');
+  const [actionNotice, setActionNotice] = useState('');
   const [recordingLoanId, setRecordingLoanId] = useState('');
   const [recordingMfId, setRecordingMfId] = useState('');
+  const [recordingChitId, setRecordingChitId] = useState('');
+  const [recordingBondId, setRecordingBondId] = useState('');
+  const actionSectionRef = useRef<HTMLDivElement | null>(null);
 
   const today = todayISO();
   const thisMonth = monthKey(today);
   const calcTransactions = state.transactions.filter(isCalcTransaction);
   const todaySpend = calcTransactions
-    .filter((t) => isExpenseOutflow(t) && t.date === today)
-    .reduce((s, t) => s + (Number(t.amount) || 0), 0);
+    .filter((t) => isExpenseOutflow(t) && txEffectiveDate(t) === today)
+    .reduce((s, t) => s + safeAmount(t.amount), 0);
   const monthSpend = calcTransactions
-    .filter((t) => isExpenseOutflow(t) && monthKey(t.date) === thisMonth)
-    .reduce((s, t) => s + (Number(t.amount) || 0), 0);
+    .filter((t) => isExpenseOutflow(t) && monthKey(txEffectiveDate(t)) === thisMonth)
+    .reduce((s, t) => s + safeAmount(t.amount), 0);
+
   const openReminders = state.reminders
     .filter((r) => !r.completed)
     .sort((a, b) => reminderDaysUntil(a) - reminderDaysUntil(b));
+  const dueRemindersToday = openReminders.filter((r) => {
+    const days = reminderDaysUntil(r);
+    const leadWindow = Math.max(0, Number(r.remindDaysBefore) || 0);
+    return days <= leadWindow;
+  });
+
+  const activeRenewals = extractActiveRenewalExpenses(calcTransactions, state.reminders);
+  const dueRenewalsToday = activeRenewals.filter(
+    (item) => item.meta.isExpired || item.meta.daysLeft <= 0 || item.meta.isCompletingSoon
+  );
 
   const weekdayName = new Date(`${today}T00:00:00`).toLocaleDateString('en-US', { weekday: 'long' });
-  const dietWeek = state.settings.weeklyDietPlan || [];
-  const workWeek = state.settings.weeklyWorkPlan || [];
-  const dietPlan = dietWeek.find((d) => d.day === weekdayName);
-  const workoutPlan = workWeek.find((d) => d.day === weekdayName);
 
-  // Today's Daily Tasks (filtered by weekday)
+  // Today's Daily Routine Work (filtered by weekday, sorted chronologically)
   const todayTasks = [...(state.settings.dailyTasks || [])]
     .filter((t) => !t.days?.length || t.days.includes(weekdayName))
-    .sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+    .sort((a, b) => (a.time || '').localeCompare(b.time || '') || (a.order ?? 0) - (b.order ?? 0));
+  const doneTasksCount = todayTasks.filter((t) => isDailyTaskDoneOn(t, today)).length;
+  const remainingTasksCount = todayTasks.length - doneTasksCount;
 
-  // Loans due soon (within remind window)
-  const upcomingLoans = state.loans
+  // Loans due today / overdue / inside alert window
+  const dueLoansToday = state.loans
     .filter((l) => l.loanStatus !== 'Foreclosed')
     .map((loan) => ({ loan, sched: loanSchedule(loan, state.transactions) }))
-    .filter((x) => x.sched.balance > 0 && x.sched.dueInDays <= Math.max(7, x.loan.remindDaysBefore || 5))
+    .filter((x) => {
+      const leadWindow = Math.max(0, Number(x.loan.remindDaysBefore) || 0);
+      return x.sched.balance > 0 && x.sched.dueInDays <= leadWindow;
+    })
     .sort((a, b) => a.sched.dueInDays - b.sched.dueInDays);
 
   // Pending Groceries this month
   const currentGroceries = (state.settings.groceryLists?.[thisMonth] || []).filter((g) => !g.bought);
 
-  // Mutual Fund Monthly SIP schedules
-  const mfSipSchedules = state.mfPortfolio
+  // Unpaid Mutual Fund SIPs due today / overdue / inside alert window
+  const dueMfSipsToday = state.mfPortfolio
     .filter((m) => m.investmentType === 'SIP' && m.mfStatus !== 'Paused' && m.mfStatus !== 'Closed')
     .map((mf) => ({ mf, sched: mfSchedule(mf, state.transactions) }))
-    .sort((a, b) => Number(a.sched.paidThisMonth) - Number(b.sched.paidThisMonth) || a.sched.dueInDays - b.sched.dueInDays);
+    .filter(({ mf, sched }) => {
+      const leadWindow = Math.max(0, Number(mf.remindDaysBefore) || 0);
+      return !sched.paidThisMonth && sched.dueInDays <= leadWindow;
+    })
+    .sort((a, b) => a.sched.dueInDays - b.sched.dueInDays);
 
-  const etfActiveSips = state.etfPortfolio
-    .filter((e) => e.investmentType === 'SIP')
-    .map((e) => ({ id: e.id, kind: 'ETF', name: e.name || e.symbol, amount: e.monthlyAmount || 0 }));
+  // Unpaid Chit Funds due today / overdue / inside alert window
+  const activeChitsWithSchedule = (state.chitFunds || [])
+    .filter((c) => c.chitStatus !== 'Paused' && c.chitStatus !== 'Closed')
+    .map((chit) => ({ chit, sched: chitSchedule(chit, state.transactions) }))
+    .filter(({ sched }) => sched.tenureMonths === 0 || sched.installmentsPaidCount < sched.tenureMonths);
+
+  const dueChitsToday = activeChitsWithSchedule
+    .filter(({ chit, sched }) => {
+      const leadWindow = Math.max(0, Number(chit.remindDaysBefore) || 0);
+      return !sched.paidThisMonth && sched.dueInDays <= leadWindow;
+    })
+    .sort((a, b) => a.sched.dueInDays - b.sched.dueInDays);
+
+  const upcomingChitReminder = activeChitsWithSchedule
+    .filter(({ chit, sched }) => {
+      const leadWindow = Math.max(0, Number(chit.remindDaysBefore) || 0);
+      return sched.paidThisMonth || sched.dueInDays > leadWindow;
+    })
+    .sort((a, b) => a.sched.dueInDays - b.sched.dueInDays)[0];
+
+  // Bond interest payouts & maturities due today / inside alert window
+  const activeBondsWithSchedule = (state.bonds || [])
+    .filter((b) => (b.bondStatus || 'Active') === 'Active')
+    .map((bond) => ({ bond, sched: bondSchedule(bond, state.transactions) }));
+
+  const dueBondsToday = activeBondsWithSchedule
+    .filter(({ bond, sched }) => {
+      const leadWindow = Math.max(0, Number(bond.remindDaysBefore) || 0);
+      return !sched.paidThisCycle && (sched.dueInDays <= leadWindow || sched.isMaturedOrMaturingSoon);
+    })
+    .sort((a, b) => a.sched.dueInDays - b.sched.dueInDays);
+
+  const upcomingBondReminder = activeBondsWithSchedule
+    .filter(({ bond, sched }) => {
+      const leadWindow = Math.max(0, Number(bond.remindDaysBefore) || 0);
+      return sched.paidThisCycle || (sched.dueInDays > leadWindow && !sched.isMaturedOrMaturingSoon);
+    })
+    .sort((a, b) => a.sched.dueInDays - b.sched.dueInDays)[0];
 
   const askHouseholdAi = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -111,22 +186,25 @@ export function AssistView({
     try {
       const contextSummary = {
         today,
+        weekdayName,
         todaySpend,
         monthSpend,
-        activeLoansCount: state.loans.filter((l) => l.loanStatus !== 'Foreclosed').length,
-        upcomingLoans: upcomingLoans.map((x) => `${x.loan.name} due in ${x.sched.dueInDays}d`),
-        upcomingReminders: openReminders.slice(0, 5).map((r) => `${r.title} (${r.dueDate})`),
+        todayTasksPending: todayTasks.filter((t) => !isDailyTaskDoneOn(t, today)).map((t) => `${t.time} ${t.title}`),
+        dueRemindersToday: dueRemindersToday.map((r) => `${r.title} (${r.dueDate})`),
+        dueRenewalsToday: dueRenewalsToday.map((r) => `${r.tx.category} (${r.meta.daysLeft}d left)`),
+        dueLoansToday: dueLoansToday.map((x) => `${x.loan.name} (${x.sched.dueInDays <= 0 ? 'due today/overdue' : `in ${x.sched.dueInDays}d`})`),
+        dueMfSipsToday: dueMfSipsToday.map((x) => `${x.mf.name} (${x.sched.dueInDays <= 0 ? 'due today/overdue' : `in ${x.sched.dueInDays}d`})`),
+        dueChitsToday: dueChitsToday.map((x) => `${x.chit.name} (${x.sched.dueInDays <= 0 ? 'due today/overdue' : `in ${x.sched.dueInDays}d`} · ${formatINR(x.sched.monthlyContribution)})`),
+        dueBondsToday: dueBondsToday.map((x) => `${x.bond.name} (${x.sched.dueInDays <= 0 ? 'coupon due/overdue' : `coupon in ${x.sched.dueInDays}d`} · ${formatINR(x.sched.perPayoutInterestNet)} net)`),
         pendingGroceries: currentGroceries.length,
-        todayTasksCount: todayTasks.length,
-        budgets: state.budgets,
       };
-      const res = await fetch('/api/ai', {
+      const res = await apiFetch('/api/ai', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           system:
-            'You are a concise, practical household finance and daily planning assistant for Ledger. Use INR currency formatting. Keep answers grounded in the supplied household summary and plain language.',
-          prompt: `Household context:\n${JSON.stringify(contextSummary)}\n\nQuestion: ${aiQuestion.trim()}`,
+            'You are a concise, practical personal assistant for daily routines, reminders, renewals, and household action items. Use INR currency formatting. Keep answers grounded in today’s supplied summary and plain language.',
+          prompt: `Today's context:\n${JSON.stringify(contextSummary)}\n\nQuestion: ${aiQuestion.trim()}`,
         }),
       });
       const json = (await res.json()) as { text?: string; error?: string };
@@ -139,50 +217,55 @@ export function AssistView({
     }
   };
 
+  const todayActionCount = dueLoansToday.length + dueMfSipsToday.length + dueChitsToday.length + dueBondsToday.length;
+  const todayRemindersTotal = dueRemindersToday.length + dueRenewalsToday.length;
+
   return (
     <div className="space-y-6">
       <header className="flex flex-wrap items-end justify-between gap-4">
         <div>
-          <p className="text-xs font-medium text-[#535E70] dark:text-[#A6B3C6]">{weekdayName} · Personal Cockpit</p>
+          <p className="text-xs font-medium text-[#535E70] dark:text-[#A6B3C6]">
+            {weekdayName} · {fmtDateHuman(today)} · Personal Assistant
+          </p>
           <h1 className="font-display text-3xl font-semibold text-[#192231] dark:text-[#EEF2F7] mt-1">Daily Assist</h1>
-        </div>
-        <div className="flex flex-wrap p-1 bg-[#F3EEE3] dark:bg-[#1A2538] rounded-lg gap-1">
-          {(['Morning', 'Focus', 'Evening', 'Weekly diet', 'Weekly workout'] as const).map((m) => (
-            <button
-              key={m}
-              type="button"
-              onClick={() => setMode(m)}
-              className={`px-3 py-1.5 rounded-md text-xs font-semibold transition-colors ${
-                mode === m
-                  ? 'bg-white dark:bg-[#131C2B] text-[#192231] dark:text-[#EEF2F7] shadow-xs'
-                  : 'text-[#535E70] dark:text-[#A6B3C6]'
-              }`}
-            >
-              {m}
-            </button>
-          ))}
         </div>
       </header>
 
       <div className="grid grid-cols-1 sm:grid-cols-4 gap-4">
-        <MetricTile label="Today's Spend" value={formatINR(todaySpend)} />
-        <MetricTile label="This Month Spend" value={formatINRShort(monthSpend)} />
-        <MetricTile label="Today's Work Items" value={`${todayTasks.filter((t) => isDailyTaskDoneOn(t, today)).length} / ${todayTasks.length}`} />
-        <MetricTile label="Open Reminders" value={String(openReminders.length)} meta={`${currentGroceries.length} groceries left`} />
+        <MetricTile
+          label="Today's Routine Work"
+          value={`${doneTasksCount} / ${todayTasks.length}`}
+          meta={remainingTasksCount === 0 && todayTasks.length > 0 ? 'All routines completed' : `${remainingTasksCount} pending today`}
+        />
+        <MetricTile
+          label="Due Reminders & Renewals"
+          value={String(todayRemindersTotal)}
+          meta={`${openReminders.length} total open · ${activeRenewals.length} tracked renewals`}
+        />
+        <MetricTile
+          label="Due Action Payments"
+          value={String(todayActionCount)}
+          meta={`${dueLoansToday.length} EMIs · ${dueMfSipsToday.length} SIPs · ${dueChitsToday.length} Chits · ${dueBondsToday.length} Bonds`}
+        />
+        <MetricTile
+          label="Today's Spend"
+          value={formatINR(todaySpend)}
+          meta={`This month: ${formatINRShort(monthSpend)}`}
+        />
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         <Panel className="lg:col-span-2 space-y-5">
           <SectionHeading
-            title={mode.startsWith('Weekly') ? mode : `${mode} Routine & Priority Queue`}
-            subtitle="Tasks, due EMIs, reminders, SIPs, and weekly health guides"
+            title="Today's Routine & Action Queue"
+            subtitle={`${weekdayName}'s daily routines, due reminders, renewals, and scheduled actions`}
             action={
               <div className="flex items-center gap-3">
-                <button type="button" onClick={() => goToTab('dailyWork')} className="text-xs font-semibold text-[#2F6647] dark:text-[#57B67D] hover:underline">
+                <button type="button" onClick={() => goToTab('dailyWork')} className="text-xs font-semibold text-[#2F6647] dark:text-[#57B67D] hover:underline whitespace-nowrap">
                   Manage Daily Work
                 </button>
-                <button type="button" onClick={() => goToTab('planner')} className="text-xs font-semibold text-[#2F6647] dark:text-[#57B67D] hover:underline">
-                  Edit Weekly Plan
+                <button type="button" onClick={() => goToTab('reminders')} className="text-xs font-semibold text-[#2F6647] dark:text-[#57B67D] hover:underline whitespace-nowrap">
+                  All Reminders ({openReminders.length})
                 </button>
               </div>
             }
@@ -194,260 +277,506 @@ export function AssistView({
             </div>
           )}
 
-          {mode === 'Weekly diet' ? (
-            dietWeek.length === 0 ? (
-              <p className="text-xs text-[#535E70] dark:text-[#A6B3C6]">
-                No weekly diet plan configured yet. Open <strong>Edit Weekly Plan</strong> to add your schedule.
-              </p>
-            ) : (
-              <div className="divide-y divide-[#EFE9DC] dark:divide-[#27354A] text-xs">
-                {dietWeek.map((d) => (
-                  <div key={d.day} className="py-2.5 space-y-1">
-                    <div className="font-semibold text-sm text-[#192231] dark:text-[#EEF2F7]">{d.day}</div>
-                    <p className="text-[#535E70] dark:text-[#A6B3C6]"><strong>Morning:</strong> {d.morning || '—'}</p>
-                    <p className="text-[#535E70] dark:text-[#A6B3C6]"><strong>Midday:</strong> {d.midday || '—'}</p>
-                    <p className="text-[#535E70] dark:text-[#A6B3C6]"><strong>Evening:</strong> {d.evening || '—'}</p>
-                  </div>
-                ))}
-              </div>
-            )
-          ) : mode === 'Weekly workout' ? (
-            workWeek.length === 0 ? (
-              <p className="text-xs text-[#535E70] dark:text-[#A6B3C6]">
-                No weekly workout plan configured yet. Open <strong>Edit Weekly Plan</strong> to add your schedule.
-              </p>
-            ) : (
-              <div className="divide-y divide-[#EFE9DC] dark:divide-[#27354A] text-xs">
-                {workWeek.map((w) => (
-                  <div key={w.day} className="py-2.5 space-y-1">
-                    <div className="font-semibold text-sm text-[#192231] dark:text-[#EEF2F7]">{w.day}</div>
-                    <p className="text-[#535E70] dark:text-[#A6B3C6]"><strong>Morning:</strong> {w.morning || '—'}</p>
-                    <p className="text-[#535E70] dark:text-[#A6B3C6]"><strong>Midday:</strong> {w.midday || '—'}</p>
-                    <p className="text-[#535E70] dark:text-[#A6B3C6]"><strong>Evening:</strong> {w.evening || '—'}</p>
-                  </div>
-                ))}
-              </div>
-            )
-          ) : (
-            <>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pb-4 border-b border-[#EFE9DC] dark:border-[#27354A]">
-                <div>
-                  <div className="text-xs font-semibold text-[#535E70] dark:text-[#A6B3C6] mb-1">Today's Nutrition ({weekdayName})</div>
-                  <p className="text-sm text-[#192231] dark:text-[#EEF2F7]">
-                    {dietPlan
-                      ? (mode === 'Morning' ? dietPlan.morning : mode === 'Focus' ? dietPlan.midday : dietPlan.evening) || 'Not set for this period'
-                      : 'No diet plan configured yet.'}
-                  </p>
-                </div>
-                <div>
-                  <div className="text-xs font-semibold text-[#535E70] dark:text-[#A6B3C6] mb-1">Movement Focus</div>
-                  <p className="text-sm text-[#192231] dark:text-[#EEF2F7]">
-                    {workoutPlan
-                      ? (mode === 'Morning' ? workoutPlan.morning : mode === 'Focus' ? workoutPlan.midday : workoutPlan.evening) || 'Not set for this period'
-                      : 'No workout plan configured yet.'}
-                  </p>
-                </div>
-              </div>
+          {actionNotice && (
+            <div
+              role="status"
+              className="flex items-center gap-2 px-3 py-2 rounded-lg border border-[#2F6647]/30 bg-[#E9F3ED] dark:bg-[#142A21] text-xs font-semibold text-[#2F6647] dark:text-[#57B67D]"
+            >
+              <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+              <span>{actionNotice}</span>
+            </div>
+          )}
 
-              {/* Today's Scheduled Daily Work */}
-              <div>
-                <h3 className="text-xs font-semibold text-[#535E70] dark:text-[#A6B3C6] uppercase tracking-wider mb-2">
-                  Today's Scheduled Tasks ({todayTasks.length})
+          {/* Today's Scheduled Daily Routine Work */}
+          <div>
+            <h3 className="text-xs font-semibold text-[#535E70] dark:text-[#A6B3C6] uppercase tracking-wider mb-2">
+              Today&apos;s Daily Routine ({doneTasksCount} / {todayTasks.length})
+            </h3>
+            {todayTasks.length === 0 ? (
+              <p className="text-xs text-[#535E70] dark:text-[#A6B3C6]">
+                No daily work scheduled for {weekdayName}. Add recurring items in Daily Work.
+              </p>
+            ) : (
+              <div className="divide-y divide-[#EFE9DC] dark:divide-[#27354A]">
+                {todayTasks.map((task) => {
+                  const done = isDailyTaskDoneOn(task, today);
+                  return (
+                    <div key={task.id} className="py-2.5 flex items-start justify-between gap-3">
+                      <div className="flex items-start gap-2.5 min-w-0">
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            setActionError('');
+                            try {
+                              await onToggleDailyTask?.(task.id);
+                            } catch (err) {
+                              setActionError(err instanceof Error ? err.message : 'Failed to update task in Google Sheets.');
+                            }
+                          }}
+                          aria-label={`Toggle ${task.title}`}
+                          className={`mt-0.5 w-4 h-4 rounded-full border flex items-center justify-center shrink-0 ${
+                            done ? 'bg-[#2F6647] border-[#2F6647] text-white' : 'border-[#C8BFAF]'
+                          }`}
+                        >
+                          {done && <Check className="w-3 h-3" />}
+                        </button>
+                        <div className="min-w-0">
+                          <div className={`text-sm ${done ? 'line-through text-[#535E70] dark:text-[#A6B3C6]' : 'font-medium text-[#192231] dark:text-[#EEF2F7]'}`}>
+                            {task.title}
+                          </div>
+                          {task.notes && (
+                            <div className="text-[11px] text-[#535E70] dark:text-[#A6B3C6] truncate">
+                              {task.notes}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                      <span className="font-mono-num text-[11px] text-[#535E70] dark:text-[#A6B3C6] shrink-0">
+                        {task.period} · {task.time}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {/* Today's Reminders & Renewals */}
+          <div>
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+              <h3 className="text-xs font-semibold text-[#535E70] dark:text-[#A6B3C6] uppercase tracking-wider flex items-center gap-1.5">
+                <Bell className="w-3.5 h-3.5 text-[#B87914] dark:text-[#E7A83B]" />
+                Reminders &amp; Renewals for Today ({todayRemindersTotal})
+              </h3>
+              <button
+                type="button"
+                onClick={() => goToTab('reminders')}
+                className="text-xs font-semibold text-[#2F6647] dark:text-[#57B67D] hover:underline whitespace-nowrap"
+              >
+                Manage Reminders
+              </button>
+            </div>
+
+            {dueRenewalsToday.length > 0 && (
+              <div className="mb-3 rounded-lg border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538] p-3 space-y-2">
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-[#535E70] dark:text-[#A6B3C6]">
+                  Expense Renewals Due ({dueRenewalsToday.length})
+                </div>
+                <div className="divide-y divide-[#EFE9DC] dark:divide-[#27354A] text-xs">
+                  {dueRenewalsToday.map(({ tx, meta }) => {
+                    const statusText = meta.isExpired
+                      ? `Expired ${Math.abs(meta.daysLeft)}d ago`
+                      : meta.daysLeft === 0
+                        ? 'Completes today'
+                        : meta.daysLeft === 1
+                          ? 'Tomorrow'
+                          : `In ${meta.daysLeft}d`;
+                    const tone =
+                      meta.isExpired || meta.daysLeft === 0
+                        ? 'text-[#B83B3B] dark:text-[#EA7373]'
+                        : 'text-[#B87914] dark:text-[#E7A83B]';
+                    return (
+                      <div key={tx.id} className="py-2 first:pt-0 last:pb-0 flex flex-wrap items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="font-semibold text-[#192231] dark:text-[#EEF2F7]">
+                            {tx.category}
+                            {tx.subcategory ? ` · ${tx.subcategory}` : ''} ·{' '}
+                            <span className="font-mono-num">{formatINR(tx.amount)}</span>
+                          </div>
+                          <div className="text-[11px] text-[#535E70] dark:text-[#A6B3C6]">
+                            Period: <span className="font-mono-num">{meta.periodLabel}</span> · Ends{' '}
+                            <span className="font-mono-num">{fmtDateHuman(meta.endDate)}</span> ·{' '}
+                            <span className={`font-semibold font-mono-num ${tone}`}>{statusText}</span>
+                          </div>
+                        </div>
+                        {onRenewTransaction && (
+                          <button
+                            type="button"
+                            onClick={() => onRenewTransaction(tx)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#2F6647] text-white text-xs font-semibold hover:bg-[#255239] whitespace-nowrap shrink-0"
+                          >
+                            <RefreshCw className="w-3 h-3" />
+                            Renew
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {dueRemindersToday.length === 0 && dueRenewalsToday.length === 0 ? (
+              <p className="text-xs text-[#535E70] dark:text-[#A6B3C6]">
+                No reminders or renewals due today.
+                {openReminders.length > 0 ? ` (${openReminders.length} scheduled for upcoming days)` : ''}
+              </p>
+            ) : dueRemindersToday.length > 0 ? (
+              <div className="divide-y divide-[#EFE9DC] dark:divide-[#27354A]">
+                {dueRemindersToday.map((r) => {
+                  const days = reminderDaysUntil(r);
+                  const nextDate = reminderDateFor(r);
+                  const dueText =
+                    days < 0
+                      ? `Overdue ${Math.abs(days)}d`
+                      : days === 0
+                        ? 'Due today'
+                        : days === 1
+                          ? 'Tomorrow'
+                          : `In ${days}d`;
+                  const dueTone =
+                    days <= 0
+                      ? 'text-[#B83B3B] dark:text-[#EA7373] font-semibold'
+                      : 'text-[#B87914] dark:text-[#E7A83B] font-semibold';
+                  return (
+                    <div key={r.id} className="py-2 flex items-center justify-between gap-3 text-sm">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        {onToggleReminder && (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              setActionError('');
+                              try {
+                                await onToggleReminder(r.id);
+                              } catch (err) {
+                                setActionError(
+                                  err instanceof Error ? err.message : 'Failed to update reminder in Google Sheets.'
+                                );
+                              }
+                            }}
+                            aria-label={`Mark ${r.title} complete`}
+                            className="w-4 h-4 rounded border border-[#C8BFAF] bg-white dark:bg-[#131C2B] hover:border-[#2F6647] flex items-center justify-center shrink-0"
+                          />
+                        )}
+                        <div className="min-w-0">
+                          <div className="font-medium text-[#192231] dark:text-[#EEF2F7] truncate">{r.title}</div>
+                          <div className="text-[11px] text-[#535E70] dark:text-[#A6B3C6]">
+                            {r.type} · {r.frequency} · {fmtDateHuman(Number.isNaN(nextDate.getTime()) ? r.dueDate : localDateISO(nextDate))}
+                          </div>
+                        </div>
+                      </div>
+                      <span className={`font-mono-num text-xs shrink-0 ${dueTone}`}>{dueText}</span>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : null}
+          </div>
+
+          {/* Financial Action Work Due Today (Loans, SIPs, Chit Funds & Bonds) */}
+          {(dueLoansToday.length > 0 ||
+            dueMfSipsToday.length > 0 ||
+            dueChitsToday.length > 0 ||
+            dueBondsToday.length > 0 ||
+            upcomingChitReminder ||
+            upcomingBondReminder) && (
+            <div ref={actionSectionRef} tabIndex={-1} className="focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#2F6647]/40 rounded-lg space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-xs font-semibold text-[#535E70] dark:text-[#A6B3C6] uppercase tracking-wider">
+                  Action Work Due Today ({todayActionCount})
                 </h3>
-                {todayTasks.length === 0 ? (
-                  <p className="text-xs text-[#535E70] dark:text-[#A6B3C6]">No tasks scheduled for {weekdayName}.</p>
-                ) : (
-                  <div className="divide-y divide-[#EFE9DC] dark:divide-[#27354A]">
-                    {todayTasks.map((task) => {
-                      const done = isDailyTaskDoneOn(task, today);
-                      return (
-                        <div key={task.id} className="py-2 flex items-center justify-between gap-3">
-                          <div className="flex items-center gap-2.5">
-                            <button
-                              type="button"
-                              onClick={async () => {
-                                setActionError('');
-                                try {
-                                  await onToggleDailyTask?.(task.id);
-                                } catch (err) {
-                                  setActionError(err instanceof Error ? err.message : 'Failed to update task in Google Sheets.');
-                                }
-                              }}
-                              className={`w-4 h-4 rounded-full border flex items-center justify-center ${
-                                done ? 'bg-[#2F6647] border-[#2F6647] text-white' : 'border-[#C8BFAF]'
-                              }`}
-                            >
-                              {done && <Check className="w-3 h-3" />}
-                            </button>
-                            <span className={`text-sm ${done ? 'line-through text-[#535E70] dark:text-[#A6B3C6]' : 'font-medium text-[#192231] dark:text-[#EEF2F7]'}`}>
-                              {task.title}
+                {(activeChitsWithSchedule.length > 0 || activeBondsWithSchedule.length > 0) && (
+                  <button
+                    type="button"
+                    onClick={() => goToTab('investments')}
+                    className="text-xs font-semibold text-[#2F6647] dark:text-[#57B67D] hover:underline whitespace-nowrap"
+                  >
+                    Manage Bonds &amp; Chits ({activeBondsWithSchedule.length + activeChitsWithSchedule.length})
+                  </button>
+                )}
+              </div>
+              <div className="divide-y divide-[#EFE9DC] dark:divide-[#27354A] text-xs">
+                {dueLoansToday.map(({ loan, sched }) => {
+                  const isRecording = recordingLoanId === loan.id;
+                  return (
+                    <div key={loan.id} className="py-2 space-y-2.5">
+                      <div className="flex items-center justify-between gap-3">
+                        <div>
+                          <span className="font-semibold text-sm text-[#192231] dark:text-[#EEF2F7]">{loan.name} (EMI)</span>
+                          <span
+                            className={`ml-2 font-mono-num font-semibold ${
+                              sched.dueInDays <= 0
+                                ? 'text-[#B83B3B] dark:text-[#EA7373]'
+                                : 'text-[#B87914] dark:text-[#E7A83B]'
+                            }`}
+                          >
+                            {sched.dueInDays < 0
+                              ? `Overdue ${Math.abs(sched.dueInDays)}d`
+                              : sched.dueInDays === 0
+                                ? 'Due today'
+                                : `In ${sched.dueInDays}d`}{' '}
+                            · {formatINR(sched.payment)}
+                          </span>
+                        </div>
+                        {onRecordLoanPayment && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setActionError('');
+                              setRecordingLoanId((curr) => (curr === loan.id ? '' : loan.id));
+                            }}
+                            className="px-3 py-1.5 rounded-lg bg-[#192231] dark:bg-[#2F6647] text-white font-semibold whitespace-nowrap shrink-0"
+                          >
+                            {isRecording ? 'Close' : 'Record Payment'}
+                          </button>
+                        )}
+                      </div>
+                      {isRecording && onRecordLoanPayment && (
+                        <LoanPaymentForm
+                          loan={loan}
+                          schedule={sched}
+                          settings={state.settings}
+                          existingTransactions={state.transactions}
+                          userEmail={state.settings.ownerEmail}
+                          userRole="owner"
+                          compact
+                          onSubmit={async (details) => {
+                            setActionError('');
+                            actionSectionRef.current?.focus({ preventScroll: true });
+                            await onRecordLoanPayment(loan, details);
+                            setRecordingLoanId('');
+                            setActionNotice(`Recorded EMI (${formatINR(details.amount)}) for ${loan.name}`);
+                          }}
+                          onCancel={() => {
+                            actionSectionRef.current?.focus({ preventScroll: true });
+                            setRecordingLoanId('');
+                          }}
+                        />
+                      )}
+                    </div>
+                  );
+                })}
+                {dueMfSipsToday.map(({ mf, sched }) => {
+                  const isRecordingMf = recordingMfId === mf.id;
+                  const dueText =
+                    sched.dueInDays < 0
+                      ? `Overdue ${Math.abs(sched.dueInDays)}d`
+                      : sched.dueInDays === 0
+                        ? 'Due today'
+                        : `In ${sched.dueInDays}d`;
+                  return (
+                    <div key={mf.id} className="py-2 space-y-2.5">
+                      <div className="flex items-center justify-between gap-3">
+                        <div>
+                          <span className="font-semibold text-sm text-[#192231] dark:text-[#EEF2F7]">
+                            {mf.name} (SIP)
+                          </span>
+                          <span
+                            className={`ml-2 font-mono-num font-semibold ${
+                              sched.dueInDays <= 0
+                                ? 'text-[#B83B3B] dark:text-[#EA7373]'
+                                : 'text-[#B87914] dark:text-[#E7A83B]'
+                            }`}
+                          >
+                            {dueText} · {formatINR(sched.monthlySip)} / mo
+                          </span>
+                          {mf.paidBy && (
+                            <span className="ml-2 text-[#535E70] dark:text-[#A6B3C6]">
+                              · {mf.paidBy}
                             </span>
-                          </div>
-                          <span className="font-mono-num text-[11px] text-[#535E70] dark:text-[#A6B3C6]">{task.period} · {task.time}</span>
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-
-              {/* Loans Due Soon + Priority Queue */}
-              {upcomingLoans.length > 0 && (
-                <div>
-                  <h3 className="text-xs font-semibold text-[#535E70] dark:text-[#A6B3C6] uppercase tracking-wider mb-2">
-                    Due Loan Payments
-                  </h3>
-                  <div className="divide-y divide-[#EFE9DC] dark:divide-[#27354A]">
-                    {upcomingLoans.map(({ loan, sched }) => {
-                      const isRecording = recordingLoanId === loan.id;
-                      return (
-                        <div key={loan.id} className="py-2 space-y-2.5 text-xs">
-                          <div className="flex items-center justify-between gap-3">
-                            <div>
-                              <span className="font-semibold text-sm text-[#192231] dark:text-[#EEF2F7]">{loan.name}</span>
-                              <span className="ml-2 font-mono-num text-[#B87914] dark:text-[#E7A83B] font-semibold">
-                                {sched.dueInDays <= 0 ? 'Due today' : `In ${sched.dueInDays}d`} · {formatINR(sched.payment)}
-                              </span>
-                            </div>
-                            {onRecordLoanPayment && (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setActionError('');
-                                  setRecordingLoanId((curr) => (curr === loan.id ? '' : loan.id));
-                                }}
-                                className="px-3 py-1.5 rounded-lg bg-[#192231] dark:bg-[#2F6647] text-white font-semibold"
-                              >
-                                {isRecording ? 'Close' : 'Record Payment'}
-                              </button>
-                            )}
-                          </div>
-                          {isRecording && onRecordLoanPayment && (
-                            <LoanPaymentForm
-                              loan={loan}
-                              schedule={sched}
-                              settings={state.settings}
-                              userEmail={state.settings.ownerEmail}
-                              userRole="owner"
-                              compact
-                              onSubmit={async (details) => {
-                                setActionError('');
-                                await onRecordLoanPayment(loan, details);
-                                setRecordingLoanId('');
-                              }}
-                              onCancel={() => setRecordingLoanId('')}
-                            />
                           )}
                         </div>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
-
-              <div>
-                <h3 className="text-xs font-semibold text-[#535E70] dark:text-[#A6B3C6] uppercase tracking-wider mb-2">
-                  Reminder Priorities & Pending Groceries ({currentGroceries.length})
-                </h3>
-                {openReminders.length === 0 ? (
-                  <p className="text-xs text-[#535E70] dark:text-[#A6B3C6]">No pending reminders.</p>
-                ) : (
-                  <div className="divide-y divide-[#EFE9DC] dark:divide-[#27354A]">
-                    {openReminders.slice(0, 5).map((r) => (
-                      <div key={r.id} className="py-2 flex items-center justify-between text-sm">
-                        <span className="font-medium text-[#192231] dark:text-[#EEF2F7]">{r.title}</span>
-                        <span className="font-mono-num text-xs text-[#535E70] dark:text-[#A6B3C6]">{fmtDateHuman(r.dueDate)}</span>
+                        {onRecordMFPayment && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setActionError('');
+                              setRecordingMfId((curr) => (curr === mf.id ? '' : mf.id));
+                            }}
+                            className="px-3 py-1.5 rounded-lg bg-[#192231] dark:bg-[#2F6647] text-white font-semibold whitespace-nowrap shrink-0"
+                          >
+                            {isRecordingMf ? 'Close' : 'Record SIP'}
+                          </button>
+                        )}
                       </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-
-              {(mfSipSchedules.length > 0 || etfActiveSips.length > 0) && (
-                <div>
-                  <h3 className="text-xs font-semibold text-[#535E70] dark:text-[#A6B3C6] uppercase tracking-wider mb-2">
-                    Monthly Mutual Fund &amp; ETF SIPs ({mfSipSchedules.length + etfActiveSips.length})
-                  </h3>
-                  <div className="divide-y divide-[#EFE9DC] dark:divide-[#27354A] text-xs">
-                    {mfSipSchedules.map(({ mf, sched }) => {
-                      const isRecordingMf = recordingMfId === mf.id;
-                      const dueText = sched.paidThisMonth
-                        ? 'Paid this month'
-                        : sched.dueInDays < 0
-                          ? `Overdue ${Math.abs(sched.dueInDays)}d`
-                          : sched.dueInDays === 0
-                            ? 'Due today'
-                            : `In ${sched.dueInDays}d`;
-                      return (
-                        <div key={mf.id} className="py-2 space-y-2.5">
-                          <div className="flex items-center justify-between gap-3">
-                            <div>
-                              <span className="font-semibold text-sm text-[#192231] dark:text-[#EEF2F7]">
-                                {mf.name}
-                              </span>
-                              <span
-                                className={`ml-2 font-mono-num font-semibold ${
-                                  sched.paidThisMonth
-                                    ? 'text-[#2F6647] dark:text-[#57B67D]'
-                                    : sched.dueInDays <= 0
-                                      ? 'text-[#B83B3B] dark:text-[#EA7373]'
-                                      : 'text-[#B87914] dark:text-[#E7A83B]'
-                                }`}
-                              >
-                                {dueText} · {formatINR(sched.monthlySip)} / mo
-                              </span>
-                              {mf.paidBy && (
-                                <span className="ml-2 text-[#535E70] dark:text-[#A6B3C6]">
-                                  · {mf.paidBy}
-                                </span>
-                              )}
-                            </div>
-                            {onRecordMFPayment && !sched.paidThisMonth && (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setActionError('');
-                                  setRecordingMfId((curr) => (curr === mf.id ? '' : mf.id));
-                                }}
-                                className="px-3 py-1.5 rounded-lg bg-[#192231] dark:bg-[#2F6647] text-white font-semibold shrink-0"
-                              >
-                                {isRecordingMf ? 'Close' : 'Record SIP'}
-                              </button>
-                            )}
-                          </div>
-                          {isRecordingMf && onRecordMFPayment && (
-                            <MFSipPaymentForm
-                              mf={mf}
-                              schedule={sched}
-                              settings={state.settings}
-                              userEmail={state.settings.ownerEmail}
-                              userRole="owner"
-                              compact
-                              onSubmit={async (details) => {
-                                setActionError('');
-                                await onRecordMFPayment(mf, details);
-                                setRecordingMfId('');
-                              }}
-                              onCancel={() => setRecordingMfId('')}
-                            />
+                      {isRecordingMf && onRecordMFPayment && (
+                        <MFSipPaymentForm
+                          mf={mf}
+                          schedule={sched}
+                          settings={state.settings}
+                          existingTransactions={state.transactions}
+                          userEmail={state.settings.ownerEmail}
+                          userRole="owner"
+                          compact
+                          onSubmit={async (details) => {
+                            setActionError('');
+                            actionSectionRef.current?.focus({ preventScroll: true });
+                            await onRecordMFPayment(mf, details);
+                            setRecordingMfId('');
+                            setActionNotice(`Recorded ${details.category} (${formatINR(details.amount)}) for ${mf.name}`);
+                          }}
+                          onCancel={() => {
+                            actionSectionRef.current?.focus({ preventScroll: true });
+                            setRecordingMfId('');
+                          }}
+                        />
+                      )}
+                    </div>
+                  );
+                })}
+                {dueChitsToday.map(({ chit, sched }) => {
+                  const isRecordingChit = recordingChitId === chit.id;
+                  const dueText =
+                    sched.dueInDays < 0
+                      ? `Overdue ${Math.abs(sched.dueInDays)}d`
+                      : sched.dueInDays === 0
+                        ? 'Due today'
+                        : `In ${sched.dueInDays}d`;
+                  return (
+                    <div key={chit.id} className="py-2 space-y-2.5">
+                      <div className="flex items-center justify-between gap-3">
+                        <div>
+                          <span className="font-semibold text-sm text-[#192231] dark:text-[#EEF2F7]">
+                            {chit.name} (Chit Fund)
+                          </span>
+                          <span
+                            className={`ml-2 font-mono-num font-semibold ${
+                              sched.dueInDays <= 0
+                                ? 'text-[#B83B3B] dark:text-[#EA7373]'
+                                : 'text-[#B87914] dark:text-[#E7A83B]'
+                            }`}
+                          >
+                            {dueText} · {formatINR(sched.monthlyContribution)} / mo
+                          </span>
+                          {(chit.organizer || chit.paidBy) && (
+                            <span className="ml-2 text-[#535E70] dark:text-[#A6B3C6]">
+                              · {[chit.organizer, chit.paidBy].filter(Boolean).join(' · ')}
+                            </span>
                           )}
                         </div>
-                      );
-                    })}
-                    {etfActiveSips.map((sip) => (
-                      <div key={sip.id} className="py-1.5 flex items-center justify-between">
-                        <span className="text-[#192231] dark:text-[#EEF2F7] font-medium">
-                          {sip.name} ({sip.kind})
-                        </span>
-                        <span className="font-mono-num font-semibold text-[#2F6647] dark:text-[#57B67D]">
-                          {formatINR(sip.amount)} / mo
-                        </span>
+                        {onRecordChitPayment && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setActionError('');
+                              setRecordingChitId((curr) => (curr === chit.id ? '' : chit.id));
+                            }}
+                            className="px-3 py-1.5 rounded-lg bg-[#192231] dark:bg-[#2F6647] text-white font-semibold whitespace-nowrap shrink-0"
+                          >
+                            {isRecordingChit ? 'Close' : 'Record Chit'}
+                          </button>
+                        )}
                       </div>
-                    ))}
-                  </div>
-                </div>
+                      {isRecordingChit && onRecordChitPayment && (
+                        <ChitPaymentForm
+                          chit={chit}
+                          schedule={sched}
+                          settings={state.settings}
+                          existingTransactions={state.transactions}
+                          userEmail={state.settings.ownerEmail}
+                          userRole="owner"
+                          compact
+                          onSubmit={async (details) => {
+                            setActionError('');
+                            actionSectionRef.current?.focus({ preventScroll: true });
+                            await onRecordChitPayment(chit, details);
+                            setRecordingChitId('');
+                            setActionNotice(
+                              `Recorded ${details.category} (${formatINR(details.amount)}) for ${chit.name}`
+                            );
+                          }}
+                          onCancel={() => {
+                            actionSectionRef.current?.focus({ preventScroll: true });
+                            setRecordingChitId('');
+                          }}
+                        />
+                      )}
+                    </div>
+                  );
+                })}
+                {dueBondsToday.map(({ bond, sched }) => {
+                  const isRecordingBond = recordingBondId === bond.id;
+                  const dueText =
+                    sched.dueInDays < 0
+                      ? `Overdue ${Math.abs(sched.dueInDays)}d`
+                      : sched.dueInDays === 0
+                        ? 'Coupon due today'
+                        : `Coupon in ${sched.dueInDays}d`;
+                  return (
+                    <div key={bond.id} className="py-2 space-y-2.5">
+                      <div className="flex items-center justify-between gap-3">
+                        <div>
+                          <span className="font-semibold text-sm text-[#192231] dark:text-[#EEF2F7]">
+                            {bond.name} (Bond Interest)
+                          </span>
+                          <span
+                            className={`ml-2 font-mono-num font-semibold ${
+                              sched.dueInDays <= 0
+                                ? 'text-[#2F6647] dark:text-[#57B67D]'
+                                : 'text-[#B87914] dark:text-[#E7A83B]'
+                            }`}
+                          >
+                            {dueText} · {formatINR(sched.perPayoutInterestNet)} net
+                          </span>
+                          {sched.isMaturedOrMaturingSoon && bond.maturityDate && (
+                            <span className="ml-2 font-mono-num font-semibold text-[#B87914] dark:text-[#E7A83B]">
+                              · Maturity {fmtDateHuman(bond.maturityDate)}
+                            </span>
+                          )}
+                          {(bond.issuer || bond.paidBy) && (
+                            <span className="ml-2 text-[#535E70] dark:text-[#A6B3C6]">
+                              · {[bond.issuer, bond.payoutFrequency, bond.paidBy].filter(Boolean).join(' · ')}
+                            </span>
+                          )}
+                        </div>
+                        {onRecordBondPayment && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setActionError('');
+                              setRecordingBondId((curr) => (curr === bond.id ? '' : bond.id));
+                            }}
+                            className="px-3 py-1.5 rounded-lg bg-[#2F6647] text-white font-semibold whitespace-nowrap shrink-0"
+                          >
+                            {isRecordingBond ? 'Close' : 'Record Interest'}
+                          </button>
+                        )}
+                      </div>
+                      {isRecordingBond && onRecordBondPayment && (
+                        <BondPaymentForm
+                          bond={bond}
+                          schedule={sched}
+                          settings={state.settings}
+                          existingTransactions={state.transactions}
+                          userEmail={state.settings.ownerEmail}
+                          userRole="owner"
+                          compact
+                          onSubmit={async (details) => {
+                            setActionError('');
+                            actionSectionRef.current?.focus({ preventScroll: true });
+                            await onRecordBondPayment(bond, details);
+                            setRecordingBondId('');
+                            setActionNotice(
+                              `Recorded ${details.category} (${formatINR(details.amount)}) for ${bond.name}`
+                            );
+                          }}
+                          onCancel={() => {
+                            actionSectionRef.current?.focus({ preventScroll: true });
+                            setRecordingBondId('');
+                          }}
+                        />
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+              {dueChitsToday.length === 0 && upcomingChitReminder && (
+                <p className="text-[11px] text-[#535E70] dark:text-[#A6B3C6] pt-1">
+                  Next Chit Reminder: <strong className="text-[#192231] dark:text-[#EEF2F7]">{upcomingChitReminder.chit.name}</strong> ·{' '}
+                  <span className="font-mono-num">{formatINR(upcomingChitReminder.sched.monthlyContribution)}</span> due{' '}
+                  <span className="font-mono-num">{fmtDateHuman(localDateISO(upcomingChitReminder.sched.nextDue))}</span>
+                  {upcomingChitReminder.sched.paidThisMonth ? ' (Paid this month)' : ''}
+                </p>
               )}
-            </>
+              {dueBondsToday.length === 0 && upcomingBondReminder && (
+                <p className="text-[11px] text-[#535E70] dark:text-[#A6B3C6] pt-0.5">
+                  Next Bond Coupon: <strong className="text-[#192231] dark:text-[#EEF2F7]">{upcomingBondReminder.bond.name}</strong> ·{' '}
+                  <span className="font-mono-num">{formatINR(upcomingBondReminder.sched.perPayoutInterestNet)}</span> net on{' '}
+                  <span className="font-mono-num">{fmtDateHuman(localDateISO(upcomingBondReminder.sched.nextDue))}</span>
+                  {upcomingBondReminder.sched.paidThisCycle ? ' (Received this cycle)' : ''}
+                </p>
+              )}
+            </div>
           )}
 
           <div className="pt-4 border-t border-[#EFE9DC] dark:border-[#27354A]">
@@ -543,6 +872,7 @@ export function WeeklyPlannerView({
   onSaveWeeklyPlans?: (nextDiet: WeeklyPlanDay[], nextWork: WeeklyPlanDay[]) => Promise<void> | void;
   onScheduleReminders: (items: Reminder[]) => Promise<void> | void;
 }) {
+  const [planTab, setPlanTab] = useState<'all' | 'diet' | 'workout'>('all');
   const [scheduledToast, setScheduledToast] = useState('');
   const [plannerErr, setPlannerErr] = useState('');
   const [editingDay, setEditingDay] = useState<string>('');
@@ -574,7 +904,7 @@ export function WeeklyPlannerView({
       frequency: 'Weekly',
       priority: 'Low',
       remindDaysBefore: 0,
-      notes: 'Scheduled from Weekly Planner (aligned Monday–Sunday)',
+      notes: 'Scheduled from Weekly Diet & Workout (aligned Monday–Sunday)',
       completed: false,
       status: 'active',
       version: 1,
@@ -592,17 +922,41 @@ export function WeeklyPlannerView({
     <div className="space-y-6">
       <header className="flex flex-wrap items-end justify-between gap-4">
         <div>
-          <p className="text-xs font-medium text-[#535E70] dark:text-[#A6B3C6]">Editable 7-Day Household Diet & Movement Schedule</p>
-          <h1 className="font-display text-3xl font-semibold text-[#192231] dark:text-[#EEF2F7] mt-1">Weekly Planner</h1>
+          <p className="text-xs font-medium text-[#535E70] dark:text-[#A6B3C6]">Editable 7-Day Weekly Diet &amp; Weekly Workout Schedule</p>
+          <h1 className="font-display text-3xl font-semibold text-[#192231] dark:text-[#EEF2F7] mt-1">Weekly Diet &amp; Workout</h1>
         </div>
-        <button
-          type="button"
-          onClick={handleSchedulePrep}
-          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#2F6647] text-white text-xs font-semibold hover:bg-[#255239]"
-        >
-          <Calendar className="w-3.5 h-3.5" />
-          Schedule Prep Reminders
-        </button>
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="flex p-1 bg-[#F3EEE3] dark:bg-[#1A2538] rounded-lg gap-1">
+            {(
+              [
+                { id: 'all', label: 'Both' },
+                { id: 'diet', label: 'Weekly diet' },
+                { id: 'workout', label: 'Weekly workout' },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => setPlanTab(opt.id)}
+                className={`px-3 py-1.5 rounded-md text-xs font-semibold transition-colors whitespace-nowrap ${
+                  planTab === opt.id
+                    ? 'bg-white dark:bg-[#131C2B] text-[#192231] dark:text-[#EEF2F7] shadow-xs'
+                    : 'text-[#535E70] dark:text-[#A6B3C6]'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+          <button
+            type="button"
+            onClick={handleSchedulePrep}
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#2F6647] text-white text-xs font-semibold hover:bg-[#255239] whitespace-nowrap"
+          >
+            <Calendar className="w-3.5 h-3.5" />
+            Schedule Prep Reminders
+          </button>
+        </div>
       </header>
 
       {plannerErr && (
@@ -625,6 +979,8 @@ export function WeeklyPlannerView({
           const isEditing = editingDay === diet.day;
           const hasDiet = Boolean(diet.morning || diet.midday || diet.evening || diet.prepNote);
           const hasWorkout = Boolean(workout?.morning || workout?.midday || workout?.evening);
+          const showDiet = planTab !== 'workout';
+          const showWorkout = planTab !== 'diet';
           return (
             <Panel key={diet.day}>
               <div className="flex items-center justify-between mb-2">
@@ -654,15 +1010,23 @@ export function WeeklyPlannerView({
 
               {isEditing ? (
                 <div className="space-y-2 text-xs">
-                  <div className="font-semibold text-[#192231] dark:text-[#EEF2F7]">Diet Plan</div>
-                  <input value={dMorning} onChange={(e) => setDMorning(e.target.value)} placeholder="Morning meal" className="w-full px-2.5 py-1.5 rounded border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538]" />
-                  <input value={dMidday} onChange={(e) => setDMidday(e.target.value)} placeholder="Midday meal" className="w-full px-2.5 py-1.5 rounded border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538]" />
-                  <input value={dEvening} onChange={(e) => setDEvening(e.target.value)} placeholder="Evening meal" className="w-full px-2.5 py-1.5 rounded border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538]" />
-                  <input value={dPrep} onChange={(e) => setDPrep(e.target.value)} placeholder="Prep note" className="w-full px-2.5 py-1.5 rounded border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538]" />
-                  <div className="font-semibold text-[#192231] dark:text-[#EEF2F7] pt-1">Workout Plan</div>
-                  <input value={wMorning} onChange={(e) => setWMorning(e.target.value)} placeholder="Morning movement" className="w-full px-2.5 py-1.5 rounded border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538]" />
-                  <input value={wMidday} onChange={(e) => setWMidday(e.target.value)} placeholder="Midday mobility" className="w-full px-2.5 py-1.5 rounded border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538]" />
-                  <input value={wEvening} onChange={(e) => setWEvening(e.target.value)} placeholder="Evening training" className="w-full px-2.5 py-1.5 rounded border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538]" />
+                  {showDiet && (
+                    <>
+                      <div className="font-semibold text-[#192231] dark:text-[#EEF2F7]">Weekly diet</div>
+                      <input value={dMorning} onChange={(e) => setDMorning(e.target.value)} placeholder="Morning meal" className="w-full px-2.5 py-1.5 rounded border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538]" />
+                      <input value={dMidday} onChange={(e) => setDMidday(e.target.value)} placeholder="Midday meal" className="w-full px-2.5 py-1.5 rounded border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538]" />
+                      <input value={dEvening} onChange={(e) => setDEvening(e.target.value)} placeholder="Evening meal" className="w-full px-2.5 py-1.5 rounded border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538]" />
+                      <input value={dPrep} onChange={(e) => setDPrep(e.target.value)} placeholder="Prep note" className="w-full px-2.5 py-1.5 rounded border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538]" />
+                    </>
+                  )}
+                  {showWorkout && (
+                    <>
+                      <div className={`font-semibold text-[#192231] dark:text-[#EEF2F7] ${showDiet ? 'pt-1' : ''}`}>Weekly workout</div>
+                      <input value={wMorning} onChange={(e) => setWMorning(e.target.value)} placeholder="Morning movement" className="w-full px-2.5 py-1.5 rounded border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538]" />
+                      <input value={wMidday} onChange={(e) => setWMidday(e.target.value)} placeholder="Midday mobility" className="w-full px-2.5 py-1.5 rounded border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538]" />
+                      <input value={wEvening} onChange={(e) => setWEvening(e.target.value)} placeholder="Evening training" className="w-full px-2.5 py-1.5 rounded border border-[#E4DDD0] dark:border-[#27354A] bg-[#FAF8F3] dark:bg-[#1A2538]" />
+                    </>
+                  )}
                   <div className="flex gap-2 pt-1">
                     <button
                       type="button"
@@ -701,11 +1065,15 @@ export function WeeklyPlannerView({
                 </div>
               ) : (
                 <div className="space-y-1.5 text-xs text-[#535E70] dark:text-[#A6B3C6]">
-                  {!hasDiet && !hasWorkout ? (
-                    <p>No meals or workout configured yet. Click Edit to add {diet.day}'s plan.</p>
+                  {(showDiet && !showWorkout && !hasDiet) ||
+                  (showWorkout && !showDiet && !hasWorkout) ||
+                  (showDiet && showWorkout && !hasDiet && !hasWorkout) ? (
+                    <p>
+                      No {planTab === 'diet' ? 'diet plan' : planTab === 'workout' ? 'workout plan' : 'meals or workout'} configured yet. Click Edit to add {diet.day}&apos;s plan.
+                    </p>
                   ) : (
                     <>
-                      {hasDiet && (
+                      {showDiet && hasDiet && (
                         <>
                           <p><strong className="text-[#192231] dark:text-[#EEF2F7]">Morning:</strong> {diet.morning || '—'}</p>
                           <p><strong className="text-[#192231] dark:text-[#EEF2F7]">Midday:</strong> {diet.midday || '—'}</p>
@@ -713,10 +1081,20 @@ export function WeeklyPlannerView({
                           {diet.prepNote && <p><strong className="text-[#B87914] dark:text-[#E7A83B]">Prep:</strong> {diet.prepNote}</p>}
                         </>
                       )}
-                      {hasWorkout && (
-                        <p className={hasDiet ? 'pt-1 border-t border-[#EFE9DC] dark:border-[#27354A]' : ''}>
-                          <strong className="text-[#2F6647] dark:text-[#57B67D]">Workout:</strong> {[workout.morning, workout.midday, workout.evening].filter(Boolean).join(' · ')}
-                        </p>
+                      {showWorkout && hasWorkout && (
+                        <div className={showDiet && hasDiet ? 'pt-1.5 border-t border-[#EFE9DC] dark:border-[#27354A] space-y-1' : 'space-y-1'}>
+                          {planTab === 'workout' ? (
+                            <>
+                              <p><strong className="text-[#2F6647] dark:text-[#57B67D]">Morning:</strong> {workout.morning || '—'}</p>
+                              <p><strong className="text-[#2F6647] dark:text-[#57B67D]">Midday:</strong> {workout.midday || '—'}</p>
+                              <p><strong className="text-[#2F6647] dark:text-[#57B67D]">Evening:</strong> {workout.evening || '—'}</p>
+                            </>
+                          ) : (
+                            <p>
+                              <strong className="text-[#2F6647] dark:text-[#57B67D]">Workout:</strong> {[workout.morning, workout.midday, workout.evening].filter(Boolean).join(' · ')}
+                            </p>
+                          )}
+                        </div>
                       )}
                     </>
                   )}
@@ -734,11 +1112,13 @@ export function WeeklyPlannerView({
 export function ImportStatementView({
   banks = [],
   settings,
+  transactions = [],
   userEmail,
   onImportTransactions,
 }: {
   banks?: string[];
   settings?: LedgerSettings;
+  transactions?: Transaction[];
   userEmail: string;
   onImportTransactions: (txs: Transaction[]) => Promise<void> | void;
 }) {
@@ -747,8 +1127,62 @@ export function ImportStatementView({
   const payerOptions = useMemo(() => buildPayerOptions(settings, userEmail), [settings, userEmail]);
   const [paidBy, setPaidBy] = useState(payerOptions[0] || 'Household / Joint');
   const [drafts, setDrafts] = useState<Transaction[]>([]);
+  const [excludedIds, setExcludedIds] = useState<Set<string>>(new Set());
+  const [confirmDupImport, setConfirmDupImport] = useState(false);
   const [statusMsg, setStatusMsg] = useState('');
   const [importErr, setImportErr] = useState('');
+
+  const annotatedDrafts = useMemo(() => {
+    const seenInFile = new Map<string, number>();
+    return drafts.map((d, idx) => {
+      const ledgerMatches = findDuplicateTransactions(
+        {
+          date: d.date,
+          type: d.type,
+          category: d.category,
+          subcategory: d.subcategory,
+          amount: d.amount,
+          paymentMethod: d.paymentMethod,
+        },
+        transactions,
+        { looseCategoryMatch: true, dateWindowDays: 0 }
+      );
+      const sig = `${d.date}|${d.type}|${Number(d.amount).toFixed(2)}|${(d.subcategory || '').trim().toLowerCase()}`;
+      const prevRow = seenInFile.get(sig);
+      if (prevRow === undefined) {
+        seenInFile.set(sig, idx + 1);
+      }
+      const inFileDuplicate = prevRow !== undefined;
+      const isDuplicate = ledgerMatches.length > 0 || inFileDuplicate;
+      const reasons: string[] = [];
+      if (ledgerMatches.length > 0) {
+        reasons.push(`Matches ledger: ${describeTransactionMatch(ledgerMatches[0])}`);
+      }
+      if (inFileDuplicate) {
+        reasons.push(`Repeats row #${prevRow} in this file`);
+      }
+      return {
+        tx: d,
+        isDuplicate,
+        reasons,
+      };
+    });
+  }, [drafts, transactions]);
+
+  const duplicateRows = useMemo(
+    () => annotatedDrafts.filter((row) => row.isDuplicate),
+    [annotatedDrafts]
+  );
+
+  const selectedDrafts = useMemo(
+    () => annotatedDrafts.filter((row) => !excludedIds.has(row.tx.id)),
+    [annotatedDrafts, excludedIds]
+  );
+
+  const selectedDuplicateCount = useMemo(
+    () => selectedDrafts.filter((row) => row.isDuplicate).length,
+    [selectedDrafts]
+  );
 
   const parseStatementText = (text: string) => {
     setImportErr('');
@@ -852,6 +1286,7 @@ export function ImportStatementView({
     }
 
     setDrafts(parsed);
+    setExcludedIds(new Set());
     setStatusMsg(parsed.length > 0 ? `Parsed ${parsed.length} rows ready for review.` : 'No valid dated rows found. Expected CSV columns: Date, Description, Amount.');
   };
 
@@ -922,61 +1357,127 @@ export function ImportStatementView({
               Parse Preview
             </button>
             {drafts.length > 0 && (
-              <button
-                type="button"
-                onClick={async () => {
-                  setImportErr('');
-                  try {
-                    const taggedDrafts = drafts.map((d) => ({
-                      ...d,
-                      notes: formatPaymentMetaNote({
-                        paidBy,
-                        paymentMethod: d.paymentMethod,
-                        notes: 'Imported from bank statement',
-                      }),
-                    }));
-                    await onImportTransactions(taggedDrafts);
-                    setStatusMsg(`Imported ${taggedDrafts.length} transactions into Google Sheets.`);
-                    setDrafts([]);
-                    setRawText('');
-                  } catch (err) {
-                    setImportErr(err instanceof Error ? err.message : 'Failed to import transactions to Google Sheets.');
-                  }
-                }}
-                className="px-5 py-2 rounded-lg bg-[#2F6647] text-white text-xs font-semibold hover:bg-[#255239]"
-              >
-                Confirm Import ({drafts.length})
-              </button>
+              <>
+                {duplicateRows.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setExcludedIds(new Set(duplicateRows.map((row) => row.tx.id)))
+                    }
+                    className="px-4 py-2 rounded-lg border border-[#B87914]/45 bg-[#FDF5E6] dark:bg-[#2C2212] text-xs font-semibold text-[#7A4E0B] dark:text-[#F4C46D]"
+                  >
+                    Skip All Duplicates ({duplicateRows.length})
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={selectedDrafts.length === 0}
+                  onClick={async () => {
+                    if (selectedDrafts.length === 0) return;
+                    if (selectedDuplicateCount > 0) {
+                      setConfirmDupImport(true);
+                      return;
+                    }
+                    setImportErr('');
+                    try {
+                      const taggedDrafts = selectedDrafts.map(({ tx: d }) => ({
+                        ...d,
+                        notes: formatPaymentMetaNote({
+                          paidBy,
+                          paymentMethod: d.paymentMethod,
+                          notes: 'Imported from bank statement',
+                        }),
+                      }));
+                      await onImportTransactions(taggedDrafts);
+                      setStatusMsg(`Imported ${taggedDrafts.length} transactions into Google Sheets.`);
+                      setDrafts([]);
+                      setExcludedIds(new Set());
+                      setRawText('');
+                    } catch (err) {
+                      setImportErr(err instanceof Error ? err.message : 'Failed to import transactions to Google Sheets.');
+                    }
+                  }}
+                  className="px-5 py-2 rounded-lg bg-[#2F6647] text-white text-xs font-semibold hover:bg-[#255239] disabled:opacity-50"
+                >
+                  Confirm Import ({selectedDrafts.length})
+                </button>
+              </>
             )}
           </div>
           {importErr && <p className="text-xs font-medium text-[#B83B3B] dark:text-[#EA7373]">{importErr}</p>}
           {statusMsg && <p className="text-xs font-medium text-[#535E70] dark:text-[#A6B3C6]">{statusMsg}</p>}
+          {duplicateRows.length > 0 && (
+            <DuplicateWarningBanner
+              matches={duplicateRows.map((r) => `${fmtDateHuman(r.tx.date)} · ${r.tx.subcategory} · ${formatINR(r.tx.amount)} (${r.reasons[0]})`)}
+              title={`${duplicateRows.length} Possible Duplicate Row${duplicateRows.length === 1 ? '' : 's'} Detected`}
+              subtitle="Review highlighted rows below or click Skip All Duplicates before importing:"
+            />
+          )}
         </div>
 
         {drafts.length > 0 ? (
-          <div className="mt-5 pt-4 border-t border-[#EFE9DC] dark:border-[#27354A] divide-y divide-[#EFE9DC] dark:divide-[#27354A]">
-            {drafts.slice(0, 15).map((d) => (
-              <div key={d.id} className="py-2 flex items-center justify-between gap-3 text-xs">
-                <span className="min-w-0 truncate text-[#192231] dark:text-[#EEF2F7]">
-                  <span className="font-mono-num text-[#535E70] dark:text-[#A6B3C6]">{fmtDateHuman(d.date)}</span>
-                  {' · '}
-                  {d.subcategory} ({d.type})
-                </span>
-                <span
-                  className={`font-mono-num font-semibold shrink-0 whitespace-nowrap ${
-                    d.type === 'Income'
-                      ? 'text-[#2F6647] dark:text-[#57B67D]'
-                      : 'text-[#B83B3B] dark:text-[#EA7373]'
+          <div className="mt-5 pt-4 border-t border-[#EFE9DC] dark:border-[#27354A] space-y-1.5">
+            {annotatedDrafts.slice(0, 25).map(({ tx: d, isDuplicate, reasons }) => {
+              const skipped = excludedIds.has(d.id);
+              return (
+                <div
+                  key={d.id}
+                  className={`px-3 py-2 rounded-lg border flex items-center justify-between gap-3 text-xs ${
+                    skipped
+                      ? 'border-[#EFE9DC] dark:border-[#27354A] opacity-55 bg-[#FAF8F3]/60 dark:bg-[#1A2538]/40'
+                      : isDuplicate
+                        ? 'border-[#B87914]/45 bg-[#FDF5E6]/75 dark:bg-[#2C2212]/75'
+                        : 'border-[#EFE9DC] dark:border-[#27354A] bg-transparent'
                   }`}
                 >
-                  {d.type === 'Income' ? '+' : '-'}
-                  {formatINR(d.amount)}
-                </span>
-              </div>
-            ))}
-            {drafts.length > 15 && (
+                  <label className="flex items-start gap-2.5 min-w-0 cursor-pointer flex-1">
+                    <input
+                      type="checkbox"
+                      checked={!skipped}
+                      onChange={() =>
+                        setExcludedIds((prev) => {
+                          const next = new Set(prev);
+                          if (next.has(d.id)) next.delete(d.id);
+                          else next.add(d.id);
+                          return next;
+                        })
+                      }
+                      className="mt-0.5 accent-[#2F6647]"
+                    />
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-1.5 text-[#192231] dark:text-[#EEF2F7]">
+                        <span className="font-mono-num text-[#535E70] dark:text-[#A6B3C6]">{fmtDateHuman(d.date)}</span>
+                        <span>·</span>
+                        <span className="truncate font-medium">{d.subcategory} ({d.type})</span>
+                        {isDuplicate && (
+                          <span className="px-1.5 py-0.5 rounded bg-[#B87914]/15 text-[10px] font-semibold text-[#7A4E0B] dark:text-[#F4C46D]">
+                            Possible Duplicate
+                          </span>
+                        )}
+                      </div>
+                      {isDuplicate && reasons.length > 0 && (
+                        <div className="text-[11px] text-[#7A4E0B] dark:text-[#F4C46D] mt-0.5 truncate">
+                          {reasons.join(' · ')}
+                        </div>
+                      )}
+                    </div>
+                  </label>
+                  <span
+                    className={`font-mono-num font-semibold shrink-0 whitespace-nowrap ${
+                      d.type === 'Income'
+                        ? 'text-[#2F6647] dark:text-[#57B67D]'
+                        : 'text-[#B83B3B] dark:text-[#EA7373]'
+                    }`}
+                  >
+                    {d.type === 'Income' ? '+' : '-'}
+                    {formatINR(d.amount)}
+                  </span>
+                </div>
+              );
+            })}
+            {drafts.length > 25 && (
               <div className="pt-2 text-[11px] text-[#535E70] dark:text-[#A6B3C6]">
-                Showing first 15 of {drafts.length} parsed entries.
+                Showing first 25 of {drafts.length} parsed entries.
               </div>
             )}
           </div>
@@ -988,6 +1489,37 @@ export function ImportStatementView({
           )
         )}
       </Panel>
+
+      <ConfirmModal
+        open={confirmDupImport}
+        tone="warn"
+        title="Possible Duplicate Rows in Import"
+        message={`${selectedDuplicateCount} selected statement row${selectedDuplicateCount === 1 ? ' matches' : 's match'} existing ledger entries or repeat another row in this file.\n\nImport all ${selectedDrafts.length} selected transactions anyway, or cancel to skip duplicates?`}
+        confirmLabel={`Import ${selectedDrafts.length} Anyway`}
+        cancelLabel="Cancel & Review"
+        onCancel={() => setConfirmDupImport(false)}
+        onConfirm={async () => {
+          setConfirmDupImport(false);
+          setImportErr('');
+          try {
+            const taggedDrafts = selectedDrafts.map(({ tx: d }) => ({
+              ...d,
+              notes: formatPaymentMetaNote({
+                paidBy,
+                paymentMethod: d.paymentMethod,
+                notes: 'Imported from bank statement',
+              }),
+            }));
+            await onImportTransactions(taggedDrafts);
+            setStatusMsg(`Imported ${taggedDrafts.length} transactions into Google Sheets.`);
+            setDrafts([]);
+            setExcludedIds(new Set());
+            setRawText('');
+          } catch (err) {
+            setImportErr(err instanceof Error ? err.message : 'Failed to import transactions to Google Sheets.');
+          }
+        }}
+      />
     </div>
   );
 }

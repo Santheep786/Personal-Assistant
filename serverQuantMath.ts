@@ -1,4 +1,4 @@
-// Pure TypeScript quantitative & condition-evaluation math for ITOS backend routes.
+// Pure TypeScript quantitative & condition-evaluation math for market analysis backend routes.
 // Ported from options_health_2f5fcf24.py, run_daily_96b59efb.py, and run_backtest_ae743aba.py.
 
 export interface OptionChainRow {
